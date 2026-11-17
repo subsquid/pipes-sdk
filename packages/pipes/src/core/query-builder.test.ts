@@ -1,7 +1,17 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, expectTypeOf, it } from 'vitest'
 
+import { BitcoinQueryBuilder } from '~/bitcoin/bitcoin-query-builder.js'
+import { EvmQueryBuilder } from '~/evm/evm-query-builder.js'
+import { HyperliquidFillsQueryBuilder } from '~/hyperliquid/hyperliquid-fills-query-builder.js'
+import type * as evm from '~/portal-client/query/evm.js'
+import { SolanaQueryBuilder } from '~/solana/solana-query-builder.js'
+import { TronQueryBuilder } from '~/tron/tron-query-builder.js'
+
+import { BlockRangeConfigurationError } from './errors.js'
 import {
+  QueryBuilder,
   type RangeRequest,
+  type RequestFamilies,
   applyRangeBound,
   mergeRangeRequests,
   rangeDifference,
@@ -211,5 +221,135 @@ describe('applyRangeBound', () => {
     const result = applyRangeBound([rr(0, 100, ['a'])], { from: 0, to: 0 })
 
     expect(result).toEqual([rr(0, 0, ['a'])])
+  })
+})
+
+// ── QueryBuilder ──
+
+type TestRequest = { transactions?: unknown[]; logs?: unknown[]; includeAllBlocks?: boolean }
+
+class TestQueryBuilder extends QueryBuilder<Record<string, never>, TestRequest> {
+  protected override readonly requestFamilies: RequestFamilies<TestRequest> = { transactions: true, logs: true }
+
+  getType() {
+    return 'test'
+  }
+
+  addFields() {
+    return this
+  }
+
+  build(): never {
+    throw new Error('not used')
+  }
+}
+
+describe('QueryBuilder.mergeDataRequests', () => {
+  const builder = new TestQueryBuilder()
+  const merge = (...requests: TestRequest[]) => builder.mergeDataRequests(...requests)
+
+  it('concatenates the lists of each family in request order', () => {
+    expect(merge({ logs: [1] }, { logs: [2], transactions: [3] })).toStrictEqual({ transactions: [3], logs: [1, 2] })
+  })
+
+  it('leaves out lists that are empty in every request', () => {
+    expect(merge({ logs: [] }, { transactions: [1] })).toStrictEqual({ transactions: [1] })
+  })
+
+  // The stream spreads the merged request into the query, so an unknown key would change the cache key.
+  it('leaves out a key that is not a request family', () => {
+    const request = { logs: [1], someNewFamily: [2] } as TestRequest
+
+    expect(merge(request)).toStrictEqual({ logs: [1] })
+  })
+
+  it('reads the lists and the flag that a request gives through getters', () => {
+    class Request implements TestRequest {
+      get logs() {
+        return [1]
+      }
+
+      get includeAllBlocks() {
+        return true
+      }
+    }
+
+    expect(merge(new Request(), {})).toStrictEqual({ logs: [1], includeAllBlocks: true })
+  })
+
+  it('sets includeAllBlocks when any request sets it', () => {
+    expect(merge({ includeAllBlocks: false }, { includeAllBlocks: true })).toStrictEqual({ includeAllBlocks: true })
+  })
+
+  it('leaves out includeAllBlocks when no request sets it', () => {
+    expect(merge({ includeAllBlocks: false }, { logs: [1] })).toStrictEqual({ logs: [1] })
+  })
+})
+
+describe('RequestFamilies', () => {
+  it('has a key for each list of the request, and no key for includeAllBlocks', () => {
+    expectTypeOf<keyof RequestFamilies<evm.DataRequest>>().toEqualTypeOf<
+      'transactions' | 'logs' | 'traces' | 'stateDiffs'
+    >()
+  })
+
+  // The merge reads only these keys, so a builder that misses a family would drop its filters.
+  it('refuses a missing family and a key that is not a family', () => {
+    // @ts-expect-error `logs` is missing
+    const missing: RequestFamilies<TestRequest> = { transactions: true }
+    // @ts-expect-error `traces` is not a family of the request
+    const unknown: RequestFamilies<TestRequest> = { transactions: true, logs: true, traces: true }
+
+    expect([missing, unknown]).toHaveLength(2)
+  })
+})
+
+describe('QueryBuilder.mergeDataRequests key order', () => {
+  it('writes the families in request order, then includeAllBlocks', () => {
+    const builder = new TestQueryBuilder()
+    const merged = builder.mergeDataRequests({ includeAllBlocks: true }, { logs: [1] }, { transactions: [2] })
+
+    expect(Object.keys(merged)).toEqual(['transactions', 'logs', 'includeAllBlocks'])
+  })
+
+  // The query's JSON is the portal-cache key, so a merged request must list its families the way
+  // the per-chain merges always did, whatever order the requests were added in.
+  it.each<[string, QueryBuilder<any>, string[]]>([
+    ['evm', new EvmQueryBuilder(), ['transactions', 'logs', 'traces', 'stateDiffs']],
+    [
+      'solana',
+      new SolanaQueryBuilder(),
+      ['transactions', 'logs', 'balances', 'tokenBalances', 'rewards', 'instructions'],
+    ],
+    ['bitcoin', new BitcoinQueryBuilder(), ['transactions', 'inputs', 'outputs']],
+    [
+      'tron',
+      new TronQueryBuilder(),
+      [
+        'transactions',
+        'transferTransactions',
+        'transferAssetTransactions',
+        'triggerSmartContractTransactions',
+        'logs',
+        'internalTransactions',
+      ],
+    ],
+    ['hyperliquid fills', new HyperliquidFillsQueryBuilder(), ['fills']],
+  ])('%s lists its families in their wire order', (_, builder, families) => {
+    const requests = [{ includeAllBlocks: true }, ...[...families].reverse().map((family) => ({ [family]: [{}] }))]
+
+    expect(Object.keys(builder.mergeDataRequests(...requests))).toEqual([...families, 'includeAllBlocks'])
+  })
+})
+
+describe('QueryBuilder.includeAllBlocks', () => {
+  it('includeAllBlocks starts at block 0 without a range', () => {
+    const builder = new TestQueryBuilder().includeAllBlocks()
+
+    expect(builder.getRequests()).toEqual([{ range: { from: 0 }, request: { includeAllBlocks: true } }])
+  })
+
+  it('rejects a range that addRange rejects', () => {
+    expect(() => new TestQueryBuilder().includeAllBlocks({ from: -1, to: 5 })).toThrow(BlockRangeConfigurationError)
   })
 })
