@@ -170,6 +170,33 @@ describe('evmPortalStream', () => {
     expect(tx).toEqual({ hash: legacyBlock().transactions[0].hash })
   })
 
+  withPortal('reads options that a class gives through getters', async ({ portal: open }) => {
+    const portal = await open({ blocks: [legacyBlock()] })
+
+    class Options {
+      get id() {
+        return 'test'
+      }
+
+      get portal() {
+        return portal.url
+      }
+
+      get outputs() {
+        return receiptQuery()
+      }
+
+      get schema() {
+        return evmSchemas.mantle
+      }
+    }
+
+    const blocks = await readAll(evmPortalStream(new Options()))
+    const [tx] = blocks.flatMap((block) => block.transactions)
+
+    expect(tx).toEqual({ hash: legacyBlock().transactions[0].hash })
+  })
+
   it('makes the relaxed fields optional in the block type', () => {
     const relaxed = () =>
       evmPortalStream({ id: 'test', portal: 'http://x', outputs: receiptQuery(), schema: evmSchemas.mantle })

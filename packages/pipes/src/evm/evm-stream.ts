@@ -1,12 +1,12 @@
 import { registerFallbackMetrics } from '~/core/fallback/metrics.js'
-import { pipeLogger } from '~/core/index.js'
+import { ChainStreamOptions, pipeLogger } from '~/core/index.js'
 
 import { BlockStreamClient } from '../portal-client/index.js'
 import * as evm from '../portal-client/query/evm.js'
 import { EvmFallbackOptions, EvmSourceSpec, createEvmFallbackClient, resolveEvmSource } from './evm-fallback.js'
 import {
   EvmOutputs,
-  EvmPortalStreamOptions,
+  EvmSchemaOption,
   EvmSchemaRules,
   EvmStreamChecks,
   createEvmPortalStream,
@@ -28,7 +28,8 @@ export interface EvmStreamOptions<
   Out extends EvmOutputs,
   S extends EvmSchemaRules | undefined = undefined,
   Src extends EvmStreamSource | readonly EvmSourceSpec[] = EvmStreamSource,
-> extends Omit<EvmPortalStreamOptions<Out, S>, 'portal'> {
+> extends Omit<ChainStreamOptions<Out>, 'portal'>,
+    EvmSchemaOption<S> {
   /**
    * Where to read blocks from — see {@link EvmStreamSource}. On a portal URL of a dataset of
    * `evmSchemaDatasets`, the stream applies the dataset's preset. When a URL is not a literal, the

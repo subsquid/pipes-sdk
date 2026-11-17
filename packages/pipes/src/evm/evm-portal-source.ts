@@ -1,20 +1,10 @@
 import { Validator } from '@subsquid/util-internal-validation'
 
-import {
-  LogLevel,
-  Logger,
-  PortalCache,
-  PortalStream,
-  SpanHooks,
-  createTransformer,
-  mergeOutputs,
-} from '~/core/index.js'
-import { MetricsServer } from '~/core/metrics-server.js'
-import { ProgressTrackerOptions, progressTracker } from '~/core/progress-tracker.js'
+import { ChainStreamOptions, createChainStream } from '~/core/portal-stream-factory.js'
 
 import { BlockStreamClient, PortalClientOptions, castBlocks } from '../portal-client/index.js'
 import * as evm from '../portal-client/query/evm.js'
-import { EvmPortalData, EvmQueryBuilder } from './evm-query-builder.js'
+import { EvmQueryBuilder, evmQuery } from './evm-query-builder.js'
 import { EvmSchemaPresetName, effectiveSchemaRules, presetsOfSource } from './evm-schemas.js'
 import type { EvmOutputs, EvmPortalRules, EvmStreamChecks, EvmStreamData } from './evm-stream-checks.js'
 
@@ -28,30 +18,7 @@ export type { EvmOutputs, EvmPortalRules, EvmStreamChecks, EvmStreamData } from 
 /** Where `evmPortalStream` reads blocks from. */
 export type EvmPortal = string | PortalClientOptions | BlockStreamClient
 
-export interface EvmPortalStreamOptions<
-  Out extends EvmOutputs,
-  S extends EvmSchemaRules | undefined = undefined,
-  P extends EvmPortal = EvmPortal,
-> {
-  /**
-   * Globally unique, stable identifier for this pipe.
-   * Targets use it as a cursor key to persist progress — two pipes with the
-   * same `id` will share (and overwrite) each other's cursor.
-   */
-  id: string
-  /**
-   * A portal dataset URL, portal client options or a client. On a URL of a dataset of
-   * `evmSchemaDatasets`, the stream applies the dataset's preset from `evmSchemas`. When the URL is
-   * not a literal, the block type has the fields that any preset relaxes as optional. A client gets
-   * no preset: set `schema` to the preset of its chain.
-   */
-  portal: P
-  outputs: Out
-  cache?: PortalCache
-  metrics?: MetricsServer
-  logger?: Logger | LogLevel
-  profiler?: boolean | SpanHooks
-  progress?: ProgressTrackerOptions
+export type EvmSchemaOption<S extends EvmSchemaRules | undefined> = {
   /**
    * Relaxes the block schema for a chain whose data breaks it, such as `null` in a field that the
    * default schema requires. A field that a rule makes optional is optional in the block type too.
@@ -69,11 +36,17 @@ export interface EvmPortalStreamOptions<
   schema?: S
 }
 
+/**
+ * Streams EVM data from a portal. On a `portal` URL of a dataset of `evmSchemaDatasets`, the stream
+ * applies the dataset's preset from `evmSchemas`. When the URL is not a literal, the block type has
+ * the fields that any preset relaxes as optional. A client gets no preset: set `schema` to the preset
+ * of its chain.
+ */
 export function evmPortalStream<
   Out extends EvmOutputs,
   const S extends EvmSchemaRules | undefined = undefined,
   const P extends EvmPortal = EvmPortal,
->(options: EvmPortalStreamOptions<Out, S, P> & EvmStreamChecks<Out, S, EvmPortalRules<P, S>>) {
+>(options: ChainStreamOptions<Out, P> & EvmSchemaOption<S> & EvmStreamChecks<Out, S, EvmPortalRules<P, S>>) {
   return createEvmPortalStream<Out, EvmPortalRules<P, S>>(options, presetsOfSource(options.portal))
 }
 
@@ -82,23 +55,11 @@ export function evmPortalStream<
  * `E` is the type of the rules that the stream applies, and `presets` the presets of its source.
  */
 export function createEvmPortalStream<Out extends EvmOutputs, E extends EvmSchemaRules | undefined>(
-  {
-    id,
-    portal,
-    outputs,
-    cache,
-    logger,
-    metrics,
-    profiler,
-    progress,
-    schema: rules,
-  }: EvmPortalStreamOptions<Out, EvmSchemaRules | undefined>,
+  options: ChainStreamOptions<Out> & EvmSchemaOption<EvmSchemaRules | undefined>,
   presets: readonly EvmSchemaPresetName[],
 ) {
   type F = { block: { hash: true; number: true } }
-  const query = new EvmQueryBuilder<F>().addFields({
-    block: { hash: true, number: true },
-  })
+  const rules = options.schema
 
   // Checks the rules before the merge, because the merge drops a field rule that is not an object.
   const ownSchema = evm.prepareBlockSchema(rules)
@@ -116,31 +77,15 @@ export function createEvmPortalStream<Out extends EvmOutputs, E extends EvmSchem
     return schema
   }
 
-  return new PortalStream<EvmQueryBuilder<F>, EvmStreamData<Out, E>>({
-    id,
-    portal,
-    query,
-    cache,
-    logger,
-    metrics,
-    profiler,
-    transformers: [
-      progressTracker({
-        interval: progress?.interval,
-        onStart: progress?.onStart,
-        onProgress: progress?.onProgress,
-      }),
-      createTransformer<EvmPortalData<F>, EvmPortalData<F>>({
-        profiler: { name: 'normalize data' },
-        transform: (data, ctx) => {
-          const query: evm.Query = ctx.stream.query.raw
+  return createChainStream<EvmQueryBuilder<F>, EvmStreamData<Out, E>>(
+    evmQuery().addFields({ block: { hash: true, number: true } }),
+    options,
+    (data, ctx) => {
+      const query: evm.Query = ctx.stream.query.raw
 
-          return castBlocks(schemaOf(query.fields), data, (failure) =>
-            evm.schemaRuleHint(failure, { merge: rules !== undefined }),
-          )
-        },
-      }),
-      mergeOutputs(outputs),
-    ],
-  })
+      return castBlocks(schemaOf(query.fields), data, (failure) =>
+        evm.schemaRuleHint(failure, { merge: rules !== undefined }),
+      )
+    },
+  )
 }

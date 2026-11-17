@@ -3,7 +3,8 @@ import { mergeDeep } from '~/internal/object/merge-deep.js'
 
 import { QueryBuilder, RequestFamilies, RequestOptions } from '../core/query-builder.js'
 import * as solana from '../portal-client/query/solana.js'
-import { SolanaPortalData } from './solana-portal-source.js'
+
+export type SolanaPortalData<F extends solana.FieldSelection> = solana.Block<F>[]
 
 type SolanaTransformerOut<F extends solana.FieldSelection> = QueryAwareTransformer<
   SolanaPortalData<F>,

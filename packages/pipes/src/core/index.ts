@@ -13,6 +13,7 @@ export * from './metrics-server.js'
 export * from './output.js'
 export * from './portal-range.js'
 export * from './portal-source.js'
+export type { ChainStreamOptions, StreamData } from './portal-stream-factory.js'
 export type { Profiler, ProfilerOptions, SpanHooks } from './profiling.js'
 // `StreamInfo.state.ranges` is typed with it, so the name has to be reachable by consumers.
 export type { Range } from './query-builder.js'
