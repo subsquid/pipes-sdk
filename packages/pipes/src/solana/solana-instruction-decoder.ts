@@ -12,8 +12,7 @@ import {
 import { arrayify } from '~/internal/array.js'
 import { FieldSelection, Instruction, TokenBalance, Transaction } from '~/portal-client/query/solana.js'
 
-import type { SolanaPortalData } from './solana-portal-source.js'
-import { SolanaQueryBuilder, solanaQuery } from './solana-query-builder.js'
+import { SolanaPortalData, SolanaQueryBuilder, solanaQuery } from './solana-query-builder.js'
 import { getInstructionD1, getInstructionD2, getInstructionD4, getInstructionD8 } from './types.js'
 
 const decodedEventFields = {

@@ -702,6 +702,15 @@ recommended entry point for a single portal.
 `evmQuery().includeAllBlocks(range?)` asks the Portal for every block in the range, including blocks
 that no request matches.
 
+### 13. One set of stream types for all chains
+
+The portal streams of all chains take `ChainStreamOptions<Out>` and yield `StreamData<Out>`, both
+exported from `@subsquid/pipes`. The EVM stream adds the `schema` option, and `EvmStreamData` applies
+its rules to the block type. Each chain exports `XFieldSelection`, `XPortalData<F>` and `XOutputs`,
+where `X` is the chain name.
+
+The `portal` option of every chain also accepts a `BlockStreamClient`.
+
 ---
 
 ## Fixes
