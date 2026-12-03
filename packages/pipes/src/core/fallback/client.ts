@@ -99,6 +99,11 @@ type Source = {
   readonly health: SourceHealth
   head: HeadSample | undefined
   /**
+   * A head request is out, possibly for a poll that timed out: a timeout stops the wait, not the
+   * request. A source gets one at a time; a poll that finds one out sends none and records nothing.
+   */
+  headInFlight: boolean
+  /**
    * Left for not making progress: it must be level with the pipe before it is driven again
    * (ADR-25 §4). It outlives the stream, so a stream restarted after a fork does not select an
    * exhausted finalized-only source straight back into the stall.
@@ -191,6 +196,7 @@ export class FallbackClient implements BlockStreamClient {
       probeCapability: s.probeCapability,
       health: new SourceHealth(this.#detection, probed(s)),
       head: undefined,
+      headInFlight: false,
       leftUnproductive: false,
       run: idleRun(),
     }))
@@ -630,14 +636,18 @@ export class FallbackClient implements BlockStreamClient {
       return cached.value
     }
 
+    // The request in flight answers for this poll too (`#recordLateHead`). It already counted as
+    // a failure if it timed out, so this poll records nothing.
+    if (source.headInFlight) {
+      return cached?.value
+    }
+
+    // Each source at its own commitment unless the stream forces one (WP-66).
+    const headOptions = run.finalized != null ? { finalized: run.finalized } : undefined
+    const request = this.#requestHead(source, headOptions)
+
     try {
-      // Each source at its own commitment unless the stream forces one; the cheaper number-only
-      // poll when the client has it (WP-66).
-      const client = source.client
-      const headOptions = run.finalized != null ? { finalized: run.finalized } : undefined
-      const value = client.getHeight
-        ? await this.#headWithTimeout(client.getHeight(headOptions))
-        : (await this.#headWithTimeout(client.getHead(headOptions)))?.number
+      const value = await this.#headWithTimeout(request)
 
       source.head = { value, at: now, cursorAt, finalized: run.finalized }
       if (value != null) {
@@ -647,11 +657,54 @@ export class FallbackClient implements BlockStreamClient {
 
       return value
     } catch (e) {
-      source.head = { value: undefined, at: now, cursorAt, finalized: run.finalized }
+      const failed: HeadSample = { value: undefined, at: now, cursorAt, finalized: run.finalized }
+      source.head = failed
+      this.#recordLateHead(source, request, failed)
       this.#failSource(source, classifyError('liveness', e))
 
       return undefined
     }
+  }
+
+  /** The cheaper number-only poll when the client has it (WP-66). */
+  #requestHead(source: Source, headOptions: { finalized: boolean } | undefined): Promise<number | undefined> {
+    const client = source.client
+    const request = (async () => {
+      if (client.getHeight) {
+        return client.getHeight(headOptions)
+      }
+
+      return (await client.getHead(headOptions))?.number
+    })()
+
+    source.headInFlight = true
+    request.then(
+      () => {
+        source.headInFlight = false
+      },
+      () => {
+        source.headInFlight = false
+      },
+    )
+
+    return request
+  }
+
+  /**
+   * An answer that arrives after its poll timed out replaces that poll's failure, unless a newer
+   * sample replaced it first. A standby slower than `headPollTimeoutMs` would otherwise supply no
+   * head at all. It proves no liveness: the poll already counted as a failure. It is cached from
+   * when it came, and keeps the pipe position its request was sent at.
+   */
+  #recordLateHead(source: Source, request: Promise<number | undefined>, failed: HeadSample): void {
+    request.then(
+      (value) => {
+        if (source.head === failed) {
+          source.head = { ...failed, value, at: this.#detection.clock() }
+        }
+      },
+      () => {},
+    )
   }
 
   /**

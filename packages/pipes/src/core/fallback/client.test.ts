@@ -1308,6 +1308,129 @@ describe('FallbackClient — head-poll timeout (robustness)', () => {
   }, 5000)
 })
 
+describe('FallbackClient — slow and stuck heads', () => {
+  it('counts one slow head request as one liveness failure, and keeps its late answer', async () => {
+    let now = 0
+    const s0 = source('s0', async function* () {
+      yield batch(1)
+      now = 1500
+      yield batch(2)
+      await wait(40)
+      yield batch(3)
+      yield batch(4)
+    })
+    let calls = 0
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => {
+        calls++
+        if (calls > 1) {
+          return hang()
+        }
+
+        await wait(30)
+
+        return cursor(100)
+      },
+    )
+    const fb = fallback([s0, s1], { clock: () => now, headPollTimeoutMs: 10, headTtlMs: 1000 })
+
+    const chainHeads: (number | undefined)[] = []
+    const health: string[] = []
+    for await (const _ of fb.getStream(QUERY)) {
+      chainHeads.push(fb.metrics().chainHead)
+      health.push(fb.metrics().sources[1].health)
+    }
+
+    expect(chainHeads).toEqual([undefined, 1, 2, 100])
+    expect(health).not.toContain('unhealthy')
+    expect(calls).toBe(1)
+  })
+
+  it('uses a standby head that answers after its poll timed out', async () => {
+    const s0 = source('s0', async function* () {
+      yield batch(1)
+      await wait(60)
+      yield batch(2)
+      yield batch(3)
+    })
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => {
+        await wait(30)
+
+        return cursor(100)
+      },
+    )
+    const fb = fallback([s0, s1], { headPollTimeoutMs: 10, headTtlMs: 10_000 })
+
+    // A batch shows the head polled at the boundary before it.
+    const chainHeads: (number | undefined)[] = []
+    for await (const _ of fb.getStream(QUERY)) {
+      chainHeads.push(fb.metrics().chainHead)
+    }
+
+    expect(chainHeads).toEqual([undefined, 1, 100])
+  })
+
+  it('does not let a late head from an earlier stream answer for a later one', async () => {
+    let streams = 0
+    const s0 = source('s0', async function* () {
+      streams++
+      yield batch(1)
+      if (streams === 1) {
+        return
+      }
+
+      await wait(60)
+      yield batch(2)
+      yield batch(3)
+    })
+    let polls = 0
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => {
+        polls++
+        if (polls === 1) {
+          await wait(40)
+
+          return cursor(100)
+        }
+
+        return cursor(200)
+      },
+    )
+    const fb = fallback([s0, s1], { headPollTimeoutMs: 10, headTtlMs: 10_000 })
+
+    await collect(fb)
+    const chainHeads: (number | undefined)[] = []
+    for await (const _ of fb.getStream(QUERY, { finalized: true })) {
+      chainHeads.push(fb.metrics().chainHead)
+    }
+
+    // The later stream's first poll finds the earlier request in flight and skips; the late hot
+    // head must not answer for the finalized commitment, so the next poll asks again.
+    expect(chainHeads).toEqual([undefined, 1, 200])
+    expect(polls).toBe(2)
+  })
+
+  it('sends no head request to a source while an earlier one has not settled', async () => {
+    const s0 = source('s0', async function* () {
+      for (let n = 1; n <= 6; n++) {
+        yield batch(n)
+      }
+    })
+    const s1 = source('s1', async function* () {}, hang)
+    const fb = fallback([s0, s1], { headPollTimeoutMs: 5, headTtlMs: 0, livenessFailThreshold: 100 })
+
+    expect(await collect(fb)).toEqual([1, 2, 3, 4, 5, 6])
+    expect(s1.client.getHead).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('FallbackClient — active capability confirmation', () => {
   it('reaches healthy by serving batches, without the standby capability probe ever running', async () => {
     let probed = 0
