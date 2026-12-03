@@ -40,7 +40,7 @@ function batch(n: number, opts: { hash?: string; finalized?: number } = {}): Str
 
 type StreamFn = (query: any) => AsyncGenerator<StreamData<WireBlock>>
 type HeadFn = () => Promise<BlockRef | undefined>
-type ProbeFn = () => Promise<{ ok: boolean; cause?: any }>
+type ProbeFn = (atCursor?: BlockCursor, signal?: AbortSignal) => Promise<{ ok: boolean; cause?: any }>
 
 type MockSource = FallbackClientSource & { reads: any[] }
 
@@ -1306,6 +1306,103 @@ describe('FallbackClient — head-poll timeout (robustness)', () => {
     expect(s1health.health).toBe('unhealthy')
     expect(s1health.cause).toMatchObject({ check: 'liveness', reason: 'timeout' })
   }, 5000)
+})
+
+describe('FallbackClient — transient probe failures', () => {
+  it('ends the signal it gives a probe when the stream ends', async () => {
+    let signal: AbortSignal | undefined
+    const s0 = source('s0', async function* () {
+      yield batch(1)
+      await wait(5)
+      yield batch(2)
+    })
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => cursor(10),
+      async (_at?: BlockCursor, probeSignal?: AbortSignal) => {
+        signal = probeSignal
+
+        return { ok: true }
+      },
+    )
+    const fb = fallback([s0, s1])
+
+    await collect(fb)
+
+    expect(signal?.aborted).toBe(true)
+  })
+
+  it('keeps the probe interval when it is longer than the cooldown', async () => {
+    let now = 0
+    let probes = 0
+    const s0 = source('s0', async function* () {
+      yield batch(1)
+      await wait(5)
+      now = 31_000
+      yield batch(2)
+      await wait(5)
+      now = 60_001
+      yield batch(3)
+      await wait(5)
+      yield batch(4)
+    })
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => cursor(10),
+      async () => {
+        probes++
+
+        return { ok: false, transient: true, cause: { check: 'capability', reason: 'http', code: 429, detail: '429' } }
+      },
+    )
+    const fb = fallback([s0, s1], { clock: () => now, headTtlMs: 0, capabilityProbeIntervalMs: 60_000 })
+
+    const probesAtBatch: number[] = []
+    for await (const _ of fb.getStream(QUERY)) {
+      probesAtBatch.push(probes)
+    }
+
+    expect(probesAtBatch).toEqual([0, 1, 1, 2])
+  })
+
+  it('counts a transient probe failure against liveness and probes again after the cooldown', async () => {
+    let now = 0
+    let probes = 0
+    const s0 = source('s0', async function* () {
+      yield batch(1)
+      await wait(5)
+      yield batch(2)
+      await wait(5)
+      now = 6000
+      yield batch(3)
+      await wait(5)
+      now = 30_001
+      yield batch(4)
+      await wait(5)
+      yield batch(5)
+    })
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => cursor(10),
+      async () => {
+        probes++
+
+        return { ok: false, transient: true, cause: { check: 'capability', reason: 'http', code: 429, detail: '429' } }
+      },
+    )
+    const fb = fallback([s0, s1], { clock: () => now, headTtlMs: 0 })
+
+    const health: string[] = []
+    for await (const _ of fb.getStream(QUERY)) {
+      health.push(fb.metrics().sources[1].health)
+    }
+
+    expect(health).not.toContain('unhealthy')
+    expect(probes).toBe(2)
+  })
 })
 
 describe('FallbackClient — slow and stuck heads', () => {

@@ -107,7 +107,11 @@ resets on an empty answer does not satisfy this (ADR-25).
 `P-FB-PROBE-INTERVAL-MS`, never concurrently with itself, and time-boxed by
 `P-FB-PROBE-TIMEOUT-MS`. A probe is fire-and-forget: it MUST NOT block a batch boundary. A
 probe verdict that arrives after the read it was issued for has ended MUST be discarded
-(INV-66).
+(INV-66). A probe slice that fails transiently — a rate limit, an overloaded or failing gateway,
+a dropped connection — says nothing about capability: it is read again after each pause of
+`P-FB-PROBE-RETRY-MS`, and if it still fails, the failure counts as a liveness failure and the
+next probe waits `P-FB-COOLDOWN-MS`, and never less than `P-FB-PROBE-INTERVAL-MS`. A timeout is not transient here, and a refusal to serve the
+query is a capability failure. When its read ends, a probe stops its request in flight and sends no new one.
 
 **WP-66 — Head polling.** Each source's head is polled at *its own* commitment unless the
 read has a forced commitment, in which case that one applies to every source. Polls are
