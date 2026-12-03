@@ -67,7 +67,13 @@ sink MUST NOT make a healthy source look stalled.
 source was abandoned — the pipe reads the most-preferred source that is not `unhealthy`
 and not `behind` (DEF-67); a `behind` source is read only when it is the sole one left
 (ADR-25 §4). With none, it waits `P-FB-ALLDOWN-POLL-MS` and selects again; once the configured all-down
-timeout (unbounded by default) has elapsed, it fails the read.
+timeout (unbounded by default) has elapsed, it fails the read. Among the sources that are not
+`behind` — or among the `behind` ones, when no other is eligible — a source that failed while read
+since the last delivered batch is selected again only when every other one has also failed since
+then. Only a batch that carries blocks, read as valid, ends the round; an empty batch is not
+progress (DEF-69): a failure slower than `P-FB-COOLDOWN-MS`, such as a request timeout, lets the
+first failed source return to `unknown` before the next one fails, and the most-preferred rule
+alone would alternate between the two and never reach a third.
 
 **WP-61 — Reading and resuming.** The pipe reads the active source from the position
 after the last block delivered to the sink, anchored to that block's hash. This is the
