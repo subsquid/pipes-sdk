@@ -40,9 +40,10 @@ export interface FallbackClientSource {
   /**
    * Custom capability probe for this source, replacing the generic one built from the stream's
    * query. It should confirm the source can serve the configured data at `atCursor` and
-   * resolve not-`ok` (with a cause) when it cannot.
+   * resolve not-`ok` (with a cause) when it cannot. `signal` ends with the stream: the verdict then
+   * counts for nothing, so a probe should stop sending requests.
    */
-  probeCapability?: (atCursor?: BlockCursor) => Promise<ProbeResult>
+  probeCapability?: (atCursor?: BlockCursor, signal?: AbortSignal) => Promise<ProbeResult>
 }
 
 export interface FallbackClientOptions {
@@ -76,7 +77,7 @@ export interface FallbackMetrics {
 /** Blocks of ordinary ingestion jitter tolerated when `maxLagBlocks` is disabled (see `#isBehind`). */
 const DEFAULT_BEHIND_ALLOWANCE = 10
 
-type Probe = (atCursor?: BlockCursor) => Promise<ProbeResult>
+type Probe = (atCursor?: BlockCursor, signal?: AbortSignal) => Promise<ProbeResult>
 
 /** One source's probe state for the stream in flight: a probe is built from that stream's query. */
 type SourceRun = {
@@ -84,7 +85,7 @@ type SourceRun = {
   /** A probe is in flight; one source never has two. */
   probing: boolean
   /** Throttles the full-query standby probe. */
-  lastProbeAt: number
+  nextProbeAt: number
 }
 
 /** A head poll, with the clock, the pipe position and the forced commitment it was sampled at. */
@@ -143,6 +144,8 @@ type StreamRun = {
    * down while the next one fails, and selection would go back and forth between the two.
    */
   exhausted: Set<Source>
+  /** Aborts when the stream ends, so work started for it, such as a probe, stops. */
+  ended: AbortController
 }
 
 /** How a read of one source ended while the stream goes on. */
@@ -152,7 +155,7 @@ type Handoff = { type: 'fail'; cause: SourceErrorInfo } | { type: 'use'; source:
 type Fetched = IteratorResult<StreamData<any>> | { error: unknown } | { failover: SourceErrorInfo }
 
 function idleRun(probe?: Probe): SourceRun {
-  return { probe, probing: false, lastProbeAt: 0 }
+  return { probe, probing: false, nextProbeAt: 0 }
 }
 
 /**
@@ -297,6 +300,7 @@ export class FallbackClient implements BlockStreamClient {
       yield* this.#drive(query, options?.request?.abort)
     } finally {
       // A probe still out now answers for no stream (OB-60).
+      this.#current?.ended.abort()
       this.#current = undefined
       this.#active = undefined
     }
@@ -336,6 +340,7 @@ export class FallbackClient implements BlockStreamClient {
       reference: undefined,
       allDownSince: undefined,
       exhausted: new Set(),
+      ended: new AbortController(),
     }
   }
 
@@ -721,11 +726,11 @@ export class FallbackClient implements BlockStreamClient {
     }
 
     const now = this.#detection.clock()
-    if (now - sourceRun.lastProbeAt < this.#detection.capabilityProbeIntervalMs) {
+    if (now < sourceRun.nextProbeAt) {
       return
     }
 
-    sourceRun.lastProbeAt = now
+    sourceRun.nextProbeAt = now + this.#detection.capabilityProbeIntervalMs
     sourceRun.probing = true
     void this.#probeCapability(source, probe, run)
   }
@@ -736,10 +741,12 @@ export class FallbackClient implements BlockStreamClient {
     const cursor = run.cursor
 
     let cause: SourceErrorInfo | undefined
+    let transient = false
     try {
-      const result = await probe(cursor)
+      const result = await probe(cursor, run.ended.signal)
       if (!result.ok) {
         cause = result.cause ?? capabilityFailure('probe reported not-capable')
+        transient = result.transient === true
       }
     } catch (e) {
       cause = classifyError('capability', e)
@@ -752,11 +759,22 @@ export class FallbackClient implements BlockStreamClient {
       return
     }
 
-    if (cause) {
-      this.#failSource(source, cause)
-    } else {
+    if (!cause) {
       source.health.onServed()
+
+      return
     }
+
+    if (transient) {
+      // A source that could not answer says nothing about what it can serve: ask it again later.
+      const afterCooldown = this.#detection.clock() + this.#detection.cooldownMs
+      sourceRun.nextProbeAt = Math.max(sourceRun.nextProbeAt, afterCooldown)
+      this.#failSource(source, { ...cause, check: 'liveness' })
+
+      return
+    }
+
+    this.#failSource(source, cause)
   }
 
   /** `iterator.next()` under the stall clock. A source error comes back as a value, never a throw. */

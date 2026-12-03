@@ -1,6 +1,60 @@
+import { HttpResponse, HttpTimeoutError, HttpError as RpcHttpError } from '@subsquid/http-client'
+import { RetryError, RpcConnectionError } from '@subsquid/rpc-client'
 import { describe, expect, it } from 'vitest'
 
-import { capabilityFailure, classifyError, redactText, redactUrl } from './diagnostics.js'
+import { HttpError } from '~/http-client/index.js'
+
+import { capabilityFailure, classifyError, isTransientError, redactText, redactUrl } from './diagnostics.js'
+
+function rpcHttpError(status: number, body: unknown = ''): RpcHttpError {
+  const headers = new Headers() as unknown as ConstructorParameters<typeof HttpResponse>[3]
+
+  return new RpcHttpError(new HttpResponse(1, 'http://rpc.invalid', status, headers, body, false))
+}
+
+function portalHttpError(status: number): HttpError {
+  return new HttpError({ status, url: 'http://portal.invalid', body: '' } as never)
+}
+
+describe('isTransientError', () => {
+  it.each([429, 502, 503, 520, 521, 522, 523, 529])('retries HTTP %i', (status) => {
+    expect(isTransientError(rpcHttpError(status))).toBe(true)
+    expect(isTransientError(portalHttpError(status))).toBe(true)
+  })
+
+  it.each([400, 401, 403, 404, 408, 504, 524])('does not retry HTTP %i', (status) => {
+    expect(isTransientError(rpcHttpError(status))).toBe(false)
+  })
+
+  it('retries a 500 from a proxy, not a JSON-RPC error a node sends with a 500', () => {
+    const rpcError = { jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'execution reverted' } }
+
+    expect(isTransientError(rpcHttpError(500, '<html>Bad gateway</html>'))).toBe(true)
+    expect(isTransientError(rpcHttpError(500, rpcError))).toBe(false)
+    expect(isTransientError(rpcHttpError(500, JSON.stringify([rpcError])))).toBe(false)
+  })
+
+  it('retries a dropped connection', () => {
+    expect(isTransientError(new RpcConnectionError('socket hang up'))).toBe(true)
+    expect(isTransientError(new TypeError('fetch failed'))).toBe(true)
+    expect(isTransientError(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }))).toBe(true)
+  })
+
+  it('retries a RetryError', () => {
+    expect(isTransientError(new RetryError('try again'))).toBe(true)
+  })
+
+  it('does not retry a timeout', () => {
+    expect(isTransientError(new HttpTimeoutError(30_000))).toBe(false)
+    expect(isTransientError(new RpcConnectionError('request timed out'))).toBe(false)
+    expect(isTransientError(new Error('probe timed out after 30000ms'))).toBe(false)
+  })
+
+  it('does not retry any other error', () => {
+    expect(isTransientError(new Error('the method trace_block does not exist'))).toBe(false)
+    expect(isTransientError(undefined)).toBe(false)
+  })
+})
 
 describe('redactUrl', () => {
   it('strips the fragment, which can also carry a token', () => {
