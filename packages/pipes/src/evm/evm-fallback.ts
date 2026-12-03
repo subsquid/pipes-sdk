@@ -58,7 +58,8 @@ export interface EvmFallbackOptions {
   strategy?: FallbackStrategyOptions
   /**
    * How many times a source retries a retryable transport failure before the fallback takes over.
-   * Default 3. Per-source transport settings win over this.
+   * Default 3 for a portal and 2 for an RPC endpoint. An RPC endpoint never retries a timeout.
+   * Per-source transport settings win over this.
    */
   sourceRetries?: number
   /**
@@ -72,6 +73,18 @@ export interface EvmFallbackOptions {
 
 /** A lone portal retries forever; in a list another source can serve, so the budget is short. */
 const DEFAULT_SOURCE_RETRIES = 3
+
+/**
+ * Transport defaults of an RPC endpoint in a list. A stuck request must fail before the next source
+ * can take over, and an abandoned head poll keeps a `capacity` slot until it settles. A timeout is
+ * not retried: each retry costs the full timeout again. The first pause outlasts a rate limiter.
+ */
+const LISTED_RPC_DEFAULTS = {
+  requestTimeout: 30_000,
+  retryAttempts: 2,
+  retryTimeouts: false,
+  retrySchedule: [1000, 3000],
+} satisfies Partial<EvmRpcConnectionOptions>
 
 /** A ready-made `HttpClient` is passed through: its owner has configured it. */
 function portalHttp(options: EvmFallbackOptions, http: PortalClientOptions['http']): PortalClientOptions['http'] {
@@ -89,7 +102,7 @@ function portalHttp(options: EvmFallbackOptions, http: PortalClientOptions['http
 /** Build a {@link FallbackClient} over an ordered list of EVM source specs. */
 export function createEvmFallbackClient(specs: EvmSourceSpec[], options: EvmFallbackOptions = {}): FallbackClient {
   return new FallbackClient({
-    sources: specs.map((spec, i) => createSource(spec, i, options)),
+    sources: specs.map((spec, i) => createSource(spec, i, { options, listed: true })),
     detection: options.detection,
     strategy: options.strategy,
     logger: options.logger,
@@ -108,7 +121,7 @@ export function resolveEvmSource(
   }
 
   if (source.type === 'rpc' || source.type === 'custom') {
-    return createSource(source, 0, {}).client
+    return createSource(source, 0, { options: {}, listed: false }).client
   }
 
   const { type: _type, name: _name, ...portalOptions } = source
@@ -116,7 +129,12 @@ export function resolveEvmSource(
   return portalOptions
 }
 
-function createSource(spec: EvmSourceSpec, i: number, options: EvmFallbackOptions): FallbackClientSource {
+/** `listed`: the source is one entry of a fallback list, not a lone source. */
+function createSource(
+  spec: EvmSourceSpec,
+  i: number,
+  { options, listed }: { options: EvmFallbackOptions; listed: boolean },
+): FallbackClientSource {
   if (typeof spec === 'string') {
     spec = { url: spec }
   }
@@ -130,7 +148,8 @@ function createSource(spec: EvmSourceSpec, i: number, options: EvmFallbackOption
   }
 
   if (spec.type === 'rpc') {
-    const { type: _type, name = `rpc-${i}`, method, strideSize, strideConcurrency, finalized, ...rpc } = spec
+    const { type: _type, name = `rpc-${i}`, method, strideSize, strideConcurrency, finalized, ...connection } = spec
+    const rpc = listed ? listedRpcConnection(connection, options) : connection
 
     return {
       name,
@@ -155,6 +174,21 @@ function createSource(spec: EvmSourceSpec, i: number, options: EvmFallbackOption
       http: portalHttp(options, portalOptions.http),
     }),
   }
+}
+
+/** The transport settings of an RPC endpoint in a list: the defaults, under the caller's own. */
+export function listedRpcConnection(
+  connection: EvmRpcConnectionOptions,
+  options: EvmFallbackOptions,
+): EvmRpcConnectionOptions {
+  const retryAttempts = options.sourceRetries ?? LISTED_RPC_DEFAULTS.retryAttempts
+
+  return { ...LISTED_RPC_DEFAULTS, retryAttempts, ...withoutUndefined(connection), url: connection.url }
+}
+
+/** `{ requestTimeout: undefined }` means "not set" and keeps the default. */
+function withoutUndefined<T extends object>(value: T): Partial<T> {
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as Partial<T>
 }
 
 // evm-rpc's own peers are listed too: a consumer who installs only the first two still misses them.

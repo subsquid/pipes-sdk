@@ -22,10 +22,10 @@ const networkDependencies: Record<NetworkType, Record<string, string>> = {
 // Optional peerDependencies of @subsquid/pipes required by the `{ type: 'rpc' }`
 // source. Keep in sync with packages/pipes/package.json peerDependencies.
 const rpcFallbackDependencies: Record<string, string> = {
-  '@subsquid/evm-rpc': '^0.0.2',
-  '@subsquid/evm-normalization': '^0.0.2',
-  '@subsquid/rpc-client': '^4.15.1',
-  '@subsquid/http-client': '^1.8.1',
+  '@subsquid/evm-rpc': '^0.5.0',
+  '@subsquid/evm-normalization': '^0.2.2',
+  '@subsquid/rpc-client': '^4.20.0',
+  '@subsquid/http-client': '^1.10.0',
 }
 
 const baseDevDependencies: Record<string, string> = {
