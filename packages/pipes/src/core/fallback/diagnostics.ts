@@ -119,6 +119,56 @@ export function classifyError(check: FailedCheck, err: unknown): SourceErrorInfo
   return { check, reason, code, endpoint, detail: redactText(detail) }
 }
 
+/** Statuses of a rate limit or of an overloaded or failing gateway. A gateway timeout is not one. */
+const TRANSIENT_HTTP_STATUSES = new Set([429, 502, 503, 520, 521, 522, 523, 529])
+
+/** Messages of a dropped connection, as `fetch` implementations word them. */
+const DROPPED_CONNECTION_MESSAGES = new Set(['fetch failed', 'terminated', 'socket hang up'])
+
+/**
+ * Whether a failure can go away on retry: a rate limit, an overloaded or failing gateway, a dropped
+ * connection, or a `RetryError`. A timeout is not: each retry costs the full timeout again. Judged
+ * by name and shape, as {@link classifyError} is, because the error classes come from other packages.
+ */
+export function isTransientError(err: unknown): boolean {
+  const e = err as any
+  const message = typeof e?.message === 'string' ? e.message : ''
+
+  if (e?.name === 'HttpError' && typeof e?.response?.status === 'number') {
+    const status: number = e.response.status
+    // A node answers some JSON-RPC errors with a 500; any other 500 body comes from a failing proxy.
+    const proxyFailure = status === 500 && !isJsonRpcBody(e.response.body)
+
+    return TRANSIENT_HTTP_STATUSES.has(status) || proxyFailure
+  }
+
+  if (/timed out/i.test(message)) {
+    return false
+  }
+
+  const dropped =
+    e?.name === 'RpcConnectionError' ||
+    e?.code === 'ECONNRESET' ||
+    (e instanceof TypeError && DROPPED_CONNECTION_MESSAGES.has(message.toLowerCase()))
+
+  return dropped || e?.constructor?.name === 'RetryError'
+}
+
+function isJsonRpcBody(body: unknown): boolean {
+  const parsed = typeof body === 'string' ? safeParse(body) : body
+  const items = Array.isArray(parsed) ? parsed : [parsed]
+
+  return items.length > 0 && items.every((item) => item != null && typeof item === 'object' && 'jsonrpc' in item)
+}
+
+function safeParse(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
+
 /** Build a {@link SourceErrorInfo} for an internal freshness trip that has no thrown error. */
 export function freshnessFailure(check: FailedCheck, reason: 'stale' | 'lag', detail: string): SourceErrorInfo {
   return { check, reason, detail: `${check} check failed: ${detail}` }

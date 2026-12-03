@@ -37,6 +37,7 @@ Detection thresholds (16). All configurable per pipe; observed values are the de
 | P-FB-SOURCE-RETRIES | transport retry budget for a source in a list, before the failure reaches the machinery (WP-70, ADR-25) | 3 attempts (portal), 2 (JSON-RPC) | same |
 | P-FB-RPC-REQUEST-TIMEOUT-MS | request timeout of a JSON-RPC source in a list (WP-70) | 30000 ms | same |
 | P-FB-RPC-RETRY-SCHEDULE-MS | pauses before the retries of a JSON-RPC source in a list (WP-70) | 1000, 3000 | same |
+| P-FB-PROBE-RETRY-MS | pauses before a probe slice is read again after a transient failure (WP-65); not configurable | 1000, 5000 | same |
 | P-FB-ALLDOWN-TIMEOUT-MS | how long an all-down gap is tolerated before the read fails (LIV-64) | unbounded | same |
 | P-FB-RPC-FORK-WINDOW | canonical blocks that a JSON-RPC source reads below a fork for the fork signal (ADR-25 §6); not configurable | 32 blocks | same |
 

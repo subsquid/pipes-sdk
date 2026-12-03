@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
-import { ForkException, StreamData } from '~/portal-client/index.js'
+import { ForkException, PortalClient, StreamData } from '~/portal-client/index.js'
+import { withPortal } from '~/testing/portal-fixture.js'
 import { StubPortalClient } from '~/testing/stub-portal.js'
 
 import { BlockCursor } from '../types.js'
@@ -79,13 +80,128 @@ describe('makeCapabilityProbe', () => {
     expect(await makeCapabilityProbe(c, QUERY)(cursor(99))).toEqual({ ok: true })
   })
 
+  it('reads the slice again after 1 s and 5 s while it fails transiently', async () => {
+    let reads = 0
+    const c = new StubPortalClient(async function* () {
+      reads++
+      if (reads < 3) {
+        throw httpError(429)
+      }
+
+      yield batch(99)
+    })
+
+    const result = await withFakeTimers(async () => {
+      const probe = makeCapabilityProbe(c, QUERY)(cursor(99))
+      await vi.advanceTimersByTimeAsync(999)
+      expect(reads).toBe(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(reads).toBe(2)
+      await vi.advanceTimersByTimeAsync(5000)
+
+      return probe
+    })
+
+    expect(result).toEqual({ ok: true })
+    expect(reads).toBe(3)
+  })
+
+  it('reports a transient failure when the retries fail too', async () => {
+    const c = new StubPortalClient(async function* () {
+      throw httpError(503)
+    })
+
+    const result = await withFakeTimers(async () => {
+      const probe = makeCapabilityProbe(c, QUERY)(cursor(99))
+      await vi.advanceTimersByTimeAsync(6000)
+
+      return probe
+    })
+
+    expect(result).toMatchObject({ ok: false, transient: true, cause: { reason: 'http', code: 503 } })
+    expect(c.reads).toHaveLength(3)
+  })
+
+  it('stops the retries when its signal ends', async () => {
+    const c = new StubPortalClient(async function* () {
+      throw httpError(503)
+    })
+    const ended = new AbortController()
+
+    const result = await withFakeTimers(async () => {
+      const probe = makeCapabilityProbe(c, QUERY)(cursor(99), ended.signal)
+      await vi.advanceTimersByTimeAsync(500)
+      ended.abort()
+      await vi.advanceTimersByTimeAsync(6000)
+
+      return probe
+    })
+
+    expect(result).toMatchObject({ ok: false, transient: true })
+    expect(c.reads).toHaveLength(1)
+  })
+
+  withPortal('ends the request in flight when its signal ends', async ({ portal }) => {
+    const ended = new AbortController()
+    let received = () => {}
+    const reached = new Promise<void>((resolve) => {
+      received = resolve
+    })
+    const node = await portal({
+      latest: 100,
+      delay: async () => {
+        received()
+        await new Promise((resolve) => ended.signal.addEventListener('abort', resolve))
+      },
+    })
+    node.fail({ status: 503, times: 10 })
+    const client = new PortalClient({ url: node.url, http: { retryAttempts: 5 } })
+
+    const probe = makeCapabilityProbe(client, QUERY)(cursor(99), ended.signal)
+    await reached
+    ended.abort()
+    await new Promise((resolve) => setTimeout(resolve, 700))
+
+    expect(node.requests).toHaveLength(1)
+    await probe
+  })
+
+  it('reads a slice refused for good only once', async () => {
+    const c = new StubPortalClient(async function* () {
+      throw httpError(400)
+    })
+
+    const result = await makeCapabilityProbe(c, QUERY)(cursor(99))
+
+    expect(result).toMatchObject({ ok: false, transient: false })
+    expect(c.reads).toHaveLength(1)
+  })
+
   it('reports not-capable when the slice exceeds the probe timeout', async () => {
     const c = new StubPortalClient(async function* () {
       await new Promise<void>(() => {}) // hang — never yields
     })
     const r = await makeCapabilityProbe(c, QUERY, { timeoutMs: 20 })(cursor(99))
     expect(r.ok).toBe(false)
+    expect(r.transient).toBe(false)
     expect(r.cause?.reason).toBe('timeout')
     expect(r.cause?.detail).toContain('timed out')
+    expect(c.reads).toHaveLength(1)
   })
 })
+
+function httpError(status: number): Error {
+  return Object.assign(new Error(`Got ${status} from https://portal.example/q`), {
+    name: 'HttpError',
+    response: { status, url: 'https://portal.example/q', body: '' },
+  })
+}
+
+async function withFakeTimers<T>(run: () => Promise<T>): Promise<T> {
+  vi.useFakeTimers()
+  try {
+    return await run()
+  } finally {
+    vi.useRealTimers()
+  }
+}
