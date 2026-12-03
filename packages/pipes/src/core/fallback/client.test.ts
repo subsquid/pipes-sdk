@@ -476,6 +476,152 @@ describe('FallbackClient — supervisor', () => {
   }, 5000)
 })
 
+describe('FallbackClient — failover round', () => {
+  /** Fails 31 s after each read, past the 30 s cooldown; ends its stream from the third read on. */
+  function slowFailure(name: string, clock: { now: number }, order: string[]) {
+    let reads = 0
+
+    return source(name, async function* () {
+      order.push(name)
+      reads++
+      if (reads > 2) {
+        return
+      }
+
+      clock.now += 31_000
+      throw new Error(`${name} timed out`)
+    })
+  }
+
+  it('reaches a third source past two whose failures take longer than the cooldown', async () => {
+    const clock = { now: 0 }
+    const order: string[] = []
+    const a = slowFailure('a', clock, order)
+    const b = slowFailure('b', clock, order)
+    const c = source('c', async function* () {
+      order.push('c')
+      yield batch(1)
+    })
+    const fb = fallback([a, b, c], { clock: () => clock.now, maxStalenessMs: null })
+
+    expect(await collect(fb)).toEqual([1])
+    expect(order).toEqual(['a', 'b', 'c'])
+  })
+
+  it('keeps the round when a source answers slowly with a malformed batch', async () => {
+    const clock = { now: 0 }
+    const order: string[] = []
+    const malformed = (name: string) =>
+      source(name, async function* () {
+        order.push(name)
+        if (order.length > 4) {
+          return
+        }
+
+        clock.now += 31_000
+        yield { ...emptyBatch(), blocks: [{} as WireBlock] }
+      })
+    const c = source('c', async function* () {
+      order.push('c')
+      yield batch(1)
+    })
+    const fb = fallback([malformed('a'), malformed('b'), c], { clock: () => clock.now, maxStalenessMs: null })
+
+    expect(await collect(fb)).toEqual([1])
+    expect(order).toEqual(['a', 'b', 'c'])
+  })
+
+  it('keeps the round when sources send empty batches before they stall', async () => {
+    const order: string[] = []
+    const reads = new Map<string, number>()
+    const stalls = (name: string) =>
+      source(
+        name,
+        async function* () {
+          order.push(name)
+          reads.set(name, (reads.get(name) ?? 0) + 1)
+          if (reads.get(name)! > 2) {
+            return
+          }
+
+          yield emptyBatch()
+          await hang()
+        },
+        async () => cursor(10),
+      )
+    const c = source(
+      'c',
+      async function* () {
+        order.push('c')
+        yield batch(5)
+      },
+      async () => cursor(10),
+    )
+    const fb = fallback([stalls('a'), stalls('b'), c], {
+      maxStalenessMs: 30,
+      freshnessTickMs: 5,
+      cooldownMs: 20,
+      headTtlMs: 0,
+    })
+
+    expect(await collect(fb, { type: 'evm', fromBlock: 5 })).toEqual([5])
+    expect(order).toEqual(['a', 'b', 'c'])
+  })
+
+  it('goes on in order when every source keeps failing slower than the cooldown', async () => {
+    const clock = { now: 0 }
+    const order: string[] = []
+    const sources = ['a', 'b', 'c'].map((name) => slowFailure(name, clock, order))
+    const fb = fallback(sources, { clock: () => clock.now, maxStalenessMs: null })
+
+    await collect(fb)
+
+    expect(order).toEqual(['a', 'b', 'c', 'a', 'b', 'c', 'a'])
+  })
+
+  it('starts a new round with the most-preferred source after a batch', async () => {
+    let now = 0
+    const order: string[] = []
+    let aReads = 0
+    const a = source('a', async function* () {
+      order.push('a')
+      aReads++
+      now += 31_000
+      if (aReads === 1) {
+        throw new Error('a timed out')
+      }
+
+      yield batch(3)
+    })
+    let bReads = 0
+    const b = source('b', async function* () {
+      order.push('b')
+      bReads++
+      if (bReads === 1) {
+        yield batch(1)
+        now += 31_000
+        throw new Error('b dropped')
+      }
+
+      yield batch(2)
+    })
+    const c = source('c', async function* () {
+      order.push('c')
+      yield batch(9)
+    })
+    const fb = fallback(
+      [a, b, c],
+      { clock: () => now, maxStalenessMs: null, maxLagBlocks: null },
+      {
+        strategy: { preferPrimary: 'onFailureOnly' },
+      },
+    )
+
+    expect(await collect(fb)).toEqual([1, 3])
+    expect(order).toEqual(['a', 'b', 'a'])
+  })
+})
+
 describe('FallbackClient — metrics', () => {
   it('reports no active source and no freshness gauges once the stream ends (OB-60, OB-63)', async () => {
     const s0 = source('s0', async function* () {
