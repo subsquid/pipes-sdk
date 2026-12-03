@@ -132,6 +132,12 @@ type StreamRun = {
    * so a source back from cooldown that fails again does not restart the all-down timeout (LIV-64).
    */
   allDownSince: number | undefined
+  /**
+   * Sources failed while driven since the last batch. Selection passes over them until every other
+   * source was tried: a failure slower than `cooldownMs`, such as a timeout, lets the first one cool
+   * down while the next one fails, and selection would go back and forth between the two.
+   */
+  exhausted: Set<Source>
 }
 
 /** How a read of one source ended while the stream goes on. */
@@ -323,6 +329,7 @@ export class FallbackClient implements BlockStreamClient {
       requestSince: undefined,
       reference: undefined,
       allDownSince: undefined,
+      exhausted: new Set(),
     }
   }
 
@@ -354,6 +361,7 @@ export class FallbackClient implements BlockStreamClient {
         continue
       }
 
+      this.#current!.exhausted.add(active)
       this.#failSource(active, handoff.cause)
     }
   }
@@ -406,6 +414,9 @@ export class FallbackClient implements BlockStreamClient {
             // A malformed batch is the source's fault: resume before it on another source.
             return this.#asFault(e, abort)
           }
+
+          // Only progress ends the round: an empty batch is an answer, not progress (DEF-69).
+          run.exhausted.clear()
         }
 
         yield batch as StreamData<GetBlock<Q>>
@@ -493,12 +504,15 @@ export class FallbackClient implements BlockStreamClient {
   }
 
   #snapshot(): SourceSnapshot[] {
+    const exhausted = this.#current?.exhausted
+
     return this.#sources.map((s) => ({
       index: s.index,
       health: s.health.state,
       active: s === this.#active,
       head: s.head?.value,
       behind: this.#isBehind(s),
+      exhausted: exhausted?.has(s) ?? false,
     }))
   }
 
@@ -522,7 +536,13 @@ export class FallbackClient implements BlockStreamClient {
       const command = this.#decide({ type: 'select' }, allDownMs)
 
       if (command.action === 'use') {
-        return this.#sources[command.index]
+        const source = this.#sources[command.index]
+        // Every eligible source failed in this round: the next round starts with this one.
+        if (run.exhausted.has(source)) {
+          run.exhausted.clear()
+        }
+
+        return source
       }
 
       this.#active = undefined
