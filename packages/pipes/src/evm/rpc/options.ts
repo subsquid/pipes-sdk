@@ -18,6 +18,12 @@ export interface EvmRpcConnectionOptions {
   rateLimit?: number
   /** Request timeout in ms. */
   requestTimeout?: number
+  /** Retries of a failed request before it fails. */
+  retryAttempts?: number
+  /** Pauses in ms before each retry; the last one repeats. */
+  retrySchedule?: number[]
+  /** Whether a request that timed out is retried. */
+  retryTimeouts?: boolean
   /** Whether HTTP 500 / RPC internal errors should be treated as retryable. */
   retryInternalServerErrors?: boolean
 }

@@ -138,7 +138,12 @@ source performs (ADR-10). Both
 extremes are wrong here: retrying forever waits on a struggling source instead of using
 the standby that exists for it, and not retrying at all spends a switch on every transient
 status. Settings supplied for a specific source override this, and a pre-built transport
-client is used as given.
+client is used as given. A JSON-RPC source in a list also bounds each request
+(`P-FB-RPC-REQUEST-TIMEOUT-MS`) and never retries a timeout, because each retry costs the full
+timeout again; it retries other transport failures after the pauses of
+`P-FB-RPC-RETRY-SCHEDULE-MS`, the first long enough to outlast a rate limiter. Without a
+request timeout a stuck request never reaches the machinery, and each poll the machinery stops
+waiting for keeps a slot of the client's request capacity.
 
 ## Deliberately unspecified
 
