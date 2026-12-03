@@ -194,17 +194,17 @@ importers:
         specifier: 0.3.0
         version: 0.3.0
       '@subsquid/evm-normalization':
-        specifier: ^0.0.2
-        version: 0.0.2(@subsquid/http-client@1.9.0)(@subsquid/logger@1.6.0)(@subsquid/rpc-client@4.17.0)
+        specifier: ^0.2.2
+        version: 0.2.2(@subsquid/http-client@1.10.0)(@subsquid/logger@1.6.0)(@subsquid/rpc-client@4.20.0)
       '@subsquid/evm-rpc':
-        specifier: ^0.0.2
-        version: 0.0.2(@subsquid/http-client@1.9.0)(@subsquid/rpc-client@4.17.0)
+        specifier: ^0.5.0
+        version: 0.5.0(@subsquid/http-client@1.10.0)(@subsquid/rpc-client@4.20.0)
       '@subsquid/http-client':
-        specifier: ^1.8.1
-        version: 1.9.0
+        specifier: ^1.10.0
+        version: 1.10.0
       '@subsquid/rpc-client':
-        specifier: ^4.15.1
-        version: 4.17.0
+        specifier: ^4.20.0
+        version: 4.20.0
       '@types/better-sqlite3':
         specifier: 9.6.0
         version: 9.6.0
@@ -2938,14 +2938,17 @@ packages:
   '@subsquid/evm-codec@0.3.0':
     resolution: {integrity: sha512-W6EIiC7MJN2oWdbgzpUSDop+UtROdFAlvsrzc10g3AnCAaK31nH59tkTjylRxgECewWFCFWZrwsVp+a+lwvXMA==}
 
-  '@subsquid/evm-normalization@0.0.2':
-    resolution: {integrity: sha512-Aays6fkgicKmX8FFHDtFcRMlGMkuMvAzEDW1Jm7/y/jcKTJO87tv1Bj2BL+uUEt5IlPE4wbsp5o34k+w/ThsQA==}
+  '@subsquid/evm-normalization@0.2.2':
+    resolution: {integrity: sha512-SUyPSYVh6/LrNS105Nv5zDX0S2J+NOcuzcIGQT9OWk4kdS//8njnNYlD0yn9mXdKUcoeRcO+ndrIRx9GYVti8A==}
 
-  '@subsquid/evm-rpc@0.0.2':
-    resolution: {integrity: sha512-KS/of2cKLcVFc7P2egSVPPnKN7rEA48Ib5ABJFtHGCDDsOBOqa4ykXxlL7e/1LF67KC1WIKNHW24OtISRqdIBg==}
+  '@subsquid/evm-rpc@0.5.0':
+    resolution: {integrity: sha512-kTUYXZwwt3VSjeWhdGZW2lgFo5vdRROSS5YLHUEYQNWVRKZUmvMeLFMmVCEhkrdj+gcYjKsv3YvMAs8y3VRIGw==}
     peerDependencies:
-      '@subsquid/http-client': ^1.8.1
-      '@subsquid/rpc-client': ^4.15.1
+      '@subsquid/http-client': ^1.10.0
+      '@subsquid/rpc-client': ^4.19.0
+
+  '@subsquid/http-client@1.10.0':
+    resolution: {integrity: sha512-p5sM16aNKyWg7NPsFIvGag/k275tsSt4LAzEg4l/6FfuDFlHnjuq0KORhn9cCh4r/yENVF7L+Y/bLGGYI3MsZg==}
 
   '@subsquid/http-client@1.9.0':
     resolution: {integrity: sha512-dKm/xsGOEQ7jwpvPrQVE1plTblTdoiiekmYvkQYnDXN/rwV+qWYXgZ9GCinHffae2FxvCpP8v248+reSC5Rh7A==}
@@ -2958,6 +2961,9 @@ packages:
 
   '@subsquid/rpc-client@4.17.0':
     resolution: {integrity: sha512-LOpMRkWlvbdE3Y9Qsp2ZI+aDY1A+pxBwUnYrx3obyLNwiQloJWXCQfEdmw1Fje1AhZXcHvEwj1lR0i/zrtMwUA==}
+
+  '@subsquid/rpc-client@4.20.0':
+    resolution: {integrity: sha512-YZddr97CvnrS1VxaSMlNbKY89L1BXbt3GUrh527DK1wy+IXaeJStRqKsNBpcwv8Z2LQumNaaeZzV80kj0MiIQw==}
 
   '@subsquid/solana-normalization@0.1.3':
     resolution: {integrity: sha512-6DuK0AsjoSdY3fKrbLwyCzbseDX91E/BYTPDGeoHJV1K8HIs9DWiuG0E1nsFXowiuQK7gSp0T3/QJep8IFfiAw==}
@@ -8591,9 +8597,9 @@ snapshots:
     dependencies:
       '@subsquid/util-internal-hex': 1.2.2
 
-  '@subsquid/evm-normalization@0.0.2(@subsquid/http-client@1.9.0)(@subsquid/logger@1.6.0)(@subsquid/rpc-client@4.17.0)':
+  '@subsquid/evm-normalization@0.2.2(@subsquid/http-client@1.10.0)(@subsquid/logger@1.6.0)(@subsquid/rpc-client@4.20.0)':
     dependencies:
-      '@subsquid/evm-rpc': 0.0.2(@subsquid/http-client@1.9.0)(@subsquid/rpc-client@4.17.0)
+      '@subsquid/evm-rpc': 0.5.0(@subsquid/http-client@1.10.0)(@subsquid/rpc-client@4.20.0)
       '@subsquid/util-internal': 3.3.1
       '@subsquid/util-internal-validation': 0.9.0(@subsquid/logger@1.6.0)
     transitivePeerDependencies:
@@ -8602,14 +8608,14 @@ snapshots:
       - '@subsquid/rpc-client'
       - supports-color
 
-  '@subsquid/evm-rpc@0.0.2(@subsquid/http-client@1.9.0)(@subsquid/rpc-client@4.17.0)':
+  '@subsquid/evm-rpc@0.5.0(@subsquid/http-client@1.10.0)(@subsquid/rpc-client@4.20.0)':
     dependencies:
       '@ethereumjs/mpt': 10.0.0
       '@ethereumjs/rlp': 10.0.0
       '@ethereumjs/util': 10.0.0
-      '@subsquid/http-client': 1.9.0
+      '@subsquid/http-client': 1.10.0
       '@subsquid/logger': 1.6.0
-      '@subsquid/rpc-client': 4.17.0
+      '@subsquid/rpc-client': 4.20.0
       '@subsquid/util-internal': 3.3.1
       '@subsquid/util-internal-data-source': 0.0.0
       '@subsquid/util-internal-hex': 1.2.3
@@ -8619,6 +8625,12 @@ snapshots:
       secp256k1: 5.0.1
     transitivePeerDependencies:
       - supports-color
+
+  '@subsquid/http-client@1.10.0':
+    dependencies:
+      '@subsquid/logger': 1.6.0
+      '@subsquid/util-internal': 3.3.1
+      node-fetch: 3.3.2
 
   '@subsquid/http-client@1.9.0':
     dependencies:
@@ -8640,7 +8652,19 @@ snapshots:
 
   '@subsquid/rpc-client@4.17.0':
     dependencies:
-      '@subsquid/http-client': 1.9.0
+      '@subsquid/http-client': 1.10.0
+      '@subsquid/logger': 1.6.0
+      '@subsquid/util-internal': 3.3.1
+      '@subsquid/util-internal-binary-heap': 1.0.0
+      '@subsquid/util-internal-counters': 1.3.2
+      '@subsquid/util-internal-json-fix-unsafe-integers': 0.0.0
+      websocket: 1.0.35
+    transitivePeerDependencies:
+      - supports-color
+
+  '@subsquid/rpc-client@4.20.0':
+    dependencies:
+      '@subsquid/http-client': 1.10.0
       '@subsquid/logger': 1.6.0
       '@subsquid/util-internal': 3.3.1
       '@subsquid/util-internal-binary-heap': 1.0.0
@@ -8695,9 +8719,9 @@ snapshots:
       '@solana/addresses': 5.5.1(typescript@6.0.3)
       '@solanafm/explorer-kit-idls': 1.1.4(bufferutil@4.0.9)(typescript@6.0.3)(utf-8-validate@6.0.6)
       '@subsquid/borsh': 0.3.0
-      '@subsquid/http-client': 1.9.0
+      '@subsquid/http-client': 1.10.0
       '@subsquid/logger': 1.4.0
-      '@subsquid/rpc-client': 4.17.0
+      '@subsquid/rpc-client': 4.20.0
       '@subsquid/util-internal': 3.2.0
       '@subsquid/util-internal-code-printer': 1.2.2
       '@subsquid/util-internal-commander': 1.4.0(commander@11.1.0)

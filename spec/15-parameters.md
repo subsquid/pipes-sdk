@@ -1,6 +1,6 @@
 # 15 — Parameter registry — MUTABLE
 
-Last updated: 2026-10-23. Observed = current reference-implementation value.
+Last updated: 2026-12-02. Observed = current reference-implementation value.
 Target = ratified contract value; ⚠ = proposed, pending ADR-14.
 
 ## Stream assembly & transport
@@ -34,7 +34,10 @@ Detection thresholds (16). All configurable per pipe; observed values are the de
 | P-FB-HEAD-TTL-MS | head-poll cache lifetime (WP-66) | 5000 ms | same |
 | P-FB-HEAD-TIMEOUT-MS | head-poll time-box, including the aggregate lookup (WP-66, FM-64) | 500 ms | same |
 | P-FB-ALLDOWN-POLL-MS | gap between re-selections while every source is unhealthy (WP-60, LIV-64) | 1000 ms | same |
-| P-FB-SOURCE-RETRIES | transport retry budget for a source in a list, before the failure reaches the machinery (WP-70, ADR-25) | 3 attempts | same |
+| P-FB-SOURCE-RETRIES | transport retry budget for a source in a list, before the failure reaches the machinery (WP-70, ADR-25) | 3 attempts (portal), 2 (JSON-RPC) | same |
+| P-FB-RPC-REQUEST-TIMEOUT-MS | request timeout of a JSON-RPC source in a list (WP-70) | 30000 ms | same |
+| P-FB-RPC-RETRY-SCHEDULE-MS | pauses before the retries of a JSON-RPC source in a list (WP-70) | 1000, 3000 | same |
+| P-FB-PROBE-RETRY-MS | pauses before a probe slice is read again after a transient failure (WP-65); not configurable | 1000, 5000 | same |
 | P-FB-ALLDOWN-TIMEOUT-MS | how long an all-down gap is tolerated before the read fails (LIV-64) | unbounded | same |
 | P-FB-RPC-FORK-WINDOW | canonical blocks that a JSON-RPC source reads below a fork for the fork signal (ADR-25 §6); not configurable | 32 blocks | same |
 

@@ -7,7 +7,12 @@ import { withPortal } from '~/testing/portal-fixture.js'
 import { StubPortalClient } from '~/testing/stub-portal.js'
 
 import * as evmBarrel from './browser.js'
-import { createEvmFallbackClient, resolveEvmSource, translateMissingRpcPeer } from './evm-fallback.js'
+import {
+  createEvmFallbackClient,
+  listedRpcConnection,
+  resolveEvmSource,
+  translateMissingRpcPeer,
+} from './evm-fallback.js'
 
 describe('public ./evm exports', () => {
   it('surfaces the fallback + facade through the evm barrel (reachable by consumers)', () => {
@@ -301,4 +306,69 @@ describe('lazy RPC source — head-poll wire cost', () => {
       expect(rpcHeads.lookup).not.toHaveBeenCalled()
     },
   )
+})
+
+describe('RPC source transport — in a list and alone', () => {
+  withPortal('retries a rate-limited request after a pause of 1 s', async ({ portal }) => {
+    const node = await portal({ latest: 10 })
+    node.fail({ status: 429 })
+    const fb = createEvmFallbackClient([{ type: 'rpc', url: node.rpcUrl }])
+
+    const started = Date.now()
+    const head = await fb.getHead()
+
+    expect(head?.number).toBe(10)
+    expect(node.rpcCalls.map((c) => c.fault)).toEqual(['status 429', undefined])
+    expect(Date.now() - started).toBeGreaterThanOrEqual(900)
+  })
+
+  withPortal('does not retry a request that timed out', async ({ portal }) => {
+    const node = await portal({ latest: 10 })
+    node.fail({ stallAfter: 0 })
+    const fb = createEvmFallbackClient([{ type: 'rpc', url: node.rpcUrl, requestTimeout: 200 }])
+
+    await expect(fb.getHead()).rejects.toThrow()
+    expect(node.rpcCalls).toHaveLength(1)
+  })
+
+  it('gives a request a timeout of 30 s unless the source sets one', () => {
+    const url = 'http://rpc.invalid'
+
+    expect(listedRpcConnection({ url }, {})).toEqual({
+      url,
+      requestTimeout: 30_000,
+      retryAttempts: 2,
+      retryTimeouts: false,
+      retrySchedule: [1000, 3000],
+    })
+    expect(listedRpcConnection({ url, requestTimeout: undefined }, {}).requestTimeout).toBe(30_000)
+    expect(listedRpcConnection({ url, requestTimeout: 5000 }, {}).requestTimeout).toBe(5000)
+  })
+
+  withPortal('keeps explicit transport settings of a source', async ({ portal }) => {
+    const node = await portal({ latest: 10 })
+    node.fail({ status: 429 })
+    const fb = createEvmFallbackClient([{ type: 'rpc', url: node.rpcUrl, retryAttempts: 0 }])
+
+    await expect(fb.getHead()).rejects.toThrow()
+    expect(node.rpcCalls).toHaveLength(1)
+  })
+
+  withPortal('applies `sourceRetries` to an RPC source', async ({ portal }) => {
+    const node = await portal({ latest: 10 })
+    node.fail({ status: 429 })
+    const fb = createEvmFallbackClient([{ type: 'rpc', url: node.rpcUrl }], { sourceRetries: 0 })
+
+    await expect(fb.getHead()).rejects.toThrow()
+    expect(node.rpcCalls).toHaveLength(1)
+  })
+
+  withPortal('gives a lone RPC source no retries', async ({ portal }) => {
+    const node = await portal({ latest: 10 })
+    node.fail({ status: 429 })
+    const client = resolveEvmSource({ type: 'rpc', url: node.rpcUrl }) as BlockStreamClient
+
+    await expect(client.getHead()).rejects.toThrow()
+    expect(node.rpcCalls).toHaveLength(1)
+  })
 })

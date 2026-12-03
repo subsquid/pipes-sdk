@@ -697,6 +697,12 @@ recommended entry point for a single portal.
 `PortalClient` implements, because a pipe's source may be an RPC or fallback client. Narrow with
 `instanceof PortalClient` where portal-specific options are needed.
 
+An `rpc` source in a list times out a request after 30 s and retries other failures twice, after
+1 s and 3 s; it does not retry a timeout. Set `requestTimeout`, `retryAttempts`, `retrySchedule` or
+`retryTimeouts` on the source to change this, or `sourceRetries` for the whole list. A lone `rpc`
+source keeps the client defaults. RPC sources need `@subsquid/evm-rpc` 0.5 and
+`@subsquid/rpc-client` 4.20 or later.
+
 ---
 
 ## Fixes
