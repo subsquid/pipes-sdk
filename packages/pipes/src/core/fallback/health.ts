@@ -13,7 +13,7 @@ export type FallbackHealth = 'healthy' | 'unhealthy' | 'unknown'
 /**
  * How the fallback engine *detects* failure and recovery — and nothing else. These knobs
  * configure the sensors (capability probes, head polls, liveness bookkeeping, cooldowns) and
- * define the freshness conditions (`stale`, `lagging`). What to *do* about a verdict is tuned by
+ * define the freshness conditions (`stale`, `lagging`, too slow). What to *do* about a verdict is tuned by
  * `strategy` ({@link FallbackStrategyOptions}).
  */
 export interface FallbackDetectionOptions {
@@ -42,15 +42,60 @@ export interface FallbackDetectionOptions {
   capabilityProbeIntervalMs?: number
   /**
    * Defines the *stalled* condition: a request outstanding longer than this makes the active
-   * source count as stale (a stale source fails over when a fresher one is ahead). Default 3min; `null` disables the condition.
+   * source count as stale (a stale source fails over when a fresher one is ahead). A source that
+   * answers but does not keep up is judged separately, see `paceWindowMs`. Default 3min; `null`
+   * disables the condition.
    */
   maxStalenessMs?: number | null
   /**
-   * Defines the *lagging* condition: falling more than this many blocks behind an independent
-   * head makes the active source count as lagging — armed only once the stream first reaches the
-   * tip, so a backfill never trips it (a lagging source fails over). Default 10; `null` disables the condition.
+   * Defines the *lagging* condition. The active source is lagging when the head it *claims* trails
+   * the best head that the other eligible sources claim by more than this many blocks: claims are
+   * compared with claims, so a pipe that is behind only because its consumer is slow never fails
+   * over. The check applies only when the last delivered block is more than this many blocks
+   * below the others' best head, and only when the pipe has read the active source to within this
+   * many blocks of its own head. A source that has more to give keeps the pipe: a backfill reads
+   * it, and a slow consumer works through it. While the pipe is behind, the active source's head
+   * is requested at most once per `headTtlMs`; an unknown head decides nothing. A claim is not
+   * verified, so a source that claims the tip but does not deliver it is judged by `paceWindowMs`.
+   * Default 10; `null` disables the condition and the pace check.
    */
   maxLagBlocks?: number | null
+  /**
+   * Defines the *too slow* condition: how much wait on the active source makes one judged window
+   * of its pace. While the pipe stays more than `maxLagBlocks` behind the best head of the other
+   * sources, the wait on the source and the time the consumer holds the batches are added up.
+   * Each time the wait is more than this value, the window is judged: the source must supply
+   * enough blocks for the pipe as a whole to outpace the chain. With an instant consumer, that is
+   * just over the chain's rate; with a consumer at twice the chain's rate, twice that. A consumer
+   * slower than `consumerHeadroom` times the chain is not compensated for, so a slow consumer
+   * alone never fails a source over.
+   *
+   * A source found too slow fails over with the reason `no_delivery`, `slower_than_chain` or
+   * `too_slow_for_pipeline`, except in two cases: it showed its pace earlier on the read and is
+   * slow for a short time (`slowdownGraceMs`), or every other source is slower (see
+   * `strategy.reclaimBackoffMs`). Each judgement is logged with the rates it used and reported as
+   * `metrics().pace`. The standbys are polled when a window opens and when it is judged.
+   *
+   * The count starts again on each new stream, which a pipe opens after a fork. Default 3min;
+   * `null` disables the condition.
+   */
+  paceWindowMs?: number | null
+  /**
+   * How long a source that delivers blocks can be too slow before it fails over, if a window found
+   * it fast enough earlier on the same read: a stretch of heavy blocks can make a sound source
+   * slower than the chain for a time. A source that delivers nothing, or that has not shown its
+   * pace on the read (a read that follows the tip, or starts behind on a slow source), gets no
+   * allowance. Default 15min; `0` disables the allowance.
+   */
+  slowdownGraceMs?: number
+  /**
+   * The expected speed of the consumer, as a multiple of the chain's block rate: the headroom it
+   * needs to catch up after it falls behind. A consumer slower than this is not compensated for:
+   * the source then needs only this multiple of the chain's rate, and the consumer is reported as
+   * the bottleneck (verdict `consumer_too_slow`, a warning). Raise it to make sources keep a higher
+   * pace. Must be more than 1. Default 2.
+   */
+  consumerHeadroom?: number
   /** How often, while a request is outstanding, to re-check staleness. Default 1s. */
   freshnessTickMs?: number
   /** Cache an independent head poll this long, to bound the head-query rate. Default 5s. */
@@ -79,6 +124,9 @@ const DEFAULTS: ResolvedFallbackDetection = {
   capabilityProbeIntervalMs: 5000,
   maxStalenessMs: 180_000,
   maxLagBlocks: 10,
+  paceWindowMs: 180_000,
+  slowdownGraceMs: 900_000,
+  consumerHeadroom: 2,
   freshnessTickMs: 1000,
   headTtlMs: 5000,
   headPollTimeoutMs: 500,
@@ -90,6 +138,12 @@ function orDefault<T>(value: T | undefined, fallback: T): T {
 }
 
 export function resolveFallbackDetection(p?: FallbackDetectionOptions): ResolvedFallbackDetection {
+  const consumerHeadroom = p?.consumerHeadroom ?? DEFAULTS.consumerHeadroom
+  // At 1 or less, a consumer as slow as the chain needs a source of infinite speed.
+  if (!(consumerHeadroom > 1)) {
+    throw new RangeError(`fallback detection: consumerHeadroom must be more than 1, got ${consumerHeadroom}`)
+  }
+
   return {
     capabilityProbe: p?.capabilityProbe ?? DEFAULTS.capabilityProbe,
     allDownPollMs: p?.allDownPollMs ?? DEFAULTS.allDownPollMs,
@@ -99,6 +153,9 @@ export function resolveFallbackDetection(p?: FallbackDetectionOptions): Resolved
     capabilityProbeIntervalMs: p?.capabilityProbeIntervalMs ?? DEFAULTS.capabilityProbeIntervalMs,
     maxStalenessMs: orDefault(p?.maxStalenessMs, DEFAULTS.maxStalenessMs),
     maxLagBlocks: orDefault(p?.maxLagBlocks, DEFAULTS.maxLagBlocks),
+    paceWindowMs: orDefault(p?.paceWindowMs, DEFAULTS.paceWindowMs),
+    slowdownGraceMs: p?.slowdownGraceMs ?? DEFAULTS.slowdownGraceMs,
+    consumerHeadroom,
     freshnessTickMs: p?.freshnessTickMs ?? DEFAULTS.freshnessTickMs,
     headTtlMs: p?.headTtlMs ?? DEFAULTS.headTtlMs,
     headPollTimeoutMs: orDefault(p?.headPollTimeoutMs, DEFAULTS.headPollTimeoutMs),
