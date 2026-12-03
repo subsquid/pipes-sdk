@@ -112,7 +112,11 @@ probe verdict that arrives after the read it was issued for has ended MUST be di
 **WP-66 — Head polling.** Each source's head is polled at *its own* commitment unless the
 read has a forced commitment, in which case that one applies to every source. Polls are
 cached for `P-FB-HEAD-TTL-MS` and time-boxed by `P-FB-HEAD-TIMEOUT-MS`; a timed-out poll counts
-as a liveness failure and contributes no head. A head and the pipe position it is
+as a liveness failure and contributes no head. An answer that arrives after its poll timed out
+replaces that poll's failure, unless a newer sample replaced it first, proves no liveness, and is
+cached from when it arrived. A timed-out poll does not cancel its request, so a source has at most
+one head request in flight: a poll that finds one sends none and records nothing, neither a
+sample nor a liveness failure. A head and the pipe position it is
 compared against MUST be sampled at the same instant. Only the head *number* is consumed,
 so a source offering a number-only poll (`eth_blockNumber` on an RPC source) MUST be
 polled through it rather than through a full block-reference lookup.
