@@ -10,7 +10,7 @@ import { FallbackHealth } from './health.js'
 
 /** 30 min: the stay-away after a first failure for being too slow. */
 export const DEFAULT_RECLAIM_BACKOFF_MS = 1_800_000
-/** 8 h: 16 times the default stay-away. */
+/** 8 h. */
 export const DEFAULT_MAX_RECLAIM_BACKOFF_MS = 28_800_000
 
 /** Tuning for the fallback decisions. */
@@ -20,22 +20,16 @@ export interface FallbackStrategyOptions {
   /** All sources down: `null` (default) keeps re-selecting forever; a finite value aborts after waiting this long. */
   allDownTimeoutMs?: number | null
   /**
-   * How long the pipe stays away from a source that it left for being too slow (see
-   * `detection.paceWindowMs`). Such a source still claims the tip, and a claim is all that eager
-   * switch-up can check: without this delay, the pipe takes it back when its cooldown ends, and
-   * spends most of its time on it. In that time, selection also passes over the source while
-   * another source is eligible. The delay doubles each time the source fails in the same way
-   * again, up to `maxReclaimBackoffMs`. It starts again from this value when the source, taken
-   * back, serves for longer than it was kept away without a window that finds it too slow. When
-   * every other source is kept away like this, the pipe stays on the source that supplied blocks
-   * fastest. Default 30 min; `0` takes the source back when its cooldown ends.
+   * How long switch-up and selection stay away from a source left for being too slow (see
+   * `detection.paceWindowMs`). Such a source still claims the tip, so switch-up cannot see that it
+   * is slow. The delay doubles on each repeat, up to `maxReclaimBackoffMs`. Default 30 min; `0`
+   * takes the source back when its cooldown ends.
    */
   reclaimBackoffMs?: number
-  /** The longest stay-away from a source left for being too slow (see `reclaimBackoffMs`). Default 8 h. */
+  /** The longest stay-away (see `reclaimBackoffMs`). Default 8 h. */
   maxReclaimBackoffMs?: number
 }
 
-/** The verdict that made the strategy leave the active source. */
 export type FailoverVerdict = 'lagging' | 'stale' | 'tooSlow'
 
 /** Why a decision is needed. */
@@ -43,9 +37,8 @@ export type FallbackEvent =
   /** No source is driven: at startup, or right after the active one failed. */
   | { type: 'select'; error?: SourceErrorInfo }
   /**
-   * A batch was delivered: the only point where a voluntary switch is safe. `tooSlow` is set when
-   * a starvation window found the active source too slow, with its supply rate (blocks for each
-   * millisecond of wait).
+   * A batch was delivered: the only point where a voluntary switch is safe. `supplyRate` is in
+   * blocks for each millisecond of wait.
    */
   | { type: 'batch'; lagging: boolean; stale: boolean; tooSlow?: { supplyRate: number } }
   /** The active source has had a request outstanding past a stall tick. */
@@ -55,8 +48,8 @@ export type FallbackCommand =
   /** Drive this source (on `select`), or switch to it at the boundary (on `batch`). */
   | { action: 'use'; index: number }
   /**
-   * Mark the active source unhealthy and select again. `verdict` names what fired. `backTo` is a
-   * kept-away source that supplied blocks faster: its stay-away ends first.
+   * Mark the active source unhealthy and select again. `backTo` is a kept-away source that was
+   * faster: its stay-away ends.
    */
   | { action: 'failover'; verdict?: FailoverVerdict; backTo?: number }
   /** Keep the current source, or keep waiting. */
@@ -74,9 +67,9 @@ export interface SourceSnapshot {
   behind?: boolean
   /** Failed while driven since the last batch: tried again only after every other source. */
   exhausted?: boolean
-  /** Left for being too slow, and still in its stay-away (`reclaimBackoffMs`). */
+  /** In its stay-away (`reclaimBackoffMs`). */
   keptAway?: boolean
-  /** Its supply rate when it was last left for being too slow, in blocks for each millisecond of wait. */
+  /** At the last stay-away, in blocks for each millisecond of wait. */
   supplyRate?: number
 }
 
@@ -105,11 +98,8 @@ export function fresherSourceAhead(
 }
 
 /**
- * The decision for an active source found too slow. If another eligible source is not kept away,
- * it is worth a try. If they all are, every source was found too slow recently (a stretch of heavy
- * blocks, for example), and a failover would only go back and forth: go back to the one that
- * supplied blocks fastest, if it was faster than the active one, and hold otherwise. A source
- * whose stay-away ends gets a try at the next judgement.
+ * When every other source is kept away, a failover only goes back and forth: go back to the
+ * fastest one if it is faster, else hold.
  */
 function afterTooSlow(sources: readonly SourceSnapshot[], supplyRate: number): FallbackCommand {
   let better: { index: number; rate: number } | undefined
@@ -140,7 +130,6 @@ function afterTooSlow(sources: readonly SourceSnapshot[], supplyRate: number): F
   return { action: 'failover', verdict: 'tooSlow', backTo: better.index }
 }
 
-/** The first source that is not kept away, else the first one. */
 function preferNotKeptAway(sources: readonly SourceSnapshot[]): SourceSnapshot | undefined {
   return sources.find((s) => !s.keptAway) ?? sources[0]
 }
@@ -187,7 +176,6 @@ export function fallbackStrategy(options?: FallbackStrategyOptions): FallbackStr
           return { action: 'failover', verdict: 'stale' }
         }
         if (ctx.event.tooSlow) {
-          // With every other source kept away, switch-up has no target either.
           return afterTooSlow(ctx.sources, ctx.event.tooSlow.supplyRate)
         }
 

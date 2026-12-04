@@ -67,17 +67,11 @@ export interface FallbackMetrics {
   activeIndex: number | undefined
   switchCount: number
   /**
-   * Delivery lag: blocks the last delivered block is behind the best head that the other sources
-   * claim. A slow consumer is part of it. Absent when it is not computable — no independent
-   * reference, or no delivered block to measure from. Absent is not zero: "0 blocks behind" for
-   * "we cannot tell" misleads a dashboard.
+   * Delivery lag: the others' best head minus the last delivered block; a slow consumer adds to it.
+   * Absent, not zero, when unknown: "0 blocks behind" for "we cannot tell" misleads a dashboard.
    */
   lag: number | undefined
-  /**
-   * Source lag: the best head that another eligible source claims, minus the head that the active
-   * source claims or, if higher, the last block it delivered on this stream. This is what the lag
-   * failover acts on. Read from the cached heads only. Absent when either side is unknown.
-   */
+  /** Source lag: the others' best head minus the active source's head. The lag failover uses it. */
   sourceLag: number | undefined
   /** The active source's unproductive wait in ms (DEF-69). */
   staleness: number
@@ -89,12 +83,10 @@ export interface FallbackMetrics {
     health: FallbackHealth
     active: boolean
     cause?: SourceErrorInfo
-    /** The highest block this source delivered on the current stream. */
     servedHeight?: number
-    /** The head this source claimed at its last poll, for the current stream's commitment. */
     claimedHeight?: number
   }[]
-  /** The last judged starvation window of the active source while the pipe is behind (WP-71); absent near the tip. */
+  /** The last judged pace window (WP-71); absent near the tip. */
   pace: PaceReport | undefined
 }
 
@@ -122,15 +114,10 @@ type Source = {
   readonly client: BlockStreamClient
   readonly probeCapability?: Probe
   readonly health: SourceHealth
-  /** How long switch-up and selection stay away after the pipe left the source for being too slow. */
   readonly reclaim: ReclaimBackoff
   head: HeadSample | undefined
-  /**
-   * The last head the source answered with, however old, at the commitment of `head`: a failed
-   * poll replaces `head`, not this.
-   */
+  /** The last head the source answered with: a failed poll replaces `head`, not this. */
   answeredHead: number | undefined
-  /** The highest block the source delivered on the current stream. */
   served: number | undefined
   /**
    * A head request is out, possibly for a poll that timed out: a timeout stops the wait, not the
@@ -177,27 +164,20 @@ type StreamRun = {
   exhausted: Set<Source>
   /** Aborts when the stream ends, so work started for it, such as a probe, stops. */
   ended: AbortController
-  /** Open while the pipe stays more than `maxLagBlocks` behind (WP-71). */
   starvation: StarvationWindow | undefined
-  /** A window on the read of the active source found it fast enough. */
+  /** A window on this read found the active source fast enough. */
   paceShown: boolean
-  /** The last judged window, for `metrics().pace`. */
   pace: PaceReport | undefined
 }
 
-/** A starvation window that found the active source too slow, with the delivery lag it was judged at. */
 type SlowWindow = { judgement: WindowJudgement; lag: number }
 
-/** What a batch boundary found: the event for the strategy, and a window found too slow. */
 type Boundary = { event: Extract<FallbackEvent, { type: 'batch' }>; slow?: SlowWindow }
 
-/** The lag input of a boundary, with when the boundary started to read the standby heads. */
 type BoundaryInput = LagInput & { askedAt: number }
 
-/** One batch at its boundary: the wait on the source for it, and the time the consumer held it. */
 type BatchTiming = { empty: boolean; waitedMs: number; consumerMs: number }
 
-/** How a head poll counts: a standby's poll is its liveness probe; the active source's is not. */
 type HeadRole = 'standby' | 'active'
 
 /** How a read of one source ended while the stream goes on. */
@@ -215,11 +195,8 @@ function idleRun(probe?: Probe): SourceRun {
  * when that source fails or falls behind, resumes another from the last delivered block (spec/16).
  * One stream at a time (INV-65): the freshness state describes the stream in flight.
  *
- * Two heights are kept apart. A source *claims* a head (its head endpoint), which is not verified.
- * The pipe was *served* the blocks that a source delivered; the frontier is the last one. The lag
- * failover compares claims with claims, so a slow consumer never fails a source over (`lag.ts`).
- * The pace check compares served blocks with time, so a source that claims the tip but does not
- * deliver it fails over (`pace.ts`).
+ * A source *claims* a head, which is not verified, and *serves* the blocks it delivers. The lag
+ * failover compares claims (`lag.ts`); the pace check compares served blocks with time (`pace.ts`).
  */
 export class FallbackClient implements BlockStreamClient {
   readonly #sources: Source[]
@@ -469,7 +446,6 @@ export class FallbackClient implements BlockStreamClient {
       while (true) {
         const asked = this.#detection.clock()
         const next = await this.#nextWithStallTicks(iterator, active)
-        // The wait on the source for this batch; the time at `yield` below is the consumer's.
         const waitedMs = this.#detection.clock() - asked
         if ('error' in next) {
           return this.#asFault(next.error, abort)
@@ -496,7 +472,6 @@ export class FallbackClient implements BlockStreamClient {
             return this.#asFault(e, abort)
           }
 
-          // Served when delivered, whatever the consumer does with it.
           active.served = run.cursor.number
           // Only progress ends the round: an empty batch is an answer, not progress (DEF-69).
           run.exhausted.clear()
@@ -673,8 +648,7 @@ export class FallbackClient implements BlockStreamClient {
       return { event: { type: 'batch', lagging: true, stale } }
     }
 
-    // The source can claim the tip and still not deliver it. The wait for its head is time on
-    // that source too: the pipe reads nothing in that time.
+    // The pipe reads nothing while it waits for the active head: that is source time too.
     const sourceWaitMs = timing.waitedMs + claim.waitedMs
     const slow = await this.#advancePace(active, input, { ...timing, waitedMs: sourceWaitMs })
     const tooSlow = slow ? { supplyRate: slow.judgement.supplyRate } : undefined
@@ -682,18 +656,13 @@ export class FallbackClient implements BlockStreamClient {
     return { event: { type: 'batch', lagging: false, stale, tooSlow }, slow }
   }
 
-  /** The last block delivered to the pipe, or the block the stream resumes after. */
   #frontier(): number {
     const run = this.#current!
 
     return run.cursor?.number ?? run.resumedAfter ?? -1
   }
 
-  /**
-   * The active source's head, as much as `judgeLag` needs, and how long the boundary waited for
-   * it. It is needed only when the pipe is more than `maxLagBlocks` behind the reference, and the
-   * boundary waits for it only when the source's last answer leaves the pipe no backlog.
-   */
+  /** The active head, only as much as `judgeLag` needs, and the time the boundary waited for it. */
   async #activeClaim(
     active: Source,
     input: BoundaryInput,
@@ -703,9 +672,8 @@ export class FallbackClient implements BlockStreamClient {
       return { value: undefined, waitedMs: 0 }
     }
 
-    // A head does not go back by more than a fork, so a backlog by the last answer, however old,
-    // is a backlog now: a backfill never waits for the active head. An empty batch can mean that
-    // the source went back below that answer: ask in the background, for a later boundary.
+    // A head does not go back by more than a fork, so an old answer still shows a backlog. An empty
+    // batch can mean that the source went back: refresh in the background.
     const known = active.answeredHead
     if (known != null && known - input.frontier > input.maxLag) {
       if (emptyBatch) {
@@ -715,8 +683,7 @@ export class FallbackClient implements BlockStreamClient {
       return { value: known, waitedMs: 0 }
     }
 
-    // It never answered, and its last request failed: an unknown head decides nothing, so the
-    // boundary does not wait for one more failure.
+    // An unknown head decides nothing: do not wait for one more failure.
     const failedLast = active.head != null && active.head.value == null
     if (known == null && failedLast) {
       void this.#getCachedHead(active, 'active')
@@ -727,9 +694,7 @@ export class FallbackClient implements BlockStreamClient {
     const asked = this.#detection.clock()
     let value = await this.#getCachedHead(active, 'active')
 
-    // Heads expire one by one: a fresh standby head against an older active head can show a
-    // deficit that is only their difference in age. Before a failover, read it as fresh as the
-    // reference.
+    // A cached active head can be older than the reference. Read it again before a failover.
     if (judgeLag({ ...input, activeClaim: value }) === 'behind') {
       value = await this.#getCachedHead(active, 'active', input.askedAt)
     }
@@ -738,12 +703,8 @@ export class FallbackClient implements BlockStreamClient {
   }
 
   /**
-   * The pace check (WP-71): keeps the starvation window, and returns it when a judgement found
-   * the active source too slow and only the strategy can keep it. The window opens when the pipe
-   * falls more than `maxLag` behind, and closes when it is back within `maxLag` or the reference
-   * is lost. A window that opens, is judged or looks caught up needs the lag against heads
-   * requested in this boundary: cached heads of different ages would distort a lag compared over
-   * time.
+   * The pace check (WP-71). Returns a window found too slow, for the strategy. To open, judge or
+   * close a window, the lag must use heads requested in this boundary: cached heads distort it.
    */
   async #advancePace(active: Source, input: BoundaryInput, timing: BatchTiming): Promise<SlowWindow | undefined> {
     const run = this.#current!
@@ -753,8 +714,7 @@ export class FallbackClient implements BlockStreamClient {
       return undefined
     }
 
-    // Against cached heads the lag can only read lower (an older head is a lower one), so
-    // "behind" needs no confirmation, and "caught up" does.
+    // A cached head only reads lower, so "behind" needs no fresh heads, and "caught up" does.
     const behind = others != null && others - frontier > maxLag
     const window = run.starvation
     if (window == null && !behind) {
@@ -781,7 +741,6 @@ export class FallbackClient implements BlockStreamClient {
       return undefined
     }
 
-    // Only the cached heads said that the pipe caught up.
     if (!due) {
       return undefined
     }
@@ -789,14 +748,10 @@ export class FallbackClient implements BlockStreamClient {
     return this.#judgeWindow(active, window, lag)
   }
 
-  /**
-   * The delivery lag against standby heads requested since `since`, the start of this boundary:
-   * the boundary's own polls count, cached ones do not.
-   */
+  /** The delivery lag against standby heads requested since `since`. */
   async #exactDeliveryLag(active: Source, since: number): Promise<number | undefined> {
     const run = this.#current!
     const others = await this.#chainHeadOthers(active, since)
-    // A poll that failed has no head: the gauges keep the boundary's reference.
     if (others != null) {
       run.reference = { head: others, cursor: run.cursor?.number }
     }
@@ -804,13 +759,11 @@ export class FallbackClient implements BlockStreamClient {
     return others == null ? undefined : others - this.#frontier()
   }
 
-  /** The next window of the same spell, from now. */
   #openWindow(lag: number, slowMs: number): void {
     const frontier = this.#frontier()
     this.#current!.starvation = new StarvationWindow(this.#detection.clock(), frontier, frontier + lag, slowMs)
   }
 
-  /** Judge a due window. A source that passes, or is in a slowdown, keeps the pipe here. */
   #judgeWindow(active: Source, window: StarvationWindow, lag: number): SlowWindow | undefined {
     const run = this.#current!
     const now = this.#detection.clock()
@@ -842,13 +795,12 @@ export class FallbackClient implements BlockStreamClient {
     return { judgement, lag }
   }
 
-  /** The strategy kept a source found too slow: every other source was slower. */
   #keepTooSlow(active: Source, slow: SlowWindow): void {
     this.#openWindow(slow.lag, slow.judgement.slowMs)
     this.#reportPace(active, slow.judgement.pace, 'no_better_source')
   }
 
-  /** Record a judged window for `metrics().pace` and log it. A failover is logged by `#failSource`. */
+  /** A failover is logged by `#failSource`. */
   #reportPace(active: Source, pace: PaceAssessment, verdict: PaceVerdict): void {
     this.#current!.pace = { verdict, shortfall: pace.shortfall, rates: pace.rates }
 
@@ -891,7 +843,7 @@ export class FallbackClient implements BlockStreamClient {
     )
   }
 
-  /** Leave a source found too slow: it is kept away (WP-72), and `backTo` is not any more. */
+  /** The pipe goes back to `backTo`, so its stay-away stops. */
   #paceFailure(active: Source, slow: SlowWindow, backTo: number | undefined): SourceErrorInfo {
     const run = this.#current!
     const now = this.#detection.clock()
@@ -936,9 +888,8 @@ export class FallbackClient implements BlockStreamClient {
   }
 
   /**
-   * Poll a source's head, cached for `headTtlMs`, or reused only when requested at `since` or
-   * later. A standby's poll doubles as its liveness probe. The active source's poll does not: its
-   * stream is its liveness signal.
+   * Poll a source's head, cached for `headTtlMs`, or since `since`. A standby's poll is its liveness
+   * probe; the active source's stream is its own.
    */
   async #getCachedHead(source: Source, role: HeadRole, since?: number): Promise<number | undefined> {
     const run = this.#current!
@@ -966,7 +917,7 @@ export class FallbackClient implements BlockStreamClient {
 
     try {
       const value = await this.#headWithTimeout(request)
-      // A request in the background can outlive its stream: its sample is not the next stream's.
+      // A background request can outlive its stream.
       if (this.#current !== run) {
         return value
       }
@@ -1198,7 +1149,7 @@ export class FallbackClient implements BlockStreamClient {
       this.#switchCount++
     }
 
-    // A new stream on the source driven last continues its spell of good service (WP-72).
+    // A new stream on the same source continues its spell of good service (WP-72).
     if (this.#lastActive !== source) {
       source.reclaim.takenBack(this.#detection.clock())
     }
@@ -1211,7 +1162,6 @@ export class FallbackClient implements BlockStreamClient {
     const run = this.#current!
     run.unproductiveMs = 0
     run.reference = undefined
-    // A source shows its own pace: a window of the last source says nothing about this one.
     run.starvation = undefined
     run.paceShown = false
     run.pace = undefined
@@ -1256,9 +1206,8 @@ export class FallbackClient implements BlockStreamClient {
   }
 
   /**
-   * The source lag from the cached heads: no request. The active head is at least the last block
-   * the source delivered on this stream, a served height against a claim: at the tip the client
-   * does not poll the active source, so its cached head falls behind the blocks it delivers.
+   * From the cached heads. At the tip nothing polls the active source, so its head is at least the
+   * last block it delivered.
    */
   #sourceLag(active: Source): number | undefined {
     const claimed = active.head?.value

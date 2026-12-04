@@ -911,8 +911,7 @@ describe('FallbackClient — freshness', () => {
 
     expect(await collect(fb, { ...QUERY, fromBlock: 100 })).toEqual([100])
 
-    // Stream 2 on the SAME instance backfills far behind the tip: a head cached by stream 1 must
-    // not make the active source look parked at 100.
+    // Stream 2 backfills: a head that stream 1 cached must not stop the active source at 100.
     phase = 2
     expect(await collect(fb)).toEqual([1, 2])
     expect(servedLast(fb)).toBe(0) // stayed on s0 — no spurious failover
@@ -959,8 +958,7 @@ describe('FallbackClient — freshness', () => {
   })
 
   it('(i) keeps a source with a backlog when a standby behind the pipe jumps far ahead', async () => {
-    // The standby is first *behind* the active, then jumps to the real tip while the active is
-    // still backfilling. The active source still has blocks to give, so the pipe keeps it.
+    // The standby jumps to the tip while the active source still has blocks to give: the pipe keeps it.
     const s1heads = [40, 1_000] // behind us at 50 (lag -10), then far ahead
     const s0 = source(
       's0',
@@ -983,10 +981,10 @@ describe('FallbackClient — freshness', () => {
   })
 })
 
-/** A clock that the test moves: a source moves it while the pipe waits, a consumer while it holds a batch. */
+/** Sources and consumers move it. */
 type TestClock = { now: number }
 
-/** A source that supplies one block for each `msPerBlock` of wait, from where the pipe asks. */
+/** One block for each `msPerBlock` of wait. */
 function paced(t: TestClock, msPerBlock: number): StreamFn {
   return async function* (query: any) {
     for (let n = query.fromBlock; ; n++) {
@@ -996,10 +994,7 @@ function paced(t: TestClock, msPerBlock: number): StreamFn {
   }
 }
 
-/**
- * A source that follows a chain at 1 block/s from block 1000 at t=0: it supplies one block for each
- * `msPerBlock()` of wait, but never a block the chain has not made.
- */
+/** Like {@link paced}, but never past a chain at 1 block/s from block 1000 at t=0. */
 function following(t: TestClock, msPerBlock: () => number): StreamFn {
   return async function* (query: any) {
     for (let n = query.fromBlock; ; n++) {
@@ -1009,10 +1004,9 @@ function following(t: TestClock, msPerBlock: () => number): StreamFn {
   }
 }
 
-/** The tip of the chain that {@link following} follows. */
 const tipAt = (t: TestClock) => () => 1_000 + Math.floor(t.now / 1000)
 
-/** The failures of a source, in order: `observe()` after each batch records a new cause. */
+/** Call `observe()` after each batch. */
 function failureLog(fb: FallbackClient, index: number) {
   const details: string[] = []
   let last: string | undefined
@@ -1053,7 +1047,7 @@ describe('FallbackClient — served and claimed heights', () => {
     const got: number[] = []
     for await (const b of fb.getStream({ ...QUERY, fromBlock: 100 })) {
       got.push(...b.blocks.map((x: any) => x.header.number))
-      // The pipe was at the tip at 100; after that the chain moves on while the consumer holds a batch.
+      // The chain moves on while the consumer holds a batch.
       if (got.length > 1) {
         tip += 20
       }
@@ -1258,7 +1252,7 @@ describe('FallbackClient — served and claimed heights', () => {
       },
       async () => cursor(s0heads.shift() ?? 80),
     )
-    // The standby's first poll takes 1 s, so the active head is cached 1 s after the reference.
+    // The active head is cached 1 s after the reference.
     let s1polls = 0
     const s1 = source(
       's1',
@@ -1279,8 +1273,7 @@ describe('FallbackClient — served and claimed heights', () => {
     const detection = { maxStalenessMs: null, paceWindowMs: null, headTtlMs: 6000, clock: () => t.now }
     const fb = fallback([s0, s1], detection)
 
-    // At 60 the standby's new head is 80, and the active head cached at 1 s is 60: 20 blocks of
-    // that deficit are only the age of the cached head.
+    // At 60 the standby claims 80 and the cached active head is 60: the deficit is only its age.
     expect(await collect(fb, { ...QUERY, fromBlock: 45 })).toEqual([45, 60, 61])
     expect(servedLast(fb)).toBe(0)
   })
@@ -1594,8 +1587,7 @@ describe('FallbackClient — pace of the active source', () => {
       }
     }
 
-    // s0 and s1 fail over while a source not kept away is left. When s2 is too slow, every other
-    // source is kept away: the pipe goes back to s1, the fastest, and stays there.
+    // When s2 is too slow, every other source is kept away: the pipe goes back to s1, the fastest.
     expect(actives).toEqual([0, 1, 2, 1])
     expect(verdicts).toContain('no_better_source')
   })

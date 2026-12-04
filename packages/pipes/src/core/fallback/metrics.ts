@@ -114,7 +114,7 @@ export function registerFallbackMetrics(metrics: Metrics, source: FallbackMetric
     "Active source's unproductive wait: accumulated time spent answering without delivering a block, excluding time the consumer holds the stream (ms)",
     (m) => m.staleness,
   )
-  /** One gauge per pipe and source. A source with an unknown height publishes no series. */
+  /** A source with an unknown height publishes no series. */
   const perSource = (
     name: string,
     help: string,

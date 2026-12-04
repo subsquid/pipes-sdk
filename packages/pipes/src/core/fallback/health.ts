@@ -42,58 +42,37 @@ export interface FallbackDetectionOptions {
   capabilityProbeIntervalMs?: number
   /**
    * Defines the *stalled* condition: a request outstanding longer than this makes the active
-   * source count as stale (a stale source fails over when a fresher one is ahead). A source that
-   * answers but does not keep up is judged separately, see `paceWindowMs`. Default 3min; `null`
-   * disables the condition.
+   * source count as stale (a stale source fails over when a fresher one is ahead). A slow source is
+   * judged by `paceWindowMs`. Default 3min; `null` disables the condition.
    */
   maxStalenessMs?: number | null
   /**
-   * Defines the *lagging* condition. The active source is lagging when the head it *claims* trails
-   * the best head that the other eligible sources claim by more than this many blocks: claims are
-   * compared with claims, so a pipe that is behind only because its consumer is slow never fails
-   * over. The check applies only when the last delivered block is more than this many blocks
-   * below the others' best head, and only when the pipe has read the active source to within this
-   * many blocks of its own head. A source that has more to give keeps the pipe: a backfill reads
-   * it, and a slow consumer works through it. While the pipe is behind, the active source's head
-   * is requested at most once per `headTtlMs`; an unknown head decides nothing. A claim is not
-   * verified, so a source that claims the tip but does not deliver it is judged by `paceWindowMs`.
-   * Default 10; `null` disables the condition and the pace check.
+   * Defines the *lagging* condition: the active source's head trails the other sources' best head
+   * by more than this many blocks, and the pipe has read the active source to within this many
+   * blocks of its head. A slow consumer or a backfill never makes a source lagging. Default 10;
+   * `null` disables the condition and the pace check.
    */
   maxLagBlocks?: number | null
   /**
-   * Defines the *too slow* condition: how much wait on the active source makes one judged window
-   * of its pace. While the pipe stays more than `maxLagBlocks` behind the best head of the other
-   * sources, the wait on the source and the time the consumer holds the batches are added up.
-   * Each time the wait is more than this value, the window is judged: the source must supply
-   * enough blocks for the pipe as a whole to outpace the chain. With an instant consumer, that is
-   * just over the chain's rate; with a consumer at twice the chain's rate, twice that. A consumer
-   * slower than `consumerHeadroom` times the chain is not compensated for, so a slow consumer
-   * alone never fails a source over.
+   * Defines the *too slow* condition. While the pipe stays more than `maxLagBlocks` behind, each
+   * time the wait on the active source adds up to this value, the source must have supplied enough
+   * blocks for the pipe to outpace the chain. A slow consumer alone never fails a source over.
    *
    * A source found too slow fails over with the reason `no_delivery`, `slower_than_chain` or
-   * `too_slow_for_pipeline`, except in two cases: it showed its pace earlier on the read and is
-   * slow for a short time (`slowdownGraceMs`), or every other source is slower (see
-   * `strategy.reclaimBackoffMs`). Each judgement is logged with the rates it used and reported as
-   * `metrics().pace`. The standbys are polled when a window opens and when it is judged.
-   *
-   * The count starts again on each new stream, which a pipe opens after a fork. Default 3min;
-   * `null` disables the condition.
+   * `too_slow_for_pipeline`. The result is in `metrics().pace`. Default 3min; `null` disables the
+   * condition.
    */
   paceWindowMs?: number | null
   /**
-   * How long a source that delivers blocks can be too slow before it fails over, if a window found
-   * it fast enough earlier on the same read: a stretch of heavy blocks can make a sound source
-   * slower than the chain for a time. A source that delivers nothing, or that has not shown its
-   * pace on the read (a read that follows the tip, or starts behind on a slow source), gets no
-   * allowance. Default 15min; `0` disables the allowance.
+   * How long a source can be too slow before it fails over, if it delivers blocks and was fast
+   * enough earlier on the same read: heavy blocks can slow a sound source. Default 15min; `0`
+   * disables the allowance.
    */
   slowdownGraceMs?: number
   /**
-   * The expected speed of the consumer, as a multiple of the chain's block rate: the headroom it
-   * needs to catch up after it falls behind. A consumer slower than this is not compensated for:
-   * the source then needs only this multiple of the chain's rate, and the consumer is reported as
-   * the bottleneck (verdict `consumer_too_slow`, a warning). Raise it to make sources keep a higher
-   * pace. Must be more than 1. Default 2.
+   * The expected consumer speed, as a multiple of the chain's block rate. With a slower consumer, a
+   * source needs only this multiple, and a warning names the consumer as the bottleneck. Must be
+   * more than 1. Default 2.
    */
   consumerHeadroom?: number
   /** How often, while a request is outstanding, to re-check staleness. Default 1s. */
