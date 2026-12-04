@@ -2,8 +2,9 @@ import { registerFallbackMetrics } from '~/core/fallback/metrics.js'
 import { pipeLogger } from '~/core/index.js'
 
 import { BlockStreamClient } from '../portal-client/index.js'
+import * as evm from '../portal-client/query/evm.js'
 import { EvmFallbackOptions, EvmSourceSpec, createEvmFallbackClient, resolveEvmSource } from './evm-fallback.js'
-import { EvmOutputs, EvmPortalStreamOptions, evmPortalStream } from './evm-portal-source.js'
+import { EvmOutputs, EvmPortalStreamOptions, EvmSchemaRules, evmPortalStream } from './evm-portal-source.js'
 
 /**
  * Where an EVM stream reads its blocks from:
@@ -16,7 +17,8 @@ import { EvmOutputs, EvmPortalStreamOptions, evmPortalStream } from './evm-porta
  */
 export type EvmStreamSource = EvmSourceSpec | BlockStreamClient | EvmSourceSpec[]
 
-export interface EvmStreamOptions<Out extends EvmOutputs> extends Omit<EvmPortalStreamOptions<Out>, 'portal'> {
+export interface EvmStreamOptions<Out extends EvmOutputs, S extends EvmSchemaRules = evm.NoRules>
+  extends Omit<EvmPortalStreamOptions<Out, S>, 'portal'> {
   /** Where to read blocks from — see {@link EvmStreamSource}. */
   source: EvmStreamSource
   /** Fallback behavior when `source` is a source list. Rejected for a single source. */
@@ -29,7 +31,12 @@ export interface EvmStreamOptions<Out extends EvmOutputs> extends Omit<EvmPortal
  * @experimental The source-list and RPC paths are new; `evmPortalStream` stays the stable entry
  * point for a single portal.
  */
-export function evmStream<Out extends EvmOutputs>({ source, fallback, logger, ...options }: EvmStreamOptions<Out>) {
+export function evmStream<Out extends EvmOutputs, const S extends EvmSchemaRules = evm.NoRules>({
+  source,
+  fallback,
+  logger,
+  ...options
+}: EvmStreamOptions<Out, S>) {
   if (source == null) {
     throw new Error('`source` is required')
   }

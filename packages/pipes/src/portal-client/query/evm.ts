@@ -5,6 +5,7 @@ import {
   QTY,
   SMALL_QTY,
   STRING,
+  ValidationFailure,
   Validator,
   array,
   constant,
@@ -105,8 +106,8 @@ export type TransactionFields = {
   contractAddress?: Hex
   gasUsed: bigint
   cumulativeGasUsed: bigint
-  effectiveGasPrice?: bigint
-  type?: number
+  effectiveGasPrice: bigint
+  type: number
   status: number
   logsBloom?: Hex
   blobVersionedHashes?: Hex[]
@@ -419,18 +420,62 @@ export type Query<F extends FieldSelection = FieldSelection> = Simplify<
   } & DataRequest
 >
 
-export type Block<F extends FieldSelection> = Simplify<{
-  header: BlockHeader<Selected<F, 'block'>>
-  logs: Log<Selected<F, 'log'>>[]
-  transactions: Transaction<Selected<F, 'transaction'>>[]
+/** A rule that relaxes the validation of one field, for a chain whose data breaks the default schema. */
+export type FieldRule = {
+  /** Accept `null` or a missing value. The field becomes optional in the block type. */
+  optional?: boolean
+}
+
+export type BigintFieldRule = FieldRule & {
+  /** Accept a decimal string such as `"1"` as well as a hex string such as `"0x1"`. */
+  decimal?: boolean
+}
+
+export type FieldRules<T> = {
+  [K in keyof T]?: NonNullable<T[K]> extends bigint ? BigintFieldRule : FieldRule
+}
+
+/**
+ * Relaxes the block schema for the fields of one chain. The default schema is strict, and a field
+ * that a rule makes optional is optional in the block type too.
+ *
+ * @example
+ * { transaction: { effectiveGasPrice: { optional: true } } }
+ */
+export type SchemaRules = {
+  block?: FieldRules<BlockHeaderFields>
+  log?: FieldRules<LogFields>
+  transaction?: FieldRules<TransactionFields>
+}
+
+export type NoRules = Record<never, never>
+
+type RulesOf<S, K extends keyof SchemaRules> = K extends keyof S ? NonNullable<S[K]> : NoRules
+
+// A rule typed as a wide `boolean` relaxes the field too, so the type never claims more than the validator checks.
+type OptionalKeys<R> = {
+  [K in keyof R]-?: NonNullable<R[K]> extends { optional?: false } ? never : K
+}[keyof R]
+
+export type Relax<T, R> = [OptionalKeys<R>] extends [never]
+  ? T
+  : Simplify<Omit<T, OptionalKeys<R>> & Partial<Pick<T, OptionalKeys<R> & keyof T>>>
+
+export type Block<F extends FieldSelection, S extends SchemaRules = NoRules> = Simplify<{
+  header: Relax<BlockHeader<Selected<F, 'block'>>, RulesOf<S, 'block'>>
+  logs: Relax<Log<Selected<F, 'log'>>, RulesOf<S, 'log'>>[]
+  transactions: Relax<Transaction<Selected<F, 'transaction'>>, RulesOf<S, 'transaction'>>[]
   traces: Trace<Selected<F, 'trace'>>[]
   stateDiffs: StateDiff<Selected<F, 'stateDiff'>>[]
 }>
 
-export const getBlockSchema = <F extends FieldSelection>(fields: F): Validator<Block<F>, unknown> => {
-  let header = object(project(BlockHeaderShape, fields.block))
-  let log = object(project(LogShape, fields.log))
-  let transaction = object(project(TransactionShape, fields.transaction))
+export const getBlockSchema = <F extends FieldSelection, S extends SchemaRules = NoRules>(
+  fields: F,
+  rules?: S,
+): Validator<Block<F, S>, unknown> => {
+  let header = object(project(relax('block', BlockHeaderShape, rules?.block), fields.block))
+  let log = object(project(relax('log', LogShape, rules?.log), fields.log))
+  let transaction = object(project(relax('transaction', TransactionShape, rules?.transaction), fields.transaction))
   let trace = getTraceFrameValidator(fields.trace)
   let stateDiff = getStateDiffValidator(fields.stateDiff)
 
@@ -440,7 +485,96 @@ export const getBlockSchema = <F extends FieldSelection>(fields: F): Validator<B
     transactions: withDefault([], array(transaction)),
     traces: withDefault([], array(trace)),
     stateDiffs: withDefault([], array(stateDiff)),
-  }) as Validator<Block<F>, unknown>
+  }) as Validator<Block<F, S>, unknown>
+}
+
+function relax<T>(
+  section: keyof SchemaRules,
+  shape: ObjectValidatorShape<T>,
+  rules: FieldRules<T> | undefined,
+): ObjectValidatorShape<T> {
+  if (rules == null) {
+    return shape
+  }
+
+  const result: Record<string, Validator<any, any>> = { ...shape }
+  for (const [field, rule] of Object.entries(rules) as [string, BigintFieldRule | undefined][]) {
+    let validator = result[field]
+    if (validator == null) {
+      throw new Error(`The schema rule for ${section}.${field} names a field that ${section} does not have`)
+    }
+    if (rule == null) {
+      continue
+    }
+
+    if (rule.decimal) {
+      if (!isBigint(validator)) {
+        throw new Error(`The schema rule for ${section}.${field} sets \`decimal\`, but the field is not a bigint`)
+      }
+      validator = oneOf({ hex: validator, dec: ANY_NAT })
+    }
+    if (rule.optional) {
+      validator = option(validator)
+    }
+    result[field] = validator
+  }
+
+  return result as ObjectValidatorShape<T>
+}
+
+// A bigint field decodes a hex quantity to a bigint, and no other field does.
+function isBigint(validator: Validator<any, any>): boolean {
+  return typeof validator.cast('0x1') === 'bigint'
+}
+
+const RULE_SECTIONS: Record<string, keyof SchemaRules> = {
+  header: 'block',
+  logs: 'log',
+  transactions: 'transaction',
+}
+
+function shapeOf(section: keyof SchemaRules): Record<string, Validator<any, any> | undefined> {
+  switch (section) {
+    case 'block':
+      return BlockHeaderShape
+    case 'log':
+      return LogShape
+    case 'transaction':
+      return TransactionShape
+  }
+}
+
+const DECIMAL = /^[0-9]+$/
+
+/** Names the schema rule that accepts the value a block failed on, if such a rule exists. */
+export function schemaRuleHint(failure: ValidationFailure): string | undefined {
+  // `path` holds the innermost key first.
+  const path = [...failure.path].reverse()
+  const section = RULE_SECTIONS[path[0]]
+  const field = path[path.length - 1]
+
+  const headerField = section === 'block' && path.length === 2
+  const itemField = section !== undefined && section !== 'block' && path.length === 3
+  if (!headerField && !itemField) {
+    return
+  }
+
+  let rule: string
+  if (failure.value == null) {
+    rule = '{ optional: true }'
+  } else if (typeof failure.value === 'string' && DECIMAL.test(failure.value) && isBigintField(section, field)) {
+    rule = '{ decimal: true }'
+  } else {
+    return
+  }
+
+  return `schema: { ${section}: { ${field}: ${rule} } }`
+}
+
+function isBigintField(section: keyof SchemaRules, field: string | number): boolean {
+  const validator = shapeOf(section)[field]
+
+  return validator !== undefined && isBigint(validator)
 }
 
 const BlockHeaderShape: ObjectValidatorShape<BlockHeaderFields> = {
@@ -520,11 +654,8 @@ const TransactionShape: ObjectValidatorShape<TransactionFields> = {
   contractAddress: option(BYTES),
   gasUsed: QTY,
   cumulativeGasUsed: QTY,
-  // FIXME: Temporary workaround for Portal's Mantle dataset issues.
-  // Portal currently serves `effectiveGasPrice: null` and `type: null`
-  // for transactions in blocks <= 29,459, while the current RPCs provide valid values.
-  effectiveGasPrice: option(QTY),
-  type: option(NAT),
+  effectiveGasPrice: QTY,
+  type: NAT,
   status: NAT,
   logsBloom: option(BYTES),
   blobVersionedHashes: option(array(BYTES)),

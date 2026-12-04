@@ -108,7 +108,9 @@ it (FM-16, ADR-1).
 
 **WP-16 — Malformed input.** [MUST] A batch line that fails schema validation is an
 integrity fault (FM-11): fail with a diagnostic identifying the offending block and field
-(E1008); never silently coerce or drop. A line that does not parse is malformed when a
+(E1008); never silently coerce or drop. Only an explicit schema rule of the pipe relaxes a
+field: it accepts `null`, a missing value or a decimal quantity there, and the block type
+shows the relaxed field as optional. A line that does not parse is malformed when a
 newline ended it, and a cut when the body ended inside it. A cut is a transport fault:
 request again from the cut block. A second cut at the same block in a row, an invalid
 line and a line without a block number fail with E1007, naming the block that was due

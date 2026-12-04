@@ -1,4 +1,4 @@
-import { describe, expect } from 'vitest'
+import { describe, expect, expectTypeOf, it } from 'vitest'
 
 import { BlockValidationError } from '~/core/errors.js'
 import { mockBlock } from '~/testing/evm/index.js'
@@ -7,6 +7,21 @@ import { withPortal } from '~/testing/portal-fixture.js'
 
 import { evmPortalStream } from './evm-portal-source.js'
 import { evmQuery } from './evm-query-builder.js'
+import { evmSchemas } from './evm-schemas.js'
+
+// A Mantle transaction from before block 29,460: the portal serves null receipt fields.
+function legacyBlock() {
+  const block = mockBlock({ number: 2, transactions: [{ logs: [] }] })
+  const [tx] = block.transactions
+
+  return { ...block, transactions: [{ ...tx, effectiveGasPrice: null, type: null }] }
+}
+
+function receiptQuery() {
+  return evmQuery()
+    .addFields({ transaction: { hash: true, effectiveGasPrice: true, type: true } })
+    .addTransactionRequest({ range: { from: 0, to: 2 }, request: {} })
+}
 
 describe('evmPortalStream', () => {
   withPortal('should add default fields', async ({ portal: open }) => {
@@ -54,5 +69,49 @@ describe('evmPortalStream', () => {
 
     await expect(reading).rejects.toThrow(BlockValidationError)
     await expect(reading).rejects.toThrow('Block 2 does not match the schema of the selected fields')
+  })
+
+  withPortal('names the schema rule that accepts a null field', async ({ portal: open }) => {
+    const portal = await open({ blocks: [legacyBlock()] })
+
+    const stream = evmPortalStream({ id: 'test', portal: portal.url, outputs: receiptQuery() })
+    const reading = readAll(stream)
+
+    await expect(reading).rejects.toThrow(BlockValidationError)
+    await expect(reading).rejects.toThrow(
+      'If the chain really has this value, relax the field in the stream options:\n' +
+        '\n' +
+        '  schema: { transaction: { effectiveGasPrice: { optional: true } } }',
+    )
+  })
+
+  withPortal('reads null fields that the schema rules relax', async ({ portal: open }) => {
+    const portal = await open({ blocks: [legacyBlock()] })
+
+    const stream = evmPortalStream({
+      id: 'test',
+      portal: portal.url,
+      outputs: receiptQuery(),
+      schema: evmSchemas.mantle,
+    })
+    const blocks = await readAll(stream)
+    const [tx] = blocks.flatMap((block) => block.transactions)
+
+    expect(tx).toEqual({ hash: legacyBlock().transactions[0].hash })
+  })
+
+  it('makes the relaxed fields optional in the block type', () => {
+    const relaxed = () =>
+      evmPortalStream({ id: 'test', portal: 'http://x', outputs: receiptQuery(), schema: evmSchemas.mantle })
+    const strict = () => evmPortalStream({ id: 'test', portal: 'http://x', outputs: receiptQuery() })
+
+    type TxOf<S> = S extends AsyncIterable<{ data: { transactions: (infer T)[] }[] }> ? T : never
+    type RelaxedTx = TxOf<ReturnType<typeof relaxed>>
+    type StrictTx = TxOf<ReturnType<typeof strict>>
+
+    expectTypeOf<RelaxedTx['effectiveGasPrice']>().toEqualTypeOf<bigint | undefined>()
+    expectTypeOf<RelaxedTx['type']>().toEqualTypeOf<number | undefined>()
+    expectTypeOf<StrictTx['effectiveGasPrice']>().toEqualTypeOf<bigint>()
+    expectTypeOf<StrictTx['type']>().toEqualTypeOf<number>()
   })
 })
