@@ -680,13 +680,17 @@ describe('FallbackClient — metrics', () => {
 })
 
 describe('FallbackClient — freshness', () => {
-  it('(a) lag: fails over once it falls behind the independent head (after arming at the tip)', async () => {
-    const s1heads = [95, 110] // first boundary arms (lag 5), second trips (lag 19)
-    const s0 = source('s0', async function* () {
-      yield batch(90)
-      yield batch(91)
-      yield batch(92) // not reached
-    })
+  it('(a) lag: fails over a source whose own head trails the others, once the pipe has read it', async () => {
+    const s1heads = [95, 110] // within the threshold at 90, then 19 blocks ahead at 91
+    const s0 = source(
+      's0',
+      async function* () {
+        yield batch(90)
+        yield batch(91)
+        yield batch(92) // not reached
+      },
+      async () => cursor(91), // parked at its own head
+    )
     const s1 = source(
       's1',
       async function* () {
@@ -702,12 +706,16 @@ describe('FallbackClient — freshness', () => {
     expect(s1.reads[0]).toMatchObject({ fromBlock: 92, parentBlockHash: '0x91' }) // resumed after last delivered
   })
 
-  it('(b) historical sync: a huge lag during backfill never fails over (never armed)', async () => {
-    const s0 = source('s0', async function* () {
-      yield batch(1)
-      yield batch(2)
-      yield batch(3)
-    })
+  it('(b) historical sync: a huge lag during backfill never fails over (the source has a backlog)', async () => {
+    const s0 = source(
+      's0',
+      async function* () {
+        yield batch(1)
+        yield batch(2)
+        yield batch(3)
+      },
+      async () => cursor(1_000_000),
+    )
     const s1 = source(
       's1',
       async function* () {},
@@ -849,11 +857,15 @@ describe('FallbackClient — freshness', () => {
   })
 
   it('(g) resets freshness gauges on a switch (no stale lag from the old source)', async () => {
-    const s1heads = [95, 110] // arm at lag 5, then trip at lag 19
-    const s0 = source('s0', async function* () {
-      yield batch(90)
-      yield batch(91)
-    })
+    const s1heads = [95, 110] // within the threshold, then 19 blocks ahead
+    const s0 = source(
+      's0',
+      async function* () {
+        yield batch(90)
+        yield batch(91)
+      },
+      async () => cursor(91),
+    )
     // A batch arrives before its boundary is observed, so the lag seen with s1's first batch is
     // whatever the switch itself left.
     const s1 = source(
@@ -875,17 +887,21 @@ describe('FallbackClient — freshness', () => {
     expect(lagOnSwitch).toBeUndefined() // not the stale 19 the lag trigger recorded against s0
   })
 
-  it('(h) re-arms lag per stream: a reused instance does not inherit "at tip" for a backfill', async () => {
+  it('(h) a reused instance judges a later backfill by its own heads, not by the earlier stream', async () => {
     let phase = 1
-    const s0 = source('s0', async function* () {
-      if (phase === 1) {
-        yield batch(100)
-      } else {
-        yield batch(1)
-        yield batch(2)
-      }
-    })
-    // Phase 1: head sits at s0 (arms the lag trigger). Phase 2: head is far ahead (backfill).
+    const s0 = source(
+      's0',
+      async function* () {
+        if (phase === 1) {
+          yield batch(100)
+        } else {
+          yield batch(1)
+          yield batch(2)
+        }
+      },
+      async () => cursor(phase === 1 ? 100 : 1_000_000),
+    )
+    // Phase 1: the pipe is at the tip. Phase 2: the tip is far ahead (backfill).
     const s1 = source(
       's1',
       async function* () {},
@@ -893,11 +909,9 @@ describe('FallbackClient — freshness', () => {
     )
     const fb = fallback([s0, s1], { maxLagBlocks: 10, maxStalenessMs: null, headTtlMs: 0 })
 
-    // Stream 1 reaches the tip → arms the lag trigger on the instance.
     expect(await collect(fb, { ...QUERY, fromBlock: 100 })).toEqual([100])
 
-    // Stream 2 on the SAME instance backfills far behind head. If the armed state leaked, the first
-    // boundary would trip (lag ~1e6 > 10) and fail over; a per-stream reset prevents that.
+    // Stream 2 backfills: a head that stream 1 cached must not stop the active source at 100.
     phase = 2
     expect(await collect(fb)).toEqual([1, 2])
     expect(servedLast(fb)).toBe(0) // stayed on s0 — no spurious failover
@@ -943,16 +957,18 @@ describe('FallbackClient — freshness', () => {
     expect(active).toEqual([0, 0, 0]) // never failed over
   })
 
-  it('(i) does not arm lag while the reference is behind us (stale standby) — no spurious failover', async () => {
-    // The standby is first *behind* the active (negative lag), then jumps to the real tip while the
-    // active is still backfilling. Arming on the negative lag would let that jump trip a spurious
-    // failover; gating arming on `lag >= 0` keeps us on the active.
+  it('(i) keeps a source with a backlog when a standby behind the pipe jumps far ahead', async () => {
+    // The standby jumps to the tip while the active source still has blocks to give: the pipe keeps it.
     const s1heads = [40, 1_000] // behind us at 50 (lag -10), then far ahead
-    const s0 = source('s0', async function* () {
-      yield batch(50)
-      yield batch(51)
-      yield batch(52)
-    })
+    const s0 = source(
+      's0',
+      async function* () {
+        yield batch(50)
+        yield batch(51)
+        yield batch(52)
+      },
+      async () => cursor(1_000),
+    )
     const s1 = source(
       's1',
       async function* () {},
@@ -961,7 +977,619 @@ describe('FallbackClient — freshness', () => {
     const fb = fallback([s0, s1], { maxLagBlocks: 10, maxStalenessMs: null, headTtlMs: 0 })
 
     expect(await collect(fb, { ...QUERY, fromBlock: 50 })).toEqual([50, 51, 52])
-    expect(servedLast(fb)).toBe(0) // never armed (was ahead of the reference) ⇒ no lag failover
+    expect(servedLast(fb)).toBe(0)
+  })
+})
+
+/** Sources and consumers move it. */
+type TestClock = { now: number }
+
+/** One block for each `msPerBlock` of wait. */
+function paced(t: TestClock, msPerBlock: number): StreamFn {
+  return async function* (query: any) {
+    for (let n = query.fromBlock; ; n++) {
+      t.now += msPerBlock
+      yield batch(n)
+    }
+  }
+}
+
+/** Like {@link paced}, but never past a chain at 1 block/s from block 1000 at t=0. */
+function following(t: TestClock, msPerBlock: () => number): StreamFn {
+  return async function* (query: any) {
+    for (let n = query.fromBlock; ; n++) {
+      t.now = Math.max(t.now + msPerBlock(), (n - 1_000) * 1000)
+      yield batch(n)
+    }
+  }
+}
+
+const tipAt = (t: TestClock) => () => 1_000 + Math.floor(t.now / 1000)
+
+/** Call `observe()` after each batch. */
+function failureLog(fb: FallbackClient, index: number) {
+  const details: string[] = []
+  let last: string | undefined
+
+  return {
+    details,
+    observe(): void {
+      const detail = fb.metrics().sources[index].cause?.detail
+      if (detail && detail !== last) {
+        details.push(detail)
+      }
+      last = detail
+    },
+  }
+}
+
+describe('FallbackClient — served and claimed heights', () => {
+  it('keeps a source that claims the tip while a slow consumer falls behind', async () => {
+    let tip = 100
+    const s0 = source(
+      's0',
+      async function* () {
+        for (let n = 100; n <= 103; n++) {
+          yield batch(n)
+        }
+      },
+      async () => cursor(tip),
+    )
+    const s1 = source(
+      's1',
+      async function* () {
+        yield batch(999)
+      },
+      async () => cursor(tip),
+    )
+    const fb = fallback([s0, s1], { maxLagBlocks: 10, maxStalenessMs: null, headTtlMs: 0 })
+
+    const got: number[] = []
+    for await (const b of fb.getStream({ ...QUERY, fromBlock: 100 })) {
+      got.push(...b.blocks.map((x: any) => x.header.number))
+      // The chain moves on while the consumer holds a batch.
+      if (got.length > 1) {
+        tip += 20
+      }
+    }
+
+    expect(got).toEqual([100, 101, 102, 103])
+    expect(s1.reads).toHaveLength(0)
+  })
+
+  it('reads the backlog of a backfill without a wait for the active head', async () => {
+    let asked = 0
+    const s0 = source(
+      's0',
+      async function* () {
+        for (let n = 1; n <= 5; n++) {
+          yield batch(n)
+        }
+      },
+      async () => {
+        asked++
+
+        return cursor(1_000)
+      },
+    )
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => cursor(1_000),
+    )
+    const fb = fallback([s0, s1], { maxStalenessMs: null, paceWindowMs: null, headTtlMs: 0 })
+
+    expect(await collect(fb, { ...QUERY, fromBlock: 1 })).toEqual([1, 2, 3, 4, 5])
+    expect(asked).toBe(1)
+  })
+
+  it('asks the active source for its head again in the background after an empty batch', async () => {
+    let asked = 0
+    const s0 = source(
+      's0',
+      async function* () {
+        yield batch(1)
+        yield emptyBatch()
+        yield emptyBatch()
+      },
+      async () => {
+        asked++
+
+        return cursor(1_000)
+      },
+    )
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => cursor(1_000),
+    )
+    const fb = fallback([s0, s1], { maxStalenessMs: null, paceWindowMs: null, headTtlMs: 0 })
+
+    expect(await collect(fb, { ...QUERY, fromBlock: 1 })).toEqual([1])
+    expect(asked).toBe(3)
+  })
+
+  it('does not wait for the head of an active source whose last head request failed', async () => {
+    // The first request fails; the next one never settles, and nothing times it out.
+    let asked = 0
+    const s0 = source(
+      's0',
+      async function* () {
+        for (let n = 1; n <= 4; n++) {
+          yield batch(n)
+        }
+      },
+      async () => {
+        asked++
+        if (asked === 1) {
+          throw new Error('head unavailable')
+        }
+
+        return hang()
+      },
+    )
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => cursor(1_000),
+    )
+    const detection = { maxStalenessMs: null, paceWindowMs: null, headTtlMs: 0, headPollTimeoutMs: null }
+    const fb = fallback([s0, s1], detection)
+
+    expect(await collect(fb, { ...QUERY, fromBlock: 1 })).toEqual([1, 2, 3, 4])
+    expect(asked).toBe(2)
+  }, 2000)
+
+  it('does not let a background head request of an ended stream answer for the next one', async () => {
+    let streams = 0
+    const s0 = source(
+      's0',
+      async function* () {
+        streams++
+        yield batch(1)
+        if (streams === 1) {
+          // The boundary after this batch asks for s0's head in the background.
+          yield emptyBatch()
+
+          return
+        }
+
+        await wait(60)
+        yield batch(2)
+      },
+      async () => {
+        await wait(30)
+
+        return cursor(1_000)
+      },
+    )
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => cursor(1_000),
+    )
+    const fb = fallback([s0, s1], { maxStalenessMs: null, paceWindowMs: null, headTtlMs: 0 })
+
+    await collect(fb, { ...QUERY, fromBlock: 1 })
+
+    // The next stream forces finalized heads: a hot head of the earlier stream means nothing here.
+    const claimed: (number | undefined)[] = []
+    for await (const _ of fb.getStream({ ...QUERY, fromBlock: 1 }, { finalized: true })) {
+      claimed.push(fb.metrics().sources[0].claimedHeight)
+    }
+
+    expect(claimed).toEqual([undefined, undefined])
+  })
+
+  it('does not count a failed head request of the active source against its health', async () => {
+    const s0 = source(
+      's0',
+      async function* () {
+        for (let n = 1; n <= 3; n++) {
+          yield batch(n)
+        }
+      },
+      async () => {
+        throw new Error('head unavailable')
+      },
+    )
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => cursor(1_000),
+    )
+    const detection = { maxStalenessMs: null, paceWindowMs: null, headTtlMs: 0, livenessFailThreshold: 1 }
+    const fb = fallback([s0, s1], detection)
+
+    const health: string[] = []
+    for await (const _ of fb.getStream({ ...QUERY, fromBlock: 1 })) {
+      health.push(fb.metrics().sources[0].health)
+    }
+
+    expect(health).not.toContain('unhealthy')
+  })
+
+  it('bounds the active head by the blocks the source delivered, for the source lag', async () => {
+    // The active source claims 100 once, while the pipe is far behind. Then the pipe follows the
+    // standby's head, so nothing asks the active source again while it delivers up to 130.
+    let delivered = 0
+    const s0 = source(
+      's0',
+      async function* () {
+        for (let n = 80; n <= 130; n++) {
+          delivered = n
+          yield batch(n)
+        }
+      },
+      async () => cursor(100),
+    )
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => cursor(delivered === 80 ? 200 : delivered + 1),
+    )
+    const fb = fallback([s0, s1], { maxStalenessMs: null, paceWindowMs: null, headTtlMs: 0 })
+
+    let last: FallbackMetrics | undefined
+    for await (const _ of fb.getStream({ ...QUERY, fromBlock: 80 })) {
+      last = fb.metrics()
+    }
+
+    expect(last?.sources[0]).toMatchObject({ servedHeight: 130, claimedHeight: 100 })
+    expect(last?.sourceLag).toBe(0)
+  })
+
+  it('reads a cached active head again before it fails the source over on it', async () => {
+    const t: TestClock = { now: 0 }
+    const s0heads = [60, 80]
+    const s0 = source(
+      's0',
+      async function* () {
+        yield batch(45)
+        t.now = 6000
+        yield batch(60)
+        yield batch(61)
+      },
+      async () => cursor(s0heads.shift() ?? 80),
+    )
+    // The active head is cached 1 s after the reference.
+    let s1polls = 0
+    const s1 = source(
+      's1',
+      async function* () {
+        yield batch(999)
+      },
+      async () => {
+        s1polls++
+        if (s1polls === 1) {
+          t.now = 1000
+
+          return cursor(60)
+        }
+
+        return cursor(80)
+      },
+    )
+    const detection = { maxStalenessMs: null, paceWindowMs: null, headTtlMs: 6000, clock: () => t.now }
+    const fb = fallback([s0, s1], detection)
+
+    // At 60 the standby claims 80 and the cached active head is 60: the deficit is only its age.
+    expect(await collect(fb, { ...QUERY, fromBlock: 45 })).toEqual([45, 60, 61])
+    expect(servedLast(fb)).toBe(0)
+  })
+})
+
+describe('FallbackClient — pace of the active source', () => {
+  it('leaves a source that claims the tip but delivers no blocks, after one pace window of wait', async () => {
+    const t: TestClock = { now: 0 }
+    const tip = () => 1_000 + Math.floor(t.now / 1000)
+    const s0 = source(
+      's0',
+      async function* () {
+        // Ends long after the pace window, so a pipe that never leaves it still finishes.
+        while (t.now < 1_000_000) {
+          t.now += 10_000
+          yield emptyBatch()
+        }
+      },
+      async () => cursor(tip()),
+    )
+    const s1 = source(
+      's1',
+      async function* () {
+        yield batch(900)
+      },
+      async () => cursor(tip()),
+    )
+    const detection = { maxStalenessMs: null, paceWindowMs: 60_000, headTtlMs: 0, clock: () => t.now }
+    const fb = fallback([s0, s1], detection)
+
+    const got: number[] = []
+    const paceOnSwitch: (string | undefined)[] = []
+    for await (const b of fb.getStream({ ...QUERY, fromBlock: 900 })) {
+      got.push(...b.blocks.map((x: any) => x.header.number))
+      if (fb.metrics().activeIndex === 1) {
+        paceOnSwitch.push(fb.metrics().pace?.verdict)
+      }
+    }
+
+    expect(got).toEqual([900])
+    expect(t.now).toBeGreaterThan(60_000)
+    // A window of the source that was left says nothing about the next one.
+    expect(paceOnSwitch).toEqual([undefined])
+    expect(fb.metrics().sources[0].cause).toMatchObject({ check: 'stream', reason: 'no_delivery' })
+    expect(fb.metrics().sources[0].cause?.detail).toContain('(not preferred again for 1800000ms)')
+  })
+
+  it('leaves a source slower than the chain, and stays away from it after it recovers', async () => {
+    const t: TestClock = { now: 0 }
+    const tip = () => 1_000 + Math.floor(t.now / 1000)
+    const s0 = source('s0', paced(t, 5000), async () => cursor(tip()))
+    // The standby follows the chain at the tip.
+    const s1 = source(
+      's1',
+      async function* (query: any) {
+        for (let n = query.fromBlock; ; n++) {
+          t.now = Math.max(t.now + 100, (n - 1_000) * 1000)
+          yield batch(n)
+        }
+      },
+      async () => cursor(tip()),
+    )
+    const detection = { maxStalenessMs: null, paceWindowMs: 60_000, headTtlMs: 0, clock: () => t.now }
+
+    const run = async (reclaimBackoffMs: number) => {
+      t.now = 0
+      s0.reads.length = 0
+      const fb = fallback([s0, s1], detection, { strategy: { reclaimBackoffMs } })
+
+      let cause: FallbackMetrics['sources'][number]['cause']
+      for await (const _ of fb.getStream({ ...QUERY, fromBlock: 900 })) {
+        cause ??= fb.metrics().activeIndex === 1 ? fb.metrics().sources[0].cause : undefined
+        if (t.now > 400_000) {
+          break
+        }
+      }
+
+      // A new stream starts on a source that is not kept away.
+      const restarted = fb.getStream({ ...QUERY, fromBlock: 2_000 })[Symbol.asyncIterator]()
+      await restarted.next()
+      const restartedOn = fb.metrics().activeIndex
+      await restarted.return?.()
+
+      return { cause, s0reads: s0.reads.length, restartedOn }
+    }
+
+    // The default stay-away is longer than the run: the recovered source is not taken back.
+    const away = await run(1_800_000)
+    expect(away.cause).toMatchObject({ check: 'stream', reason: 'slower_than_chain' })
+    expect(away.s0reads).toBe(1)
+    expect(away.restartedOn).toBe(1)
+
+    // Without a stay-away, switch-up takes it back after its cooldown.
+    const back = await run(0)
+    expect(back.s0reads).toBeGreaterThan(1)
+  })
+
+  it('counts the wait for the active head as wait on the source', async () => {
+    const t: TestClock = { now: 0 }
+    const tip = tipAt(t)
+    // The pipe stays 12 to 18 blocks behind the tip, within 10 blocks of what s0 claims, so each
+    // boundary waits 5 s for s0's head. The batches take 0.1 s: only that wait makes s0 too slow.
+    const s0 = source(
+      's0',
+      async function* (query: any) {
+        let n = query.fromBlock
+        for (let i = 0; t.now < 1_000_000; i++) {
+          t.now += 100
+          const last = tip() - 12 - Math.floor(i / 2)
+          const blocks: WireBlock[] = []
+          for (; n <= last; n++) {
+            blocks.push({ header: { number: n, hash: `0x${n}` } })
+          }
+          yield { ...emptyBatch(), blocks }
+        }
+      },
+      async () => {
+        t.now += 5000
+
+        return cursor(tip() - 8)
+      },
+    )
+    const s1 = source(
+      's1',
+      async function* (query: any) {
+        yield batch(query.fromBlock)
+      },
+      async () => cursor(tip()),
+    )
+    const detection = { maxStalenessMs: null, paceWindowMs: 60_000, headTtlMs: 0, clock: () => t.now }
+    const fb = fallback([s0, s1], detection)
+
+    await collect(fb, { ...QUERY, fromBlock: 988 })
+
+    expect(servedLast(fb)).toBe(1)
+    expect(fb.metrics().sources[0].cause).toMatchObject({ reason: 'slower_than_chain' })
+  })
+
+  it('allows a slowdown to a source that showed its pace earlier on the read', async () => {
+    const t: TestClock = { now: 0 }
+    const tip = () => 100_000 + Math.floor(t.now / 1000)
+    // A backfill: fast up to block 1000, then a stretch of heavy blocks.
+    const s0 = source(
+      's0',
+      async function* (query: any) {
+        for (let n = query.fromBlock; ; n++) {
+          t.now += n < 1_000 ? 100 : 5000
+          yield batch(n)
+        }
+      },
+      async () => cursor(tip()),
+    )
+    const s1 = source(
+      's1',
+      async function* () {
+        yield batch(999_999)
+      },
+      async () => cursor(tip()),
+    )
+    const detection = { maxStalenessMs: null, paceWindowMs: 60_000, headTtlMs: 0, clock: () => t.now }
+    const fb = fallback([s0, s1], detection)
+
+    const verdicts = new Set<string | undefined>()
+    for await (const _ of fb.getStream({ ...QUERY, fromBlock: 1 })) {
+      verdicts.add(fb.metrics().pace?.verdict)
+      if (t.now > 300_000) {
+        break
+      }
+    }
+
+    expect(verdicts).toContain('keeping_up')
+    expect(verdicts).toContain('slowdown_allowed')
+    expect(s1.reads).toHaveLength(0)
+  })
+
+  it('clears the pace report once the pipe is back at the tip', async () => {
+    const t: TestClock = { now: 0 }
+    const s0 = source(
+      's0',
+      following(t, () => 100),
+      async () => cursor(tipAt(t)()),
+    )
+    const s1 = source(
+      's1',
+      async function* () {
+        yield batch(999_999)
+      },
+      async () => cursor(tipAt(t)()),
+    )
+    const detection = { maxStalenessMs: null, paceWindowMs: 6000, headTtlMs: 0, clock: () => t.now }
+    const fb = fallback([s0, s1], detection)
+
+    const verdicts: (string | undefined)[] = []
+    for await (const _ of fb.getStream({ ...QUERY, fromBlock: 900 })) {
+      verdicts.push(fb.metrics().pace?.verdict)
+      // A slow consumer at first; then an instant one, and the pipe catches up.
+      if (t.now < 200_000) {
+        t.now += 2000
+      }
+      if (t.now > 400_000) {
+        break
+      }
+    }
+
+    expect(verdicts).toContain('consumer_too_slow')
+    expect(verdicts[verdicts.length - 1]).toBeUndefined()
+  })
+
+  it('keeps a fast source when the consumer is the bottleneck', async () => {
+    const t: TestClock = { now: 0 }
+    const tip = () => 1_000 + Math.floor(t.now / 1000)
+    const s0 = source('s0', paced(t, 100), async () => cursor(tip()))
+    const s1 = source(
+      's1',
+      async function* () {
+        yield batch(999)
+      },
+      async () => cursor(tip()),
+    )
+    const detection = { maxStalenessMs: null, paceWindowMs: 6000, headTtlMs: 0, clock: () => t.now }
+    const fb = fallback([s0, s1], detection)
+
+    const verdicts = new Set<string | undefined>()
+    for await (const _ of fb.getStream({ ...QUERY, fromBlock: 900 })) {
+      verdicts.add(fb.metrics().pace?.verdict)
+      // The consumer handles 0.5 blocks/s on a chain at 1 block/s.
+      t.now += 2000
+      if (t.now > 300_000) {
+        break
+      }
+    }
+
+    expect(s1.reads).toHaveLength(0)
+    expect(verdicts).toContain('consumer_too_slow')
+    expect(verdicts).not.toContain('failed_over')
+  })
+
+  it('doubles the stay-away when the source fails again soon after it is taken back', async () => {
+    const t: TestClock = { now: 0 }
+    const s0 = source(
+      's0',
+      following(t, () => 5000),
+      async () => cursor(tipAt(t)()),
+    )
+    const s1 = source(
+      's1',
+      following(t, () => 100),
+      async () => cursor(tipAt(t)()),
+    )
+    const detection = { maxStalenessMs: null, paceWindowMs: 60_000, headTtlMs: 0, clock: () => t.now }
+    const fb = fallback([s0, s1], detection, { strategy: { reclaimBackoffMs: 60_000 } })
+
+    const failures = failureLog(fb, 0)
+    for await (const _ of fb.getStream({ ...QUERY, fromBlock: 900 })) {
+      failures.observe()
+      if (t.now > 400_000) {
+        break
+      }
+    }
+
+    expect(failures.details[0]).toContain('(not preferred again for 60000ms)')
+    expect(failures.details[1]).toContain('(not preferred again for 120000ms)')
+  })
+
+  it('starts the stay-away again from the base after a long spell of good service', async () => {
+    const t: TestClock = { now: 0 }
+    // Slow at first, fast from 150 s to 400 s, slow again after that.
+    const s0ms = () => (t.now >= 150_000 && t.now < 400_000 ? 100 : 5000)
+    const s0 = source('s0', following(t, s0ms), async () => cursor(tipAt(t)()))
+    const s1 = source(
+      's1',
+      following(t, () => 100),
+      async () => cursor(tipAt(t)()),
+    )
+    const detection = { maxStalenessMs: null, paceWindowMs: 60_000, headTtlMs: 0, clock: () => t.now }
+    const fb = fallback([s0, s1], detection, { strategy: { reclaimBackoffMs: 60_000 } })
+
+    const failures = failureLog(fb, 0)
+    for await (const _ of fb.getStream({ ...QUERY, fromBlock: 900 })) {
+      failures.observe()
+      if (t.now > 600_000) {
+        break
+      }
+    }
+
+    expect(failures.details).toHaveLength(2)
+    expect(failures.details[0]).toContain('(not preferred again for 60000ms)')
+    expect(failures.details[1]).toContain('(not preferred again for 60000ms)')
+  })
+
+  it('goes back to the fastest of the slow sources, and then stays on it', async () => {
+    const t: TestClock = { now: 0 }
+    const tip = () => 1_000 + Math.floor(t.now / 1000)
+    // Every source is slower than the chain at 1 block/s; s1 is the least slow.
+    const s0 = source('s0', paced(t, 10_000), async () => cursor(tip()))
+    const s1 = source('s1', paced(t, 5000), async () => cursor(tip()))
+    const s2 = source('s2', paced(t, 20_000), async () => cursor(tip()))
+    const detection = { maxStalenessMs: null, paceWindowMs: 60_000, headTtlMs: 0, clock: () => t.now }
+    const fb = fallback([s0, s1, s2], detection)
+
+    const actives: number[] = []
+    const verdicts: (string | undefined)[] = []
+    for await (const _ of fb.getStream({ ...QUERY, fromBlock: 900 })) {
+      const m = fb.metrics()
+      if (actives[actives.length - 1] !== m.activeIndex) {
+        actives.push(m.activeIndex!)
+      }
+      verdicts.push(m.pace?.verdict)
+      if (t.now > 600_000) {
+        break
+      }
+    }
+
+    // When s2 is too slow, every other source is kept away: the pipe goes back to s1, the fastest.
+    expect(actives).toEqual([0, 1, 2, 1])
+    expect(verdicts).toContain('no_better_source')
   })
 })
 
