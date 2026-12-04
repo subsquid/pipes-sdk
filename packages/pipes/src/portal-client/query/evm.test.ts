@@ -1,7 +1,7 @@
-import { cast } from '@subsquid/util-internal-validation'
+import { ValidationFailure, cast } from '@subsquid/util-internal-validation'
 import { describe, expect, it } from 'vitest'
 
-import { type BlockHeaderFieldSelection, getBlockSchema } from './evm.js'
+import { type BlockHeaderFieldSelection, type SchemaRules, getBlockSchema, schemaRuleHint } from './evm.js'
 
 function castNonce(nonce: unknown) {
   const schema = getBlockSchema({ transaction: { nonce: true } })
@@ -388,8 +388,8 @@ describe('BlockHeaderFields avalanche fields', () => {
   })
 })
 
-function castTransaction(fields: Record<string, boolean>, tx: Record<string, unknown>) {
-  const schema = getBlockSchema({ transaction: fields })
+function castTransaction(fields: Record<string, boolean>, tx: Record<string, unknown>, rules?: SchemaRules) {
+  const schema = getBlockSchema({ transaction: fields }, rules)
   return cast(schema, { header: {}, transactions: [tx] }).transactions[0]
 }
 
@@ -419,17 +419,135 @@ describe('TransactionFields blob gas encoding', () => {
   })
 })
 
-describe('TransactionFields null receipt fields', () => {
-  it('accepts null effectiveGasPrice and type, which Portal carries for Mantle network transactions in blocks <= 29,459', () => {
-    expect(castTransaction({ effectiveGasPrice: true, type: true }, { effectiveGasPrice: null, type: null })).toEqual(
-      {},
+describe('schema rules', () => {
+  const RECEIPT = { effectiveGasPrice: true, type: true }
+  const OPTIONAL: SchemaRules = { transaction: { effectiveGasPrice: { optional: true }, type: { optional: true } } }
+
+  it('rejects null effectiveGasPrice and type without a rule', () => {
+    expect(() => castTransaction(RECEIPT, { effectiveGasPrice: null, type: 2 })).toThrow(
+      'null is not a hex encoded natural number',
     )
+    expect(() => castTransaction(RECEIPT, { effectiveGasPrice: '0x7', type: null })).toThrow()
   })
 
-  it('still decodes them when present', () => {
-    expect(castTransaction({ effectiveGasPrice: true, type: true }, { effectiveGasPrice: '0x7', type: 2 })).toEqual({
+  it('accepts null or a missing value in a field that `optional` relaxes', () => {
+    expect(castTransaction(RECEIPT, { effectiveGasPrice: null, type: null }, OPTIONAL)).toEqual({})
+    expect(castTransaction(RECEIPT, {}, OPTIONAL)).toEqual({})
+  })
+
+  it('still decodes a relaxed field when it has a value', () => {
+    expect(castTransaction(RECEIPT, { effectiveGasPrice: '0x7', type: 2 }, OPTIONAL)).toEqual({
       effectiveGasPrice: 7n,
       type: 2,
     })
+  })
+
+  it('accepts a decimal string in a bigint field that `decimal` relaxes', () => {
+    const rules: SchemaRules = { transaction: { gasUsed: { decimal: true } } }
+
+    expect(castTransaction({ gasUsed: true }, { gasUsed: '21000' }, rules)).toEqual({ gasUsed: 21000n })
+    expect(castTransaction({ gasUsed: true }, { gasUsed: '0x5208' }, rules)).toEqual({ gasUsed: 21000n })
+    expect(() => castTransaction({ gasUsed: true }, { gasUsed: '21000' })).toThrow()
+  })
+
+  it('combines `optional` and `decimal` on one field', () => {
+    const rules: SchemaRules = { transaction: { gasUsed: { optional: true, decimal: true } } }
+
+    expect(castTransaction({ gasUsed: true }, { gasUsed: null }, rules)).toEqual({})
+    expect(castTransaction({ gasUsed: true }, { gasUsed: '21000' }, rules)).toEqual({ gasUsed: 21000n })
+  })
+
+  it('relaxes block header and log fields', () => {
+    const rules: SchemaRules = { block: { miner: { optional: true } }, log: { data: { optional: true } } }
+    const schema = getBlockSchema({ block: { miner: true }, log: { data: true } }, rules)
+
+    expect(cast(schema, { header: { miner: null }, logs: [{ data: null }] })).toEqual({
+      header: {},
+      logs: [{}],
+      transactions: [],
+      traces: [],
+      stateDiffs: [],
+    })
+  })
+
+  it('keeps a field strict when its rule is undefined', () => {
+    const rules: SchemaRules = { transaction: { gasUsed: undefined } }
+
+    expect(() => castTransaction({ gasUsed: true }, { gasUsed: null }, rules)).toThrow()
+  })
+
+  it('rejects a rule for a field the section does not have', () => {
+    const rules = { transaction: { gasPriceTypo: { optional: true } } } as SchemaRules
+
+    expect(() => getBlockSchema({ transaction: { hash: true } }, rules)).toThrow(
+      'The schema rule for transaction.gasPriceTypo names a field that transaction does not have',
+    )
+  })
+
+  it('rejects `decimal` on a field that is not a bigint', () => {
+    const rules = { transaction: { transactionIndex: { decimal: true } } } as SchemaRules
+
+    expect(() => getBlockSchema({ transaction: { transactionIndex: true } }, rules)).toThrow(
+      'The schema rule for transaction.transactionIndex sets `decimal`, but the field is not a bigint',
+    )
+  })
+})
+
+function failureOf(fields: Record<string, Record<string, boolean>>, block: unknown): ValidationFailure {
+  const result = getBlockSchema(fields).cast(block)
+  if (!(result instanceof ValidationFailure)) {
+    throw new Error('the block matches the schema')
+  }
+
+  return result
+}
+
+describe('schemaRuleHint', () => {
+  it('names `optional` for a null transaction field', () => {
+    const failure = failureOf(
+      { transaction: { effectiveGasPrice: true } },
+      { header: {}, transactions: [{}, { effectiveGasPrice: null }] },
+    )
+
+    expect(schemaRuleHint(failure)).toBe('schema: { transaction: { effectiveGasPrice: { optional: true } } }')
+  })
+
+  it('names `optional` for a missing header field', () => {
+    const failure = failureOf({ block: { miner: true } }, { header: {} })
+
+    expect(schemaRuleHint(failure)).toBe('schema: { block: { miner: { optional: true } } }')
+  })
+
+  it('names `decimal` for a decimal string in a bigint field', () => {
+    const failure = failureOf({ transaction: { gasUsed: true } }, { header: {}, transactions: [{ gasUsed: '21000' }] })
+
+    expect(schemaRuleHint(failure)).toBe('schema: { transaction: { gasUsed: { decimal: true } } }')
+  })
+
+  it('names `decimal` for a decimal string in a bigint header field', () => {
+    const failure = failureOf({ block: { gasLimit: true } }, { header: { gasLimit: '30000000' } })
+
+    expect(schemaRuleHint(failure)).toBe('schema: { block: { gasLimit: { decimal: true } } }')
+  })
+
+  it('names no rule for a decimal string in a field that is not a bigint', () => {
+    const failure = failureOf({ log: { logIndex: true } }, { header: {}, logs: [{ logIndex: '3' }] })
+
+    expect(schemaRuleHint(failure)).toBeUndefined()
+  })
+
+  it('names no rule for a value that no rule accepts', () => {
+    const failure = failureOf({ block: { timestamp: true } }, { header: { timestamp: 'noon' } })
+
+    expect(schemaRuleHint(failure)).toBeUndefined()
+  })
+
+  it('names no rule for a value inside a nested field', () => {
+    const failure = failureOf(
+      { transaction: { accessList: true } },
+      { header: {}, transactions: [{ accessList: [{ address: null, storageKeys: [] }] }] },
+    )
+
+    expect(schemaRuleHint(failure)).toBeUndefined()
   })
 })

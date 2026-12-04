@@ -6,7 +6,7 @@ import { QueryBuilder, RequestOptions, concatQueryLists } from '../core/query-bu
 
 export type { Subset } from '~/core/index.js'
 
-export type EvmPortalData<F extends evm.FieldSelection> = evm.Block<F>[]
+export type EvmPortalData<F extends evm.FieldSelection, S extends evm.SchemaRules = evm.NoRules> = evm.Block<F, S>[]
 
 type EvmTransformerOut<F extends evm.FieldSelection> = QueryAwareTransformer<
   EvmPortalData<F>,

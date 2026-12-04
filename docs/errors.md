@@ -266,9 +266,28 @@ A block from the portal has a value that the schema of the selected fields does 
 a string where the block timestamp must be a number. The message names the block and the path of the
 field (`/header/timestamp`). The pipe stops before the block reaches any output or target.
 
-**Fix** — none in user code; please
-[report it](https://github.com/subsquid-labs/pipes-sdk/issues) with the block number and the field.
-Either the portal sent a wrong value, or the SDK schema rejects a value the chain really has.
+On an EVM stream, when a schema rule accepts the value, the message names that rule.
+
+**Fix** — if the chain really has this value, relax the field with the `schema` option of
+`evmPortalStream` or `evmStream`. Copy the rule from the message:
+
+```ts
+evmPortalStream({
+  id: 'mantle-transactions',
+  portal: 'https://portal.sqd.dev/datasets/mantle-mainnet',
+  outputs,
+  schema: { transaction: { effectiveGasPrice: { optional: true } } },
+})
+```
+
+- `{ optional: true }` accepts `null` or a missing value. The field is optional in the block type.
+- `{ decimal: true }` accepts a decimal string such as `"1"` in a `bigint` field.
+
+`evmSchemas` has the rules for some chains, for example `schema: evmSchemas.mantle`.
+
+Otherwise, please [report it](https://github.com/subsquid-labs/pipes-sdk/issues) with the block
+number and the field. Either the portal sent a wrong value, or the SDK schema rejects a value the
+chain really has.
 
 ---
 

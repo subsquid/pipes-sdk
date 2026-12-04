@@ -233,16 +233,29 @@ function lineExcerpt(line: string) {
  * The message names the block and the field.
  */
 export class BlockValidationError extends PipeError {
-  constructor({ block, failure }: { block?: number; failure: string }) {
+  constructor({ block, failure, rule }: { block?: number; failure: string; rule?: string }) {
     const name = block === undefined ? 'A block without a number' : `Block ${formatNumber(block)}`
 
-    super('E1008', SdkErrorName.PortalContract, [
+    const head = [
       `${name} does not match the schema of the selected fields: ${failure}.`,
       'The pipe stopped before the block reached any output or target.',
       '',
-      'Report it with the block number and the field.',
-      'Either the portal sent a wrong value, or the SDK schema rejects a value the chain really has.',
-    ])
+    ]
+    const fix =
+      rule === undefined
+        ? [
+            'Report it with the block number and the field.',
+            'Either the portal sent a wrong value, or the SDK schema rejects a value the chain really has.',
+          ]
+        : [
+            'If the chain really has this value, relax the field in the stream options:',
+            '',
+            `  ${rule}`,
+            '',
+            'Otherwise, report it with the block number and the field.',
+          ]
+
+    super('E1008', SdkErrorName.PortalContract, [...head, ...fix])
   }
 }
 
