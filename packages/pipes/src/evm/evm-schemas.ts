@@ -76,6 +76,25 @@ export type PresetsOfPortal<P> = P extends string
 /** The presets of a stream on `Src`, one source or a source list. */
 export type PresetsOfSource<Src> = Src extends readonly (infer Spec)[] ? PresetsOfPortal<Spec> : PresetsOfPortal<Src>
 
+type IsWideUrl<U> = U extends string ? (true extends IsLiteral<U> ? false : true) : false
+
+type HasWidePortalUrl<P> = P extends string
+  ? IsWideUrl<P>
+  : P extends BlockStreamClient | { type: 'rpc' | 'custom' }
+    ? false
+    : P extends { url: infer U }
+      ? IsWideUrl<U>
+      : false
+
+/** `true` when a portal URL of `Src` has a type that is not a literal, so the type cannot see its dataset. */
+export type HasWideSourceUrl<Src> = true extends (
+  Src extends readonly (infer Spec)[]
+    ? HasWidePortalUrl<Spec>
+    : HasWidePortalUrl<Src>
+)
+  ? true
+  : false
+
 export function presetsOfSource(source: unknown): EvmSchemaPresetName[] {
   const specs: unknown[] = Array.isArray(source) ? source : [source]
   const presets = new Set<EvmSchemaPresetName>()

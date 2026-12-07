@@ -1,7 +1,7 @@
 import { describe, expect, expectTypeOf, it, vi } from 'vitest'
 
 import { BlockValidationError } from '~/core/errors.js'
-import { QueryAwareTransformer } from '~/core/index.js'
+import { type ChainStreamOptions, QueryAwareTransformer } from '~/core/index.js'
 import { PortalClient } from '~/portal-client/client.js'
 import { mockBlock } from '~/testing/evm/index.js'
 import { blockDecoder, readAll } from '~/testing/index.js'
@@ -9,7 +9,7 @@ import { withPortal } from '~/testing/portal-fixture.js'
 
 import { commonAbis } from './abi/common.js'
 import { evmEventDecoder } from './evm-decoder.js'
-import { type EvmSchemaRules, evmPortalStream } from './evm-portal-source.js'
+import { type EvmOutputs, type EvmSchemaRules, evmPortalStream } from './evm-portal-source.js'
 import { EvmQueryBuilder, evmQuery } from './evm-query-builder.js'
 import { evmSchemas } from './evm-schemas.js'
 
@@ -41,6 +41,23 @@ function receiptQuery() {
 }
 
 describe('evmPortalStream', () => {
+  withPortal('sends the apiKey of the portal options in the x-api-key header', async ({ portal: open }) => {
+    const keyed = await open({ blocks: [mockBlock({ number: 2, transactions: [{ logs: [] }] })] })
+    const keyless = await open({ blocks: [mockBlock({ number: 2, transactions: [{ logs: [] }] })] })
+    const hashes = () =>
+      evmQuery()
+        .addFields({ transaction: { hash: true } })
+        .addTransactionRequest({ range: { from: 0, to: 2 }, request: {} })
+
+    await readAll(evmPortalStream({ id: 'test', portal: { url: keyed.url, apiKey: 'key-1' }, outputs: hashes() }))
+    await readAll(evmPortalStream({ id: 'test', portal: { url: keyless.url }, outputs: hashes() }))
+    const sentKeys = keyed.requests.map((r) => r.headers?.['x-api-key'])
+    const sentWithoutKey = keyless.requests.map((r) => r.headers?.['x-api-key'])
+
+    expect(sentKeys).toEqual(['key-1'])
+    expect(sentWithoutKey).toEqual([undefined])
+  })
+
   withPortal('should add default fields', async ({ portal: open }) => {
     const portal = await open([
       {
@@ -317,6 +334,43 @@ describe('evmPortalStream', () => {
     expectTypeOf<TxOf<ReturnType<typeof overridden>>['type']>().toEqualTypeOf<number>()
   })
 
+  it('accepts a generic helper that builds the URL from a string', () => {
+    function datasetStream<Out extends EvmOutputs>(dataset: string, options: Omit<ChainStreamOptions<Out>, 'portal'>) {
+      return evmPortalStream({ ...options, portal: `https://portal.sqd.dev/datasets/${dataset}` })
+    }
+
+    function explicitStream<Out extends EvmOutputs>(options: ChainStreamOptions<Out>) {
+      return evmPortalStream<Out>(options)
+    }
+
+    const viaTemplate = () => datasetStream('ethereum-mainnet', { id: 'test', outputs: receiptQuery() })
+    const viaExplicit = () => explicitStream({ id: 'test', portal: ETHEREUM_URL, outputs: receiptQuery() })
+
+    expectTypeOf<TxOf<ReturnType<typeof viaTemplate>>['type']>().toEqualTypeOf<number | undefined>()
+    expectTypeOf<TxOf<ReturnType<typeof viaExplicit>>['type']>().toEqualTypeOf<number | undefined>()
+  })
+
+  it('keeps the dataset types of a literal URL with an apiKey', () => {
+    const apiKey = process.env['PORTAL_API_KEY']
+    const ethereum = () =>
+      evmPortalStream({ id: 'test', portal: { url: ETHEREUM_URL, apiKey }, outputs: receiptQuery() })
+    const mantle = () => evmPortalStream({ id: 'test', portal: { url: MANTLE_URL, apiKey }, outputs: receiptQuery() })
+
+    expectTypeOf<TxOf<ReturnType<typeof ethereum>>['type']>().toEqualTypeOf<number>()
+    expectTypeOf<TxOf<ReturnType<typeof mantle>>['type']>().toEqualTypeOf<number | undefined>()
+  })
+
+  it('does not check the outputs against the presets of a URL that is not a literal', () => {
+    const url: string = ETHEREUM_URL
+    const step = receiptQuery()
+      .build()
+      .pipe((blocks) => blocks.flatMap((block) => block.transactions.map((tx) => tx.effectiveGasPrice.toString())))
+
+    evmPortalStream({ id: 'test', portal: url, outputs: step })
+    // @ts-expect-error a `schema` keeps the check
+    evmPortalStream({ id: 'test', portal: url, outputs: step, schema: evmSchemas.mantle })
+  })
+
   withPortal('applies the preset of a URL in a variable, as its type shows', async ({ portal: open }) => {
     const portal = await open({ blocks: [legacyBlock()], dataset: 'mantle-mainnet' })
     const url: string = portal.url
@@ -413,6 +467,17 @@ describe('evmPortalStream', () => {
       outputs: step,
       schema: { transaction: { effectiveGasPrice: { optional: false }, type: { optional: false } } },
     })
+  })
+
+  it('refuses a step that reads a preset field on a union of literal URLs', () => {
+    const cronos = 'https://portal.sqd.dev/datasets/cronos-mainnet'
+    const url = Math.random() > 0.5 ? MANTLE_URL : cronos
+    const step = receiptQuery()
+      .build()
+      .pipe((blocks) => blocks.flatMap((block) => block.transactions.map((tx) => tx.effectiveGasPrice.toString())))
+
+    // @ts-expect-error both presets make effectiveGasPrice optional
+    evmPortalStream({ id: 'test', portal: url, outputs: step })
   })
 
   it('refuses a piped step whose input type reads a field that the rules make optional', () => {

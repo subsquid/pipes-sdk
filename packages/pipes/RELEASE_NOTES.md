@@ -385,6 +385,53 @@ type Options = ChainStreamOptions<typeof outputs>
 type OptionsWithRules = ChainStreamOptions<typeof outputs> & EvmSchemaOption<typeof rules>
 ```
 
+A generic helper that takes `ChainStreamOptions<Out>` and calls `evmPortalStream` compiles when it
+sets no `schema`. With a `schema`, TypeScript cannot check the outputs of a generic `Out`, and the
+call does not compile.
+
+A helper that only adds the portal URL or an API key is no longer necessary: pass the URL and the
+new `apiKey` option directly. A literal URL keeps the block type of its dataset:
+
+```ts
+evmPortalStream({
+  id: 'transfers',
+  portal: { url: 'https://portal.sqd.dev/datasets/ethereum-mainnet', apiKey: process.env.PORTAL_API_KEY },
+  outputs,
+})
+```
+
+### 18. EVM transaction fields `effectiveGasPrice` and `type` are required again
+
+Earlier betas typed `effectiveGasPrice` and `type` of a transaction as optional on every chain,
+because some chains serve `null` there. They are required again. Code with `?? 0n` or `!` still
+compiles.
+
+A stream on a dataset that serves `null` in these fields applies the built-in rules of the dataset.
+`evmSchemaDatasets` lists these datasets, and `evmSchemas` has their rules. On another chain with
+`null` in a field, the stream stops with `E1008`, and the message gives the rule to copy into the
+new `schema` option:
+
+```ts
+evmPortalStream({
+  id: 'my-chain-transactions',
+  portal: 'https://portal.sqd.dev/datasets/my-chain',
+  outputs,
+  schema: { transaction: { effectiveGasPrice: { optional: true } } },
+})
+```
+
+The built-in rules apply to a portal URL that names the dataset. The block type follows them when the
+URL type is a literal:
+
+- A literal string, and `{ url: '…' }` with a literal string, have the type of their dataset.
+- A URL in a `string` variable, and a template such as `` `…/datasets/${name}` `` with
+  `name: string`, type every field that a built-in rule relaxes as optional. Set the flags of these
+  fields to `false` in `schema` to keep them strict, or write the URL as a literal.
+- A client, an RPC or a custom source, or a URL without the dataset name, such as a proxy, gets no
+  built-in rules. Set `schema` to the preset of the chain, for example `schema: evmSchemas.mantle`.
+
+See [E1008](../../docs/errors.md#e1008--block-does-not-match-the-selected-fields) for all the rules.
+
 ---
 
 ## New features
@@ -726,6 +773,25 @@ its rules to the block type. Each chain exports `XFieldSelection`, `XPortalData<
 where `X` is the chain name.
 
 The `portal` option of every chain also accepts a `BlockStreamClient`.
+
+### 14. `apiKey` in the portal options
+
+For a portal that requires an API key, set `apiKey` in the `portal` options. The client sends it in
+the `x-api-key` header of every request:
+
+```ts
+evmPortalStream({
+  id: 'transfers',
+  portal: { url: 'https://portal.sqd.dev/datasets/ethereum-mainnet', apiKey: process.env.PORTAL_API_KEY },
+  outputs,
+})
+```
+
+The option works in every chain stream, in `new PortalClient({ url, apiKey })`, and in a portal source
+of an `evmStream` list. An empty or missing key sends no header.
+
+A key that is not a valid header value fails when you create the stream or the client, and the
+error does not show the key.
 
 ---
 

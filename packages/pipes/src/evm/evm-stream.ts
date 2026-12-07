@@ -5,6 +5,7 @@ import { BlockStreamClient } from '../portal-client/index.js'
 import * as evm from '../portal-client/query/evm.js'
 import { EvmFallbackOptions, EvmSourceSpec, createEvmFallbackClient, resolveEvmSource } from './evm-fallback.js'
 import {
+  EvmCheckedRules,
   EvmOutputs,
   EvmSchemaOption,
   EvmSchemaRules,
@@ -59,7 +60,7 @@ export function evmStream<
   fallback,
   logger,
   ...options
-}: EvmStreamOptions<Out, S, Src> & EvmStreamChecks<Out, S, EvmSourceRules<Src, S>>) {
+}: EvmStreamOptions<Out, S, Src> & EvmStreamChecks<Out, S, EvmCheckedRules<Src, S>>) {
   if (source == null) {
     throw new Error('`source` is required')
   }

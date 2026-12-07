@@ -6,14 +6,26 @@ import { BlockStreamClient, PortalClientOptions, castBlocks } from '../portal-cl
 import * as evm from '../portal-client/query/evm.js'
 import { EvmQueryBuilder, evmQuery } from './evm-query-builder.js'
 import { EvmSchemaPresetName, effectiveSchemaRules, presetsOfSource } from './evm-schemas.js'
-import type { EvmOutputs, EvmPortalRules, EvmStreamChecks, EvmStreamData } from './evm-stream-checks.js'
+import type {
+  EvmCheckedRules,
+  EvmOutputs,
+  EvmPortalRules,
+  EvmStreamChecks,
+  EvmStreamData,
+} from './evm-stream-checks.js'
 
 export type EvmFieldSelection = evm.FieldSelection
 
 export type EvmSchemaRules = evm.SchemaRules
 
 export * as api from '../portal-client/query/evm.js'
-export type { EvmOutputs, EvmPortalRules, EvmStreamChecks, EvmStreamData } from './evm-stream-checks.js'
+export type {
+  EvmCheckedRules,
+  EvmOutputs,
+  EvmPortalRules,
+  EvmStreamChecks,
+  EvmStreamData,
+} from './evm-stream-checks.js'
 
 /** Where `evmPortalStream` reads blocks from. */
 export type EvmPortal = string | PortalClientOptions | BlockStreamClient
@@ -46,7 +58,7 @@ export function evmPortalStream<
   Out extends EvmOutputs,
   const S extends EvmSchemaRules | undefined = undefined,
   const P extends EvmPortal = EvmPortal,
->(options: ChainStreamOptions<Out, P> & EvmSchemaOption<S> & EvmStreamChecks<Out, S, EvmPortalRules<P, S>>) {
+>(options: ChainStreamOptions<Out, P> & EvmSchemaOption<S> & EvmStreamChecks<Out, S, EvmCheckedRules<P, S>>) {
   return createEvmPortalStream<Out, EvmPortalRules<P, S>>(options, presetsOfSource(options.portal))
 }
 
