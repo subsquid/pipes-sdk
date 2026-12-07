@@ -266,9 +266,52 @@ A block from the portal has a value that the schema of the selected fields does 
 a string where the block timestamp must be a number. The message names the block and the path of the
 field (`/header/timestamp`). The pipe stops before the block reaches any output or target.
 
-**Fix** — none in user code; please
-[report it](https://github.com/subsquid-labs/pipes-sdk/issues) with the block number and the field.
-Either the portal sent a wrong value, or the SDK schema rejects a value the chain really has.
+On an EVM stream, when a schema rule accepts the value, the message names that rule.
+
+Some datasets have such values in their history. On Mantle and Cronos, the stream relaxes the
+affected fields by itself, so you need no option. `evmSchemaDatasets` lists these datasets, and
+`evmSchemas` has their rules.
+
+**Fix** — if the chain really has this value, relax the field with the `schema` option of
+`evmPortalStream` or `evmStream`. Copy the rule from the message:
+
+```ts
+evmPortalStream({
+  id: 'my-chain-transactions',
+  portal: 'https://portal.sqd.dev/datasets/my-chain',
+  outputs,
+  schema: { transaction: { effectiveGasPrice: { optional: true } } },
+})
+```
+
+- `{ optional: true }` accepts `null` or a missing value. The field is optional in the block type.
+- `{ decimal: true }` accepts a decimal string such as `"1"` in a `bigint` field.
+
+When the stream already has a `schema`, the message shows only the rule for the field. Merge it
+into your rules, and keep the flags that the field already has.
+
+On a dataset with built-in rules, the `schema` option adds to them. A flag that you set wins, also
+`false`, and the other built-in rules stay. For example,
+`schema: { transaction: { type: { optional: false } } }` on Mantle keeps `effectiveGasPrice` relaxed.
+
+The built-in rules apply to a portal URL that names the dataset, such as
+`'https://portal.sqd.dev/datasets/mantle-mainnet'`. When the URL is a literal string, the block
+type follows the rules of its dataset. When the URL is in a variable, the block type shows the
+fields that any built-in rule relaxes as optional. To keep these fields strict, set their flags to
+`false` in `schema`, or give the URL a literal type.
+
+A client, an RPC or a custom source, and a portal URL without the dataset name, such as a proxy
+URL, get no built-in rules. Set `schema: evmSchemas.mantle` for such a source on Mantle.
+
+Declare rules in a variable with `as const satisfies EvmSchemaRules`. With the annotation
+`: EvmSchemaRules`, the type can relax any field, and the call does not compile.
+
+The stream rejects a section other than `block`, `log` or `transaction`, a rule that is not an
+object, an unknown flag, and a flag that is not `true` or `false`, when it is created.
+
+Otherwise, please [report it](https://github.com/subsquid-labs/pipes-sdk/issues) with the block
+number and the field. Either the portal sent a wrong value, or the SDK schema rejects a value the
+chain really has.
 
 ---
 

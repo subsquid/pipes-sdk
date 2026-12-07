@@ -32,12 +32,12 @@ export function writeBlocks(res: ServerResponse, blocks: unknown[], head: WireHe
   }
 }
 
-export function writeMetadata(res: ServerResponse, kind: string) {
+export function writeMetadata(res: ServerResponse, kind: string, dataset = 'mock-dataset', aliases: string[] = []) {
   res.writeHead(200, { 'Content-Type': 'application/json' })
   res.end(
     JSON.stringify({
-      dataset: 'mock-dataset',
-      aliases: [],
+      dataset,
+      aliases,
       real_time: true,
       start_block: 0,
       metadata: { kind },
