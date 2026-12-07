@@ -809,6 +809,28 @@ stopped with `E1008`. A stream on `arbitrum-one`, `etherlink-mainnet`, `etherlin
 The new presets are `evmSchemas.arbitrum`, `evmSchemas.etherlink`, `evmSchemas.hedera` and
 `evmSchemas.metis`.
 
+### A pipe does not resume on a factory store that misses blocks
+
+Before, when the factory store was lost or replaced (a deleted SQLite file, a new container) and the
+target kept its cursor, the pipe resumed with no error and dropped the events of every child created
+before the cursor.
+
+Now the SQLite factory store records the first and the last block it processed for each factory: its
+addresses, event, indexed parameters and child address field. When a pipe resumes, the store must hold
+the blocks from the start of the decoder range to the cursor, or to the end of the range. If it does not,
+the decoder throws an error. For a range from `latest`, the store must hold the blocks up to the cursor. A store that holds
+no events of the factory gives the same error, also when other factories use the same store. To continue,
+restore the factory store, or reset the state of the pipe to index again from the start.
+
+The decoder does not check the store when the cursor is below the start of its range.
+
+A store written by an earlier version records no progress, so the decoder does not check it on the first
+resume after the upgrade. The store records the blocks of each factory from the next batch.
+
+A custom `FactoryPersistentAdapter` gets the same check when it implements `progress(factory)` and
+stores the second argument of `save(entities, progress)`. Without `progress()`, the decoder does not
+check the store.
+
 ---
 
 ## Removals
