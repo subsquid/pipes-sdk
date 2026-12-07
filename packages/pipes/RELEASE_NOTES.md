@@ -369,6 +369,22 @@ Two testing helpers from the 1.0 betas are removed:
 - `finalizedMockPortal(responses)` from `@subsquid/pipes/testing`: use
   `mockPortal(responses, { finalized: true })`.
 
+### 17. `EvmPortalStreamOptions` removed
+
+The 1.0 betas exported `EvmPortalStreamOptions<Out>` from `@subsquid/pipes/evm`. Use
+`ChainStreamOptions<Out>` from `@subsquid/pipes`, which the streams of all chains take. For the
+`schema` option, add `EvmSchemaOption<S>` from `@subsquid/pipes/evm`:
+
+```ts
+import type { ChainStreamOptions } from '@subsquid/pipes'
+import type { EvmSchemaOption } from '@subsquid/pipes/evm'
+
+// was: EvmPortalStreamOptions<typeof outputs>
+type Options = ChainStreamOptions<typeof outputs>
+
+type OptionsWithRules = ChainStreamOptions<typeof outputs> & EvmSchemaOption<typeof rules>
+```
+
 ---
 
 ## New features
