@@ -24,6 +24,22 @@ describe('presetsOfSource', () => {
     expectTypeOf<PresetsOfSource<{ url: typeof MANTLE_URL }>>().toEqualTypeOf<'mantle'>()
   })
 
+  it('names the preset of each dataset that serves null in a strict field', () => {
+    const datasets = {
+      'arbitrum-one': 'arbitrum',
+      'etherlink-mainnet': 'etherlink',
+      'etherlink-shadownet': 'etherlink',
+      'hedera-mainnet': 'hedera',
+      'metis-mainnet': 'metis',
+    } as const
+    const named = Object.keys(datasets).map((d) => presetsOfSource(`https://portal.sqd.dev/datasets/${d}`))
+
+    expect(named).toEqual(Object.values(datasets).map((preset) => [preset]))
+
+    expectTypeOf<PresetsOfSource<'https://portal.sqd.dev/datasets/metis-mainnet'>>().toEqualTypeOf<'metis'>()
+    expectTypeOf<PresetsOfSource<'https://portal.sqd.dev/datasets/hedera-mainnet'>>().toEqualTypeOf<'hedera'>()
+  })
+
   it('names no preset for a URL of another dataset or without a dataset path', () => {
     const urls = [ETHEREUM_URL, 'http://localhost:8000', `${MANTLE_URL}/extra`] as const
 
@@ -61,6 +77,21 @@ describe('presetsOfSource', () => {
 
     expect(presetsOfSource(list)).toEqual(['mantle'])
     expectTypeOf<PresetsOfSource<typeof list>>().toEqualTypeOf<'mantle'>()
+  })
+})
+
+describe('evmSchemas', () => {
+  // A preset assigned to a wide `EvmSchemaRules` variable can be changed, and the change must stay in that preset.
+  it('gives each preset rule objects of its own', () => {
+    const nested = (value: object): object[] => [
+      value,
+      ...Object.values(value)
+        .filter((child): child is object => typeof child === 'object' && child !== null)
+        .flatMap(nested),
+    ]
+    const objects = Object.values(evmSchemas).flatMap(nested)
+
+    expect(new Set(objects).size).toBe(objects.length)
   })
 })
 

@@ -268,8 +268,8 @@ field (`/header/timestamp`). The pipe stops before the block reaches any output 
 
 On an EVM stream, when a schema rule accepts the value, the message names that rule.
 
-Some datasets have such values in their history. On Mantle and Cronos, the stream relaxes the
-affected fields by itself, so you need no option. `evmSchemaDatasets` lists these datasets, and
+Some datasets have such values in their history. On Arbitrum One, Cronos, Etherlink, Hedera, Mantle
+and Metis, the stream relaxes the affected fields by itself, so you need no option. `evmSchemaDatasets` lists these datasets, and
 `evmSchemas` has their rules.
 
 **Fix** — if the chain really has this value, relax the field with the `schema` option of

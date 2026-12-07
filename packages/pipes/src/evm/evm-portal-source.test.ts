@@ -328,6 +328,30 @@ describe('evmPortalStream', () => {
     expect(tx).toEqual({ hash: legacyBlock().transactions[0].hash })
   })
 
+  withPortal('applies the preset of each dataset that serves null', async ({ portal: open }) => {
+    const nullType = () => {
+      const block = nullPriceBlock()
+      const [tx] = block.transactions
+
+      return { ...block, transactions: [{ ...tx, effectiveGasPrice: '0x1', type: null }] }
+    }
+    const cases = [
+      { dataset: 'metis-mainnet', block: legacyBlock() },
+      { dataset: 'hedera-mainnet', block: nullType() },
+      { dataset: 'arbitrum-one', block: nullType() },
+      { dataset: 'etherlink-mainnet', block: nullType() },
+    ]
+
+    const hashes: string[][] = []
+    for (const { dataset, block } of cases) {
+      const portal = await open({ blocks: [block], dataset })
+      const blocks = await readAll(evmPortalStream({ id: 'test', portal: portal.url, outputs: receiptQuery() }))
+      hashes.push(blocks.flatMap((b) => b.transactions.map((tx) => tx.hash)))
+    }
+
+    expect(hashes).toEqual(cases.map(({ block }) => [block.transactions[0].hash]))
+  })
+
   withPortal('rejects a null value with E1008 on a dataset without a preset', async ({ portal: open }) => {
     const portal = await open({ blocks: [legacyBlock()], dataset: 'ethereum-mainnet' })
 

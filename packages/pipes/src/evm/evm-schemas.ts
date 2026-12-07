@@ -8,18 +8,32 @@ declare const presetName: unique symbol
 // because the Mantle rules are a superset, and the result type loses the `type` rule.
 type Preset<Name extends string> = { readonly [presetName]?: Name }
 
-const cronos = {
-  transaction: {
-    effectiveGasPrice: { optional: true },
-  },
-} as const satisfies SchemaRules
+// A function, so that each preset gets rule objects of its own: a change to one preset cannot change another.
+const optionalPrice = () =>
+  ({
+    transaction: {
+      effectiveGasPrice: { optional: true },
+    },
+  }) as const satisfies SchemaRules
 
-const mantle = {
-  transaction: {
-    effectiveGasPrice: { optional: true },
-    type: { optional: true },
-  },
-} as const satisfies SchemaRules
+const optionalType = () =>
+  ({
+    transaction: {
+      type: { optional: true },
+    },
+  }) as const satisfies SchemaRules
+
+const optionalPriceAndType = () =>
+  ({
+    transaction: {
+      effectiveGasPrice: { optional: true },
+      type: { optional: true },
+    },
+  }) as const satisfies SchemaRules
+
+type OptionalPrice = ReturnType<typeof optionalPrice>
+type OptionalType = ReturnType<typeof optionalType>
+type OptionalPriceAndType = ReturnType<typeof optionalPriceAndType>
 
 /**
  * Schema rules for chains whose portal data breaks the default EVM schema. A stream on a dataset of
@@ -27,18 +41,31 @@ const mantle = {
  * another source of the same chain, such as a proxy URL.
  */
 export const evmSchemas = {
+  /** Arbitrum One serves `type: null` on some transactions of its early blocks, up to block 593,859 at least. */
+  arbitrum: optionalType() as OptionalType & Preset<'arbitrum'>,
   /** Cronos serves `effectiveGasPrice: null` on legacy transactions. */
-  cronos: cronos as typeof cronos & Preset<'cronos'>,
+  cronos: optionalPrice() as OptionalPrice & Preset<'cronos'>,
+  /** Etherlink serves `type: null` on some transactions. */
+  etherlink: optionalType() as OptionalType & Preset<'etherlink'>,
+  /** Hedera serves `type: null` on some transactions. */
+  hedera: optionalType() as OptionalType & Preset<'hedera'>,
   /** Mantle serves `effectiveGasPrice: null` and `type: null` on the transactions of blocks 0 to 29,459. */
-  mantle: mantle as typeof mantle & Preset<'mantle'>,
+  mantle: optionalPriceAndType() as OptionalPriceAndType & Preset<'mantle'>,
+  /** Metis serves `effectiveGasPrice: null` and `type: null` on its transactions. */
+  metis: optionalPriceAndType() as OptionalPriceAndType & Preset<'metis'>,
 }
 
 export type EvmSchemaPresetName = keyof typeof evmSchemas
 
 /** The portal datasets whose preset a stream applies by itself, by dataset name or alias. */
 export const evmSchemaDatasets = {
+  'arbitrum-one': 'arbitrum',
   'cronos-mainnet': 'cronos',
+  'etherlink-mainnet': 'etherlink',
+  'etherlink-shadownet': 'etherlink',
+  'hedera-mainnet': 'hedera',
   'mantle-mainnet': 'mantle',
+  'metis-mainnet': 'metis',
 } as const satisfies Record<string, EvmSchemaPresetName>
 
 type Datasets = typeof evmSchemaDatasets
