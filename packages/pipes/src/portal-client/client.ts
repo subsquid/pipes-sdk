@@ -48,6 +48,15 @@ export interface PortalClientOptions {
   url: string
 
   /**
+   * The API key of a portal that requires one. The client sends it in the `x-api-key` header of
+   * every request. Read it from the environment, not from the source code.
+   *
+   * @example
+   * portal: { url: 'https://portal.sqd.dev/datasets/ethereum-mainnet', apiKey: process.env.PORTAL_API_KEY }
+   */
+  apiKey?: string
+
+  /**
    *  If true, queries will only return finalized blocks.
    */
   finalized?: boolean
@@ -166,6 +175,7 @@ export class PortalClient implements BlockStreamClient {
   readonly #client: HttpClient
   readonly #url: URL
   readonly #logger?: Logger
+  readonly #apiKey?: string
   readonly #options: {
     finalized: boolean
     headPollInterval: number
@@ -181,6 +191,7 @@ export class PortalClient implements BlockStreamClient {
     this.#logger = options.logger ?? httpOptions?.logger ?? undefined
 
     this.#url = new URL(options.url)
+    this.#apiKey = options.apiKey ? checkApiKey(options.apiKey) : undefined
     this.#options = {
       finalized: options.finalized ?? false,
       headPollInterval: options.headPollIntervalMs ?? 0,
@@ -314,6 +325,7 @@ export class PortalClient implements BlockStreamClient {
         method,
         headers: {
           'User-Agent': USER_AGENT,
+          ...(this.#apiKey ? { 'x-api-key': this.#apiKey } : {}),
           ...options?.headers,
         },
       })
@@ -323,6 +335,17 @@ export class PortalClient implements BlockStreamClient {
         throw error
       })
   }
+}
+
+/** The error of `Headers` for a value that is not valid can show the value, so the client throws its own error. */
+function checkApiKey(apiKey: string): string {
+  try {
+    new Headers().set('x-api-key', apiKey)
+  } catch {
+    throw new Error('The `apiKey` option is not a valid HTTP header value.')
+  }
+
+  return apiKey
 }
 
 /** A response that went silent: `fromBlock` is where the next request starts. */

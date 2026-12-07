@@ -251,7 +251,7 @@ async function chainPortal(options: MockPortalOptions): Promise<MockChainPortal>
       const endpoint: StreamEndpoint = url === '/stream' ? 'stream' : 'finalized-stream'
       const query = JSON.parse(body)
 
-      const request = chain.receive(endpoint, query)
+      const request = chain.receive(endpoint, query, req.headers)
       await options.delay?.({ endpoint, query })
       const answer = chain.answer(request)
       writeAnswer(res, answer, request.head as WireHead)

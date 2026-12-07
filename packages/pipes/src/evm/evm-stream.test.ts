@@ -242,6 +242,17 @@ describe('evmStream', () => {
     })
   })
 
+  it('refuses a step that reads a preset field on a list of literal URLs', () => {
+    const step = receiptQuery()
+      .build()
+      .pipe((blocks) => blocks.flatMap((b) => b.transactions.map((t) => t.effectiveGasPrice.toString())))
+    const mantle = 'https://portal.sqd.dev/datasets/mantle-mainnet'
+    const cronos = 'https://portal.sqd.dev/datasets/cronos-mainnet'
+
+    // @ts-expect-error both presets make effectiveGasPrice optional
+    evmStream({ id: 'test', source: [mantle, cronos], outputs: step })
+  })
+
   it('rejects a config without `source`', () => {
     expect(() =>
       evmStream({

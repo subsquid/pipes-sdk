@@ -3,7 +3,7 @@ import { Outputs, SingleOutput, Transformer } from '~/core/index.js'
 import type { Trues } from '../portal-client/query/common.js'
 import type * as evm from '../portal-client/query/evm.js'
 import { EvmPortalData, EvmQueryBuilder, EvmQueryOutput, EvmQueryOutputMarker } from './evm-query-builder.js'
-import { EffectiveSchemaRules, PresetsOfPortal } from './evm-schemas.js'
+import { EffectiveSchemaRules, HasWideSourceUrl, PresetsOfPortal, PresetsOfSource } from './evm-schemas.js'
 
 type EvmSchemaRules = evm.SchemaRules
 
@@ -104,3 +104,15 @@ export type EvmStreamChecks<Out, S extends EvmSchemaRules | undefined, E extends
 
 /** The rules that a stream on the portal `P` with the `schema` option `S` applies. */
 export type EvmPortalRules<P, S extends EvmSchemaRules | undefined> = EffectiveSchemaRules<PresetsOfPortal<P>, S>
+
+/**
+ * The rules that the output check uses, for a stream on the source `Src` with the `schema` option `S`.
+ * A URL that is not a literal can name any preset, so with no `schema` its rules only widen the block
+ * type and the outputs are not checked. Otherwise every generic helper fails: TypeScript cannot
+ * resolve the check for a type parameter.
+ */
+export type EvmCheckedRules<Src, S extends EvmSchemaRules | undefined> = [S] extends [undefined]
+  ? true extends HasWideSourceUrl<Src>
+    ? undefined
+    : EffectiveSchemaRules<PresetsOfSource<Src>, S>
+  : EffectiveSchemaRules<PresetsOfSource<Src>, S>

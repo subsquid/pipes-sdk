@@ -23,6 +23,8 @@ export type StreamEndpoint = 'stream' | 'finalized-stream'
 export type ChainRequest = {
   endpoint: StreamEndpoint
   query: StreamQuery
+  /** The request headers, with lower-case names. */
+  headers?: Record<string, string | string[] | undefined>
   /** `undefined` while `delay` holds the request. */
   status?: number
   /** What the portal answered, and the head it reported with it; `undefined` while `delay` holds the request and on a 204. */
@@ -256,8 +258,12 @@ export class PortalChain {
   }
 
   /** Records a stream request on arrival, before `delay` can hold it back. */
-  receive(endpoint: StreamEndpoint, query: StreamQuery): ChainRequest {
-    const request: ChainRequest = { endpoint, query }
+  receive(
+    endpoint: StreamEndpoint,
+    query: StreamQuery,
+    headers: Record<string, string | string[] | undefined> = {},
+  ): ChainRequest {
+    const request: ChainRequest = { endpoint, query, headers }
     this.requests.push(request)
 
     return request
