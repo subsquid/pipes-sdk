@@ -96,6 +96,13 @@ export type MockPortalOptions = {
   finalized?: number | null
   /** `metadata.kind` of the dataset; it also sets the unit of block timestamps. Defaults to `evm`. */
   kind?: string
+  /**
+   * The dataset name in the metadata. Defaults to `mock-dataset`. When set, the portal serves at
+   * `/datasets/<name>`, as a real portal does, and `url` ends with that path.
+   */
+  dataset?: string
+  /** Other names of the dataset in the metadata. The portal serves at `/datasets/<alias>` too. */
+  aliases?: string[]
   /** The most blocks one response covers, like a worker chunk. Defaults to the whole request. */
   blocksPerResponse?: number
   /** How many canonical blocks a 409 carries in `previousBlocks`. Defaults to 10. */
@@ -174,16 +181,29 @@ export function mockPortal(
   return Array.isArray(input) ? scriptedPortal(input, options) : chainPortal(input)
 }
 
+// A real portal serves a dataset under its name and under each alias.
+function stripDatasetPath(url: string, options: MockPortalOptions): string {
+  const names = options.dataset === undefined ? [] : [options.dataset, ...(options.aliases ?? [])]
+  for (const name of names) {
+    const prefix = `/datasets/${name}`
+    if (url.startsWith(`${prefix}/`)) {
+      return url.slice(prefix.length)
+    }
+  }
+
+  return url
+}
+
 async function chainPortal(options: MockPortalOptions): Promise<MockChainPortal> {
   const chain = new PortalChain(options)
   const rpcCalls: MockRpcCall[] = []
 
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     const body = await readBody(req)
-    const url = req.url ?? ''
+    const url = stripDatasetPath(req.url ?? '', options)
 
     if (url.startsWith('/metadata')) {
-      writeMetadata(res, options.kind ?? 'evm')
+      writeMetadata(res, options.kind ?? 'evm', options.dataset, options.aliases)
 
       return
     }
@@ -250,7 +270,8 @@ async function chainPortal(options: MockPortalOptions): Promise<MockChainPortal>
     })
   })
 
-  const url = getServerAddress(server)
+  const address = getServerAddress(server)
+  const url = options.dataset === undefined ? address : `${address}/datasets/${options.dataset}`
 
   return {
     server,

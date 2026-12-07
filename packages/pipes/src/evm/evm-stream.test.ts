@@ -1,12 +1,22 @@
 import { pino } from 'pino'
-import { describe, expect } from 'vitest'
+import { describe, expect, expectTypeOf, vi } from 'vitest'
 
 import { Logger } from '~/core/index.js'
+import type { MetricsServer } from '~/core/metrics-server.js'
 
+import { mockBlock } from '../testing/evm/index.js'
+import { readAll } from '../testing/index.js'
 import { withPortal as it } from '../testing/portal-fixture.js'
 import { StubPortalClient } from '../testing/stub-portal.js'
 import { evmQuery } from './evm-query-builder.js'
+import { evmSchemas } from './evm-schemas.js'
 import { evmStream } from './evm-stream.js'
+
+function receiptQuery() {
+  return evmQuery()
+    .addFields({ transaction: { hash: true, effectiveGasPrice: true, type: true } })
+    .addTransactionRequest({ range: { from: 0, to: 2 }, request: {} })
+}
 
 describe('evmStream', () => {
   it('should add default fields', async ({ portal: serve }) => {
@@ -175,6 +185,63 @@ describe('evmStream', () => {
     expect(lines.some((l) => (l.message ?? l.msg)?.includes('marked unhealthy'))).toBe(true)
   })
 
+  it('reads and types null fields that the schema rules relax', async ({ portal: serve }) => {
+    const block = mockBlock({ number: 2, transactions: [{ logs: [] }] })
+    const [tx] = block.transactions
+    const portal = await serve({
+      blocks: [{ ...block, transactions: [{ ...tx, effectiveGasPrice: null, type: null }] }],
+    })
+
+    const stream = evmStream({
+      id: 'test',
+      source: portal.url,
+      schema: evmSchemas.mantle,
+      outputs: receiptQuery(),
+    })
+    const [read] = (await readAll(stream)).flatMap((b) => b.transactions)
+
+    expectTypeOf(read.effectiveGasPrice).toEqualTypeOf<bigint | undefined>()
+    expect(read).toEqual({ hash: tx.hash })
+  })
+
+  it('applies the preset of a Mantle dataset without a schema option', async ({ portal: serve }) => {
+    const block = mockBlock({ number: 2, transactions: [{ logs: [] }] })
+    const [tx] = block.transactions
+    const nullFields = { ...block, transactions: [{ ...tx, effectiveGasPrice: null, type: null }] }
+    const portal = await serve({ blocks: [nullFields], dataset: 'mantle-mainnet' })
+
+    const stream = evmStream({ id: 'test', source: portal.url, outputs: receiptQuery() })
+    const [read] = (await readAll(stream)).flatMap((b) => b.transactions)
+
+    expect(read).toEqual({ hash: tx.hash })
+  })
+
+  it('types a source by the presets of its literal portal URLs only', () => {
+    const mantle = 'https://portal.sqd.dev/datasets/mantle-mainnet'
+    const ethereum = 'https://portal.sqd.dev/datasets/ethereum-mainnet'
+    type TxOf<T> = T extends AsyncIterable<{ data: { transactions: (infer Tx)[] }[] }> ? Tx : never
+
+    const strict = () => evmStream({ id: 'test', source: ethereum, outputs: receiptQuery() })
+    const list = () => evmStream({ id: 'test', source: [ethereum, mantle], outputs: receiptQuery() })
+    const rpc = () => evmStream({ id: 'test', source: { type: 'rpc', url: 'http://rpc' }, outputs: receiptQuery() })
+
+    expectTypeOf<TxOf<ReturnType<typeof strict>>['type']>().toEqualTypeOf<number>()
+    expectTypeOf<TxOf<ReturnType<typeof list>>['type']>().toEqualTypeOf<number | undefined>()
+    expectTypeOf<TxOf<ReturnType<typeof rpc>>['type']>().toEqualTypeOf<number>()
+  })
+
+  it('refuses a piped step whose input type reads a field that the rules make optional', () => {
+    evmStream({
+      id: 'test',
+      source: 'http://x',
+      schema: evmSchemas.mantle,
+      // @ts-expect-error the step would read effectiveGasPrice as a bigint
+      outputs: receiptQuery()
+        .build()
+        .pipe((blocks) => blocks.flatMap((b) => b.transactions.map((t) => t.effectiveGasPrice.toString()))),
+    })
+  })
+
   it('rejects a config without `source`', () => {
     expect(() =>
       evmStream({
@@ -197,6 +264,23 @@ describe('evmStream', () => {
           .addRange({ from: 0, to: 1 }),
       }),
     ).toThrow(/array of sources/)
+  })
+
+  it('registers no fallback metrics when the stream rejects its schema rules', () => {
+    const gauge = vi.fn()
+    const metrics = { metrics: { gauge } } as unknown as MetricsServer
+
+    const create = () =>
+      evmStream({
+        id: 'test',
+        source: ['http://a', 'http://b'],
+        metrics,
+        outputs: receiptQuery(),
+        schema: { transaction: { gasPriceTypo: { optional: true } } } as never,
+      })
+
+    expect(create).toThrow('The schema rule for transaction.gasPriceTypo names a field that transaction does not have')
+    expect(gauge).not.toHaveBeenCalled()
   })
 
   it('rejects the portal cache over a fallback source list at construction', async ({ portal: serve }) => {
