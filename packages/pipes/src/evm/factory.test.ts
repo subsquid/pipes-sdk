@@ -1,11 +1,17 @@
+import { join } from 'node:path'
+
 import { event, indexed } from '@subsquid/evm-abi'
 import * as p from '@subsquid/evm-codec'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest'
 
+import { PortalRange } from '~/core/index.js'
 import { createTarget } from '~/core/target.js'
+import { loadSqlite } from '~/drivers/sqlite/sqlite.js'
 import { createMemoryTarget } from '~/targets/memory/memory-target.js'
+import { withDir } from '~/testing/dir-fixture.js'
 import { encodeEvent, mockBlock, resetMockBlockCounter } from '~/testing/evm/index.js'
 import { MockPortal, mockPortal, readAll } from '~/testing/index.js'
+import { withPortal } from '~/testing/portal-fixture.js'
 
 import { FactoryEvent, evmEventDecoder } from './evm-decoder.js'
 import { evmPortalStream } from './evm-portal-source.js'
@@ -80,6 +86,7 @@ const USDC = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' as `0x${string}`
 const USDT = '0xdac17f958d2ee523a2206206994597c13d831ec7' as `0x${string}`
 const WETH_USDC_POOL = '0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8' as `0x${string}`
 const USDT_USDC_POOL = '0x9db9e0e53058c89e5b94e29621a205198648425b' as `0x${string}`
+const OTHER_FACTORY = '0x00000000000000000000000000000000000000f1' as `0x${string}`
 const UNKNOWN_POOL = '0xaaaaaac3a0ff1de082011efddc58f1908eb6e6d8' as `0x${string}`
 const SENDER = '0xdef1cafe0000000000000000000000000000dead' as `0x${string}`
 const RECIPIENT = '0xbeef0000000000000000000000000000deadbeef' as `0x${string}`
@@ -556,6 +563,292 @@ describe('Factory', () => {
         },
       ]
     `)
+  })
+})
+
+describe('Factory store check on resume', () => {
+  /** Block 1: PoolCreated. Block 3: a swap of that pool. Head 4. */
+  const chain = () => ({
+    blocks: [
+      mockBlock({ number: 1, transactions: [{ logs: [encodePoolCreated(WETH_USDC_POOL)] }] }),
+      mockBlock({ number: 3, transactions: [{ logs: [encodeSwap(WETH_USDC_POOL)] }] }),
+    ],
+    latest: 4,
+  })
+
+  const cursorAt = (number: number) => ({ number, hash: mockBlock({ number }).header.hash })
+
+  type Store = Awaited<ReturnType<typeof contractFactorySqliteStore>>
+  type Resume = {
+    resumeFrom?: number
+    from?: number | Date | 'latest'
+    to?: number
+    address?: string
+    childAddressField?: 'pool' | 'token0'
+  }
+
+  /** Resumes a pipe after `resumeFrom`, as a target with a saved cursor does, and returns the swap block numbers. */
+  async function resume(
+    portalUrl: string,
+    db: Store,
+    { resumeFrom, from = 1, to = 4, address = UNISWAP_FACTORY, childAddressField = 'pool' }: Resume = {},
+  ) {
+    const swaps: number[] = []
+    const state =
+      resumeFrom === undefined ? undefined : { latest: cursorAt(resumeFrom), finalized: cursorAt(resumeFrom) }
+
+    await evmPortalStream({
+      id: 'factory-store-check',
+      portal: portalUrl,
+      outputs: evmEventDecoder({
+        range: { from, to } as PortalRange,
+        contracts: contractFactory({
+          address,
+          event: factoryAbi.PoolCreated,
+          childAddressField,
+          database: db,
+        }),
+        events: { swaps: poolAbi.Swap },
+      }),
+    }).pipeTo(
+      createTarget({
+        write: async ({ read }) => {
+          for await (const { data } of read(state)) {
+            swaps.push(...data.swaps.map((s) => s.block.number))
+          }
+        },
+      }),
+      { shutdown: false },
+    )
+
+    return swaps
+  }
+
+  beforeEach(() => {
+    resetMockBlockCounter()
+  })
+
+  withPortal('fails to resume when the store is new', async ({ portal }) => {
+    const chainPortal = await portal(chain())
+    const newStore = await contractFactorySqliteStore({ path: ':memory:' })
+
+    await expect(resume(chainPortal.url, newStore, { resumeFrom: 2 })).rejects.toThrow(
+      'The factory store holds no events of this factory, but the pipe needs blocks 1-2 to resume.',
+    )
+  })
+
+  withPortal('fails to resume when the store is behind the cursor', async ({ portal }) => {
+    const first = await portal(chain())
+    const store = await contractFactorySqliteStore({ path: ':memory:' })
+    await resume(first.url, store)
+    await store.remove(1)
+
+    const second = await portal(chain())
+
+    await expect(resume(second.url, store, { resumeFrom: 2 })).rejects.toThrow(
+      'The factory store holds the events of this factory for blocks 1-1, but the pipe needs blocks 1-2 to resume.',
+    )
+  })
+
+  withPortal('fails to resume when the store starts above the decoder range', async ({ portal }) => {
+    const first = await portal(chain())
+    const store = await contractFactorySqliteStore({ path: ':memory:' })
+    await resume(first.url, store, { from: 2 })
+
+    const second = await portal(chain())
+
+    await expect(resume(second.url, store, { resumeFrom: 2 })).rejects.toThrow(
+      'The factory store holds the events of this factory for blocks 2-4, but the pipe needs blocks 1-2 to resume.',
+    )
+  })
+
+  withPortal('fails to resume when only another factory filled a shared store', async ({ portal }) => {
+    const first = await portal(chain())
+    const store = await contractFactorySqliteStore({ path: ':memory:' })
+    await resume(first.url, store, { address: OTHER_FACTORY })
+
+    const second = await portal(chain())
+
+    await expect(resume(second.url, store, { resumeFrom: 2 })).rejects.toThrow(
+      'The factory store holds no events of this factory, but the pipe needs blocks 1-2 to resume.',
+    )
+  })
+
+  withPortal('fails to resume from latest when the store is new', async ({ portal }) => {
+    const chainPortal = await portal(chain())
+    const newStore = await contractFactorySqliteStore({ path: ':memory:' })
+
+    await expect(resume(chainPortal.url, newStore, { resumeFrom: 2, from: 'latest' })).rejects.toThrow(
+      'The factory store holds no events of this factory, but the pipe needs the blocks up to block 2 to resume.',
+    )
+  })
+
+  withPortal('resumes from latest when the store holds the cursor', async ({ portal }) => {
+    const first = await portal(chain())
+    const store = await contractFactorySqliteStore({ path: ':memory:' })
+    await resume(first.url, store, { from: 'latest' })
+
+    const second = await portal(chain())
+
+    await expect(resume(second.url, store, { resumeFrom: 4, from: 'latest' })).resolves.toEqual([])
+  })
+
+  withPortal('does not record blocks after the end of the decoder range', async ({ portal }) => {
+    const first = await portal(chain())
+    const store = await contractFactorySqliteStore({ path: ':memory:' })
+    const stream = evmPortalStream({
+      id: 'factory-store-check',
+      portal: first.url,
+      outputs: {
+        factory: evmEventDecoder({
+          range: { from: 1, to: 2 },
+          contracts: contractFactory({
+            address: UNISWAP_FACTORY,
+            event: factoryAbi.PoolCreated,
+            childAddressField: 'pool',
+            database: store,
+          }),
+          events: { swaps: poolAbi.Swap },
+        }),
+        other: evmEventDecoder({ range: { from: 1, to: 4 }, events: { swaps: poolAbi.Swap } }),
+      },
+    })
+    const otherSwaps: number[] = []
+    for await (const { data } of stream) {
+      otherSwaps.push(...data.other.swaps.map((s) => s.block.number))
+    }
+
+    const second = await portal(chain())
+
+    expect(otherSwaps).toEqual([3])
+    await expect(resume(second.url, store, { resumeFrom: 4 })).rejects.toThrow(
+      'The factory store holds the events of this factory for blocks 1-2, but the pipe needs blocks 1-4 to resume.',
+    )
+  })
+
+  withPortal('fails to resume when the store holds the children of another field', async ({ portal }) => {
+    const first = await portal(chain())
+    const store = await contractFactorySqliteStore({ path: ':memory:' })
+    await resume(first.url, store, { childAddressField: 'token0' })
+
+    const second = await portal(chain())
+
+    await expect(resume(second.url, store, { resumeFrom: 2 })).rejects.toThrow(
+      'The factory store holds no events of this factory, but the pipe needs blocks 1-2 to resume.',
+    )
+  })
+
+  withPortal('resumes when the store holds the cursor', async ({ portal }) => {
+    const first = await portal(chain())
+    const store = await contractFactorySqliteStore({ path: ':memory:' })
+    await resume(first.url, store)
+
+    const second = await portal(chain())
+    const swaps = await resume(second.url, store, { resumeFrom: 2 })
+
+    expect(swaps).toEqual([3])
+  })
+
+  withPortal('resumes on a new store when the cursor is below the decoder range', async ({ portal }) => {
+    const chainPortal = await portal(chain())
+    const newStore = await contractFactorySqliteStore({ path: ':memory:' })
+
+    const swaps = await resume(chainPortal.url, newStore, { resumeFrom: 2, from: 3 })
+
+    expect(swaps).toEqual([])
+  })
+
+  withPortal(
+    'resumes on a new store when the cursor is below a decoder range that starts at a date',
+    async ({ portal }) => {
+      const chainPortal = await portal(chain())
+      const newStore = await contractFactorySqliteStore({ path: ':memory:' })
+      const timeOfBlock3 = new Date(mockBlock({ number: 3 }).header.timestamp * 1000)
+
+      const swaps = await resume(chainPortal.url, newStore, { resumeFrom: 2, from: timeOfBlock3 })
+
+      expect(swaps).toEqual([])
+    },
+  )
+
+  withDir('does not check a store of an earlier version, which records no progress', async ({ portal, dir }) => {
+    const dbPath = join(dir, 'factory.sqlite')
+    const chainPortal = await portal(chain())
+    const earlier = await loadSqlite({ path: dbPath })
+    earlier.exec(`CREATE TABLE "metadata" (id TEXT, value TEXT, PRIMARY KEY (id))`)
+    earlier.exec(`INSERT INTO "metadata" (id, value) VALUES ('version', '1.0.0')`)
+    earlier.close()
+    const store = await contractFactorySqliteStore({ path: dbPath })
+
+    const swaps = await resume(chainPortal.url, store, { resumeFrom: 2 })
+
+    expect(swaps).toEqual([])
+  })
+
+  it('stores the queued events when persist gets no block', async () => {
+    const store = await contractFactorySqliteStore({ path: ':memory:' })
+    const factory = contractFactory({
+      address: UNISWAP_FACTORY,
+      event: factoryAbi.PoolCreated,
+      childAddressField: 'pool',
+      database: store,
+    })
+    await factory.migrate()
+    await factory.decode({ ...encodePoolCreated(WETH_USDC_POOL), transactionIndex: 0, logIndex: 0 } as any, 1)
+
+    await factory.persist()
+
+    const children = (await factory.getAllContracts()).map((c) => c.childAddress)
+    expect(children).toEqual([WETH_USDC_POOL])
+  })
+
+  it('resumes from latest below the start that the first run recorded', async () => {
+    const store = await contractFactorySqliteStore({ path: ':memory:' })
+    const poolFactory = () =>
+      contractFactory({
+        address: UNISWAP_FACTORY,
+        event: factoryAbi.PoolCreated,
+        childAddressField: 'pool',
+        database: store,
+      })
+    const firstRun = poolFactory()
+    await firstRun.migrate()
+    await firstRun.resume(undefined, { from: 100 })
+
+    const secondRun = poolFactory()
+    await secondRun.migrate()
+
+    await expect(secondRun.resume(cursorAt(50), {})).resolves.toBeUndefined()
+  })
+
+  it('joins the blocks that overlap or touch the stored blocks, and replaces them after a gap', async () => {
+    const store = await contractFactorySqliteStore({ path: ':memory:' })
+    await store.migrate()
+
+    await store.save([], { factory: 'a', from: 1, to: 10 })
+    await store.save([], { factory: 'a', from: 1, to: 5 })
+    const afterShorterRun = await store.progress('a')
+    await store.save([], { factory: 'a', from: 11, to: 20 })
+    const afterNextBlocks = await store.progress('a')
+    await store.save([], { factory: 'a', from: 30, to: 40 })
+    const afterGap = await store.progress('a')
+
+    expect(afterShorterRun).toEqual({ from: 1, to: 10 })
+    expect(afterNextBlocks).toEqual({ from: 1, to: 20 })
+    expect(afterGap).toEqual({ from: 30, to: 40 })
+  })
+
+  it('lowers the progress of each factory on a rollback and never raises it', async () => {
+    const store = await contractFactorySqliteStore({ path: ':memory:' })
+    await store.migrate()
+    await store.save([], { factory: 'a', from: 1, to: 10 })
+    await store.save([], { factory: 'b', from: 2, to: 6 })
+
+    await store.remove(5)
+    await store.remove(7)
+
+    expect(await store.progress('a')).toEqual({ from: 1, to: 5 })
+    expect(await store.progress('b')).toEqual({ from: 2, to: 5 })
   })
 })
 

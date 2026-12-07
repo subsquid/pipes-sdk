@@ -418,9 +418,23 @@ export function evmEventDecoder<T extends Events, C extends Contracts>({
     .pipe({
       profiler: profiler ?? { name: 'EVM decoder' },
       start: async (ctx) => {
-        if (Factory.isFactory(contracts)) {
-          await contracts.migrate()
+        if (!Factory.isFactory(contracts)) {
+          return
         }
+
+        await contracts.migrate()
+
+        const cursor = ctx.state.current
+        const { raw } = await query.calculateRanges({
+          portal: ctx.portal,
+          finalized: ctx.finalized,
+          signal: ctx.signal,
+        })
+        const { from, to } = raw[0].range
+
+        // A range from `latest` starts at the head of the first run. A resumed run cannot resolve that block again.
+        const startIsUnknown = decodedRange.from === 'latest' && cursor !== undefined
+        await contracts.resume(cursor, { from: startIsUnknown ? undefined : from, to })
       },
       transform: async (data, ctx): Promise<EventResponse<T, C>> => {
         const result = {} as EventResponse<T, C>
@@ -505,7 +519,7 @@ export function evmEventDecoder<T extends Events, C extends Contracts>({
 
         if (Factory.isFactory(contracts)) {
           const span = ctx.profiler.start('persist factory state')
-          await contracts.persist()
+          await contracts.persist(ctx.stream.state.current.number)
           span.end()
         }
 

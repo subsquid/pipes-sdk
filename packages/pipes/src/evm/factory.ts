@@ -32,13 +32,29 @@ export type InternalFactoryEvent<T extends EventArgs> = {
   event: DecodedAbiEvent<T>
 }
 
+/** The blocks whose events of one factory configuration a store holds. Several factories can share a store. */
+export type FactoryProgress = {
+  /** The key of the factory configuration: its addresses, event and indexed parameters. */
+  factory: string
+  from: number
+  to: number
+}
+
 export interface FactoryPersistentAdapter<T extends InternalFactoryEvent<any>> {
   all(): Promise<T[]>
   all(params: IndexedParams<AbiEvent<any>>): Promise<T[]>
   lookup(parameter: string): Promise<T | null>
-  save(entities: T[]): Promise<void>
+  /** Stores the entities. Keep `progress` in the same transaction as the entities. */
+  save(entities: T[], progress?: FactoryProgress): Promise<void>
+  /** Removes the entities above `blockNumber`, and lowers the `to` of each factory progress to it. */
   remove(blockNumber: number): Promise<void>
   migrate(): Promise<void>
+  /**
+   * The progress of the factory: `null` when the store holds no events of this factory, `undefined` when
+   * the store does not record progress. The decoder does not check a store without progress, or without
+   * this method.
+   */
+  progress?(factory: string): Promise<Omit<FactoryProgress, 'factory'> | null | undefined>
 }
 
 export type DecodedAbiEvent<T extends EventArgs> = ReturnType<AbiEvent<T>['decode']>
@@ -62,6 +78,10 @@ export class Factory<T extends EventArgs> {
   readonly #addresses: Set<string>
   readonly #event: AbiEvent<T>
   readonly #params: IndexedParams<AbiEvent<T>>
+  readonly #key: string
+  // The blocks that this run can record in the store. Set by `resume()`.
+  #from?: number
+  #to?: number
 
   constructor(private options: ContractFactoryOptions<T>) {
     this.#addresses = new Set(arrayify(this.options.address).map((a) => a.toLowerCase()))
@@ -73,6 +93,14 @@ export class Factory<T extends EventArgs> {
       this.#event = this.options.event
       this.#params = {}
     }
+
+    const childField = typeof options.childAddressField === 'string' ? options.childAddressField : undefined
+    this.#key = factoryKey({
+      addresses: this.factoryAddress(),
+      topic: this.#event.topic,
+      params: this.#params,
+      childField,
+    })
   }
 
   factoryAddress(): string[] {
@@ -237,14 +265,89 @@ export class Factory<T extends EventArgs> {
     logger.info(`Finished ${name}`)
   }
 
+  /**
+   * Throws when the store does not hold the factory events that the pipe needs to resume: from the start of
+   * the decoder range to the cursor, or to the end of the range. Then the store was lost or replaced while
+   * the target kept its cursor, and the pipe would drop the events of the children created in the missing
+   * blocks. `range.from` is `undefined` when the pipe cannot resolve the first block of the range again.
+   *
+   * @internal
+   */
+  async resume(cursor: BlockCursor | undefined, range: { from?: number; to?: number }) {
+    this.#from = range.from
+    this.#to = range.to
+
+    const db = this.assertDb()
+    const start = range.from
+
+    if (!cursor) {
+      // Records the start before the first batch, with no blocks yet: a resumed run cannot resolve a start
+      // from `latest` again, and the blocks below the start are not needed.
+      if (start !== undefined) {
+        await db.save([], { factory: this.#key, from: start, to: start - 1 })
+      }
+
+      return
+    }
+
+    if ((start !== undefined && cursor.number < start) || !db.progress) {
+      return
+    }
+
+    const progress = await db.progress(this.#key)
+    if (progress === undefined) {
+      // A store of an earlier version. With no known start, record from the first block that this run reads.
+      this.#from ??= cursor.number + 1
+
+      return
+    }
+
+    const end = range.to === undefined ? cursor.number : Math.min(cursor.number, range.to)
+    const holdsStart = start === undefined || (progress !== null && progress.from <= start)
+    const holdsNeededBlocks = progress !== null && holdsStart && progress.to >= end
+    if (holdsNeededBlocks) {
+      this.#from = progress.from
+
+      return
+    }
+
+    const holdsNoBlocks = progress === null || progress.to < progress.from
+    const storeState = holdsNoBlocks
+      ? 'holds no events of this factory'
+      : `holds the events of this factory for blocks ${progress.from}-${progress.to}`
+    const neededBlocks = start === undefined ? `the blocks up to block ${end}` : `blocks ${start}-${end}`
+
+    throw new Error(
+      [
+        `The factory store ${storeState}, but the pipe needs ${neededBlocks} to resume.`,
+        'The pipe would drop the events of the child contracts created in the missing blocks.',
+        'Restore the factory store, or reset the state of the pipe to index again from the start.',
+      ].join('\n'),
+    )
+  }
+
   async getAllContracts() {
     return this.assertDb().all(this.#params)
   }
 
-  async persist() {
-    await this.assertDb().save(this.#batch)
-    // Flush memory batch
+  /** Stores the queued factory events. `processedTo` is the last block of the batch that the decoder processed. */
+  async persist(processedTo?: number) {
+    await this.assertDb().save(this.#batch, this.progressTo(processedTo))
     this.#batch = []
+  }
+
+  private progressTo(processedTo: number | undefined): FactoryProgress | undefined {
+    if (processedTo === undefined || this.#from === undefined) {
+      return undefined
+    }
+
+    // Other outputs move the stream also below and above the decoder range.
+    const to = this.#to === undefined ? processedTo : Math.min(processedTo, this.#to)
+    if (to < this.#from) {
+      return undefined
+    }
+
+    return { factory: this.#key, from: this.#from, to }
   }
 
   async rollback(cursor: BlockCursor) {
@@ -254,6 +357,22 @@ export class Factory<T extends EventArgs> {
   static isFactory(address: any) {
     return address instanceof Factory
   }
+}
+
+type FactoryKeyParts = {
+  addresses: string[]
+  topic: string
+  params: IndexedParams<AbiEvent<any>>
+  childField: string | undefined
+}
+
+/** Equal for two factories with the same addresses, event, indexed parameters and child address field. */
+function factoryKey({ addresses, topic, params, childField }: FactoryKeyParts): string {
+  const sortedParams = Object.keys(params)
+    .sort()
+    .map((name) => [name, (params[name] as unknown[]).map(String).sort()])
+
+  return JSON.stringify({ addresses: [...addresses].sort(), topic, params: sortedParams, childField })
 }
 
 /**
