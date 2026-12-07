@@ -801,6 +801,14 @@ error does not show the key.
 
 `getInstructionD2` and `getInstructionD4` used incorrect hex slice offsets for `0x`-prefixed strings, extracting 3/6 bytes instead of 2/4. Programs using 2-byte or 4-byte discriminators (e.g. Solana System Program) silently matched zero instructions.
 
+### Built-in schema rules for Arbitrum One, Etherlink, Hedera and Metis
+
+These datasets serve `null` in `effectiveGasPrice` or `type` on some transactions, so a stream on them
+stopped with `E1008`. A stream on `arbitrum-one`, `etherlink-mainnet`, `etherlink-shadownet`,
+`hedera-mainnet` or `metis-mainnet` now relaxes these fields by itself, as it does on Mantle and Cronos.
+The new presets are `evmSchemas.arbitrum`, `evmSchemas.etherlink`, `evmSchemas.hedera` and
+`evmSchemas.metis`.
+
 ---
 
 ## Removals
