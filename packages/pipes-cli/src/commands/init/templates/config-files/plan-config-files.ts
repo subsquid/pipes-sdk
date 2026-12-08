@@ -20,8 +20,10 @@ export type ConfigFileSpec = {
 export function planConfigFiles(config: Config<NetworkType>, projectName: string): ConfigFileSpec[] {
   const isPostgres = config.target === 'postgresql'
   const hasRpcFallback = config.rpcFallback === true
+  const templateDependencies = Object.assign({}, ...config.templates.map(({ template }) => template.dependencies))
   const { dependencies, devDependencies } = renderDependencies(config.target, config.networkType, {
     rpcFallback: hasRpcFallback,
+    templateDependencies,
   })
 
   const specs: ConfigFileSpec[] = [
