@@ -156,7 +156,7 @@ describe('planConfigFiles', () => {
     it('adds better-sqlite3 for a template that uses the factory store', () => {
       const pkg = packageJsonOf([{ template: uniswapV3SwapsTemplate, params: uniswapV3SwapsTemplate.defaultParams }])
 
-      expect(pkg.dependencies['better-sqlite3']).toBe('^12.4.5')
+      expect(pkg.dependencies['better-sqlite3']).toBe('^13.2.0')
     })
 
     it('does not add better-sqlite3 for a template without a factory', () => {
