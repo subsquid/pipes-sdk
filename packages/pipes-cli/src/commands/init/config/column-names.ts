@@ -2,7 +2,6 @@ import type { RawAbiEvent } from '~/services/sqd-abi.js'
 import type { Config, NetworkType, Target } from '~/types/init.js'
 
 import { clickhouseColumn } from '../builders/target-builder/shared.js'
-import type { ContractParams } from '../templates/contract-params.js'
 
 /**
  * The name that connects a field to its column. ClickHouse rows go through `toSnakeCaseKeys`,
@@ -46,62 +45,65 @@ export function sameColumn(
     .map(([column, names]) => ({ names: names.map((n) => `"${n}"`).join(', '), column }))
 }
 
-/**
- * Makes each field of a custom template give its own column. The row keeps the metadata value of
- * a field such as `timestamp`, so the event field of that name is removed with a warning. Runs for every init path.
- */
-export function prepareColumns(config: Config<NetworkType>): void {
-  const key = columnKey(config.target)
-  const metadata = new Map(metadataFields[config.networkType].map((field) => [key(field), field]))
-  const metadataField = (name: string) => metadata.get(key(name))
-  const problems: string[] = []
+/** The decoded fields of an event or instruction that its table stores. */
+export function storedInputs<I extends { name: string }>(inputs: I[], networkType: NetworkType, target: Target): I[] {
+  const metadataField = metadataFieldOf(networkType, target)
 
-  for (const { params } of config.templates) {
-    const contracts = (params as { contracts?: ContractParams[] } | undefined)?.contracts
-    if (!Array.isArray(contracts)) {
-      continue
-    }
-
-    for (const contract of contracts) {
-      for (const event of contract.contractEvents ?? []) {
-        const where = `${contract.contractName}.${event.name}`
-        event.inputs = withoutMetadata(event, metadataField, where)
-        problems.push(...conflicts(event, config, where))
-      }
-    }
-  }
-
-  if (problems.length > 0) {
-    throw new ColumnConflictError(problems)
-  }
+  return inputs.filter((input) => metadataField(input.name) === undefined)
 }
 
-function withoutMetadata(
+/**
+ * Finds the fields of custom contracts that the table cannot store. The row keeps the metadata value of a field such as
+ * `timestamp`, so the table drops the event field of that name, with a warning. The config keeps it, because decoder
+ * grouping and the ABI and IDL checks read the full event.
+ */
+export function columnProblems(
+  contracts: { contractName: string; contractEvents?: RawAbiEvent[] }[],
+  config: Config<NetworkType>,
+): string[] {
+  const metadataField = metadataFieldOf(config.networkType, config.target)
+  const problems: string[] = []
+
+  for (const contract of contracts) {
+    for (const event of contract.contractEvents ?? []) {
+      const where = `${contract.contractName}.${event.name}`
+      warnMetadataFields(event, metadataField, where)
+      problems.push(...conflicts(storedInputs(event.inputs, config.networkType, config.target), config, where))
+    }
+  }
+
+  return problems
+}
+
+function metadataFieldOf(networkType: NetworkType, target: Target): (name: string) => string | undefined {
+  const key = columnKey(target)
+  const metadata = new Map(metadataFields[networkType].map((field) => [key(field), field]))
+
+  return (name) => metadata.get(key(name))
+}
+
+function warnMetadataFields(
   event: RawAbiEvent,
   metadataField: (name: string) => string | undefined,
   where: string,
-): RawAbiEvent['inputs'] {
-  return event.inputs.filter((input) => {
+): void {
+  for (const input of event.inputs) {
     const field = metadataField(input.name)
-    if (field === undefined) {
-      return true
+    if (field !== undefined) {
+      console.warn(
+        `${where}: the field "${input.name}" has the column of the metadata field "${field}", so the table does not store it.`,
+      )
     }
-
-    console.warn(
-      `${where}: the field "${input.name}" has the column of the metadata field "${field}", so the table does not store it.`,
-    )
-
-    return false
-  })
+  }
 }
 
-function conflicts(event: RawAbiEvent, config: Config<NetworkType>, where: string): string[] {
+function conflicts(stored: RawAbiEvent['inputs'], config: Config<NetworkType>, where: string): string[] {
   const key = columnKey(config.target)
-  const problems = sameColumn(event.inputs, key).map(
+  const problems = sameColumn(stored, key).map(
     ({ names, column }) => `${where}: the fields ${names} give the column "${column}". Keep one of them.`,
   )
 
-  const sign = event.inputs.find((input) => config.target === 'clickhouse' && key(input.name) === CLICKHOUSE_SIGN)
+  const sign = stored.find((input) => config.target === 'clickhouse' && key(input.name) === CLICKHOUSE_SIGN)
   if (sign) {
     problems.push(
       `${where}: the field "${sign.name}" gives the column "sign", which ClickHouse uses to collapse rows. The CLI cannot store this ${member[config.networkType]}.`,

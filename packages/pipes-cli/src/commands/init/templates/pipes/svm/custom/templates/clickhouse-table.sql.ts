@@ -3,6 +3,7 @@ import Mustache from 'mustache'
 import { svmToClickhouseType } from '~/utils/db-type-map.js'
 
 import { clickhouseColumn } from '../../../../../builders/target-builder/shared.js'
+import { storedInputs } from '../../../../../config/column-names.js'
 import { CustomTemplateParams } from '../template.config.js'
 import { ProgramTable, programTables } from './naming.js'
 
@@ -38,7 +39,7 @@ function getContractWithDbTypes(tables: ProgramTable[]) {
   return tables.map(({ instruction, table }) => ({
     event: instruction.name,
     tableName: table,
-    inputs: instruction.inputs.map((i) => ({
+    inputs: storedInputs(instruction.inputs, 'svm', 'clickhouse').map((i) => ({
       name: clickhouseColumn(i.name),
       dbType: svmToClickhouseType(i.type),
     })),
