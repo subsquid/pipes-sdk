@@ -816,6 +816,13 @@ The new presets are `evmSchemas.arbitrum`, `evmSchemas.etherlink`, `evmSchemas.h
 - A resumed pipe logs `Resuming indexing from block N`, where `N` is the next block it reads. Before, the line named the last block it had processed.
 - A pipe that reads to the end of its range logs `Indexing complete at block N, the end of the range. This run took 3m 12s`. Before, the last line was the last interval line, often below 100%. A stop on a signal or an error does not log it. To replace the line, pass `progress: { onComplete }`.
 
+### `E1008` names every failing field of the block
+
+The message named only the first field that did not match, so a block with several such fields
+needed one restart for each field. An EVM stream now lists the fields of the block that do not match,
+and gives one schema rule for all the values that a rule can accept. If no rule accepts a value, the list stops at that
+field, and the message says so.
+
 ### A pipe does not resume on a factory store that misses blocks
 
 Before, when the factory store was lost or replaced (a deleted SQLite file, a new container) and the

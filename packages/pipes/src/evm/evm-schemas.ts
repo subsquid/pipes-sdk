@@ -221,14 +221,15 @@ export function effectiveSchemaRules(
     return rules
   }
 
-  const merged = presets.reduce<SchemaRules>((acc, name) => mergeRules(acc, evmSchemas[name]), {})
+  const merged = presets.reduce<SchemaRules>((acc, name) => mergeSchemaRules(acc, evmSchemas[name]), {})
 
-  return mergeRules(merged, rules)
+  return mergeSchemaRules(merged, rules)
 }
 
 type AnyRules = Record<string, Record<string, object | undefined> | undefined>
 
-function mergeRules(preset: SchemaRules, rules: SchemaRules | undefined): SchemaRules {
+/** Merges `rules` over `preset` flag by flag. A flag of `rules` wins, also `false`. */
+export function mergeSchemaRules(preset: SchemaRules, rules: SchemaRules | undefined): SchemaRules {
   const own = (rules ?? {}) as AnyRules
   const merged: AnyRules = {}
 

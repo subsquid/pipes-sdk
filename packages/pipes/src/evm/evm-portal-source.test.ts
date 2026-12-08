@@ -106,7 +106,7 @@ describe('evmPortalStream', () => {
   })
 
   withPortal('names the schema rule that accepts a null field', async ({ portal: open }) => {
-    const portal = await open({ blocks: [legacyBlock()] })
+    const portal = await open({ blocks: [nullPriceBlock()] })
 
     const stream = evmPortalStream({ id: 'test', portal: portal.url, outputs: receiptQuery() })
     const reading = readAll(stream)
@@ -116,6 +116,50 @@ describe('evmPortalStream', () => {
       'If the chain really has this value, relax the field in the stream options:\n' +
         '\n' +
         '  schema: { transaction: { effectiveGasPrice: { optional: true } } }',
+    )
+  })
+
+  withPortal('names every failing field of the block and one rule for all of them', async ({ portal: open }) => {
+    const portal = await open({ blocks: [legacyBlock()] })
+
+    const stream = evmPortalStream({ id: 'test', portal: portal.url, outputs: receiptQuery() })
+
+    await expect(readAll(stream)).rejects.toThrow(
+      'Block 2 does not match the schema of the selected fields:\n' +
+        '  - invalid value at /transactions/0/effectiveGasPrice: null is not a hex encoded natural number\n' +
+        '  - invalid value at /transactions/0/type: null is not a safe natural number\n' +
+        'The pipe stopped before the block reached any output or target.\n' +
+        '\n' +
+        'If the chain really has these values, relax the fields in the stream options:\n' +
+        '\n' +
+        '  schema: { transaction: { effectiveGasPrice: { optional: true }, type: { optional: true } } }\n' +
+        '\n' +
+        'Otherwise, report it with the block number and the fields.',
+    )
+  })
+
+  withPortal('keeps E1008 when a validator throws on a field after the first failure', async ({ portal: open }) => {
+    const block = mockBlock({ number: 2, transactions: [{ logs: [] }] })
+    const [tx] = block.transactions
+    const portal = await open({
+      blocks: [{ ...block, transactions: [{ ...tx, gasUsed: null, effectiveGasPrice: '0x' }] }],
+    })
+
+    const outputs = evmQuery()
+      .addFields({ transaction: { hash: true, gasUsed: true, effectiveGasPrice: true } })
+      .addTransactionRequest({ range: { from: 0, to: 2 }, request: {} })
+    const stream = evmPortalStream({ id: 'test', portal: portal.url, outputs })
+
+    await expect(readAll(stream)).rejects.toThrow(
+      'Block 2 does not match the schema of the selected fields: invalid value at /transactions/0/gasUsed: null is not a hex encoded natural number.\n' +
+        'The pipe stopped before the block reached any output or target.\n' +
+        '\n' +
+        'If the chain really has this value, relax the field in the stream options:\n' +
+        '\n' +
+        '  schema: { transaction: { gasUsed: { optional: true } } }\n' +
+        '\n' +
+        'Otherwise, report it with the block number and the field.\n' +
+        'The SDK did not check the fields after the last field in the list. This block can stop the pipe again.',
     )
   })
 
@@ -130,9 +174,9 @@ describe('evmPortalStream', () => {
     })
 
     await expect(readAll(stream)).rejects.toThrow(
-      'If the chain really has this value, merge this rule into the `schema` option. Keep the flags that the field already has:\n' +
+      'If the chain really has these values, merge this rule into the `schema` option. Keep the flags that the fields already have:\n' +
         '\n' +
-        '  transaction: { effectiveGasPrice: { optional: true } }',
+        '  transaction: { effectiveGasPrice: { optional: true }, type: { optional: true } }',
     )
   })
 

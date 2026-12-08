@@ -1,7 +1,14 @@
 import { ValidationFailure, cast } from '@subsquid/util-internal-validation'
 import { describe, expect, expectTypeOf, it } from 'vitest'
 
-import { type Block, type BlockHeaderFieldSelection, type SchemaRules, getBlockSchema, schemaRuleHint } from './evm.js'
+import {
+  type Block,
+  type BlockHeaderFieldSelection,
+  type SchemaRules,
+  blockMismatch,
+  getBlockSchema,
+  schemaRuleHint,
+} from './evm.js'
 
 function castNonce(nonce: unknown) {
   const schema = getBlockSchema({ transaction: { nonce: true } })
@@ -628,5 +635,114 @@ describe('schemaRuleHint', () => {
     )
 
     expect(schemaRuleHint(failure)).toBeUndefined()
+  })
+})
+
+function mismatchOf(fields: Record<string, Record<string, boolean>>, block: unknown, { merge = false } = {}) {
+  const cast = (extra: SchemaRules) => {
+    const result = getBlockSchema(fields, extra).cast(block)
+
+    return result instanceof ValidationFailure ? result : undefined
+  }
+
+  return blockMismatch(failureOf(fields, block), cast, { merge })
+}
+
+function pathsOf(failures: ValidationFailure[]): string[] {
+  return failures.map((failure) => failure.getPathString())
+}
+
+describe('blockMismatch', () => {
+  it('names every null field of a transaction in one rule', () => {
+    const mismatch = mismatchOf(
+      { transaction: { effectiveGasPrice: true, type: true } },
+      { header: {}, transactions: [{ effectiveGasPrice: null, type: null }] },
+    )
+
+    expect(pathsOf(mismatch.failures)).toEqual(['/transactions/0/effectiveGasPrice', '/transactions/0/type'])
+    expect(mismatch.rule).toEqual({
+      text: 'schema: { transaction: { effectiveGasPrice: { optional: true }, type: { optional: true } } }',
+      merge: false,
+      fields: 2,
+      partial: false,
+    })
+  })
+
+  it('puts the fields of several sections in one rule', () => {
+    const mismatch = mismatchOf(
+      { block: { miner: true }, transaction: { type: true } },
+      { header: { miner: null }, transactions: [{ type: null }] },
+    )
+
+    expect(mismatch.rule?.text).toBe(
+      'schema: { block: { miner: { optional: true } }, transaction: { type: { optional: true } } }',
+    )
+  })
+
+  it('gives one field both flags when transactions need different ones', () => {
+    const mismatch = mismatchOf(
+      { transaction: { gasUsed: true } },
+      { header: {}, transactions: [{ gasUsed: null }, { gasUsed: '21000' }] },
+    )
+
+    expect(mismatch.rule).toEqual({
+      text: 'schema: { transaction: { gasUsed: { optional: true, decimal: true } } }',
+      merge: false,
+      fields: 1,
+      partial: false,
+    })
+  })
+
+  it('names only the section rules when the pipe already has rules', () => {
+    const mismatch = mismatchOf(
+      { transaction: { effectiveGasPrice: true, type: true } },
+      { header: {}, transactions: [{ effectiveGasPrice: null, type: null }] },
+      { merge: true },
+    )
+
+    expect(mismatch.rule?.text).toBe('transaction: { effectiveGasPrice: { optional: true }, type: { optional: true } }')
+  })
+
+  it('stops at a failure that no rule accepts, and still lists it', () => {
+    const mismatch = mismatchOf(
+      { block: { miner: true }, log: { logIndex: true } },
+      { header: { miner: null }, logs: [{ logIndex: '3' }] },
+    )
+
+    expect(pathsOf(mismatch.failures)).toEqual(['/header/miner', '/logs/0/logIndex'])
+    expect(mismatch.rule?.text).toBe('schema: { block: { miner: { optional: true } } }')
+    expect(mismatch.rule?.partial).toBe(true)
+  })
+
+  it('keeps the failures found so far when a validator throws on the next field', () => {
+    // `QTY` lets `0x` pass its hex check, and then `BigInt('0x')` throws.
+    const mismatch = mismatchOf(
+      { transaction: { gasUsed: true, effectiveGasPrice: true } },
+      { header: {}, transactions: [{ gasUsed: null, effectiveGasPrice: '0x' }] },
+    )
+
+    expect(pathsOf(mismatch.failures)).toEqual(['/transactions/0/gasUsed'])
+    expect(mismatch.rule).toEqual({
+      text: 'schema: { transaction: { gasUsed: { optional: true } } }',
+      merge: false,
+      fields: 1,
+      partial: true,
+    })
+  })
+
+  it('stops when the rule it found does not accept the value', () => {
+    const failure = failureOf({ transaction: { type: true } }, { header: {}, transactions: [{ type: null }] })
+
+    const mismatch = blockMismatch(failure, () => failure)
+
+    expect(pathsOf(mismatch.failures)).toEqual(['/transactions/0/type', '/transactions/0/type'])
+    expect(mismatch.rule?.partial).toBe(true)
+  })
+
+  it('names no rule when the first failure has none', () => {
+    const mismatch = mismatchOf({ block: { timestamp: true } }, { header: { timestamp: 'noon' } })
+
+    expect(pathsOf(mismatch.failures)).toEqual(['/header/timestamp'])
+    expect(mismatch.rule).toBeUndefined()
   })
 })
