@@ -165,4 +165,37 @@ describe('planConfigFiles', () => {
       expect(pkg.dependencies['better-sqlite3']).toBeUndefined()
     })
   })
+
+  describe('data directory', () => {
+    const factoryTemplates = [{ template: uniswapV3SwapsTemplate, params: uniswapV3SwapsTemplate.defaultParams }]
+    const plainTemplates = [{ template: erc20TransfersTemplate, params: erc20TransfersTemplate.defaultParams }]
+
+    const contentsOf = (specs: ReturnType<typeof planConfigFiles>, path: string) =>
+      specs.find((s) => s.path === path)?.contents
+
+    it.each(['clickhouse', 'postgresql'] as const)(
+      'keeps the factory store on a named volume and in git for %s',
+      (target) => {
+        const specs = planConfigFiles(makeConfig({ target, templates: factoryTemplates }), 'proj')
+        const compose = contentsOf(specs, 'docker-compose.yml')
+
+        expect(contentsOf(specs, 'data/.gitkeep')).toBe('')
+        expect(compose).toContain('    volumes:\n      - pipe-data:/app/data\n')
+        expect(compose).toMatch(/\nvolumes:\n {2}pipe-data:\n$/)
+      },
+    )
+
+    it('adds no data directory and no volume for a template without a factory', () => {
+      const specs = planConfigFiles(makeConfig({ templates: plainTemplates }), 'proj')
+
+      expect(contentsOf(specs, 'data/.gitkeep')).toBeUndefined()
+      expect(contentsOf(specs, 'docker-compose.yml')).not.toContain('volumes:')
+    })
+
+    it('ignores the SQLite files and their WAL files in git', () => {
+      const gitignore = contentsOf(planConfigFiles(makeConfig(), 'proj'), '.gitignore')
+
+      expect(gitignore).toContain('\n*.sqlite*\n')
+    })
+  })
 })

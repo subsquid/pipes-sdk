@@ -45,6 +45,8 @@ export interface Template<N extends NetworkType, P = undefined> {
   readonly copySrc?: string | boolean
   /** Packages the generated code of this template imports, beyond the network and target ones. */
   readonly dependencies?: Record<string, string>
+  /** The generated code keeps state in files under `./data/`, such as the factory store. */
+  readonly usesDataDir?: boolean
   render(params: P, ctx: TemplateContext<N>): TemplateArtifacts
   prompt?(ctx: unknown): Promise<P> | P
   postSetup?(params: P, ctx: TemplateContext<N>): Promise<void> | void

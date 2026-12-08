@@ -192,7 +192,7 @@ describe('EVM Template Builder', () => {
           event: factoryEvents.PoolCreated,
           childAddressField: 'pool',
           database: await contractFactorySqliteStore({
-            path: './uniswap3-eth-pools.sqlite',
+            path: './data/uniswap3-eth-pools.sqlite',
           }),
         }),
         events: {

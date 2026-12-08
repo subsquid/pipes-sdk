@@ -27,4 +27,7 @@ pnpm-debug.log*
 # Cache
 .cache/
 *.tsbuildinfo
+
+# Local state, such as the factory store
+*.sqlite*
 `

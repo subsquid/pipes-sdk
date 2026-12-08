@@ -40,6 +40,10 @@ const indexerService = `{{projectName}}:
     {{#hasRpcFallback}}
       RPC_URL: \${RPC_URL:-}
     {{/hasRpcFallback}}
+    {{#hasDataDir}}
+    volumes:
+      - pipe-data:/app/data
+    {{/hasDataDir}}
     command: ["sh", "-lc", "{{#isPostgres}}{{packageManager}} run db:generate && {{packageManager}} run db:migrate && {{/isPostgres}}exec node dist/index.js"]
     depends_on:
       {{#isPostgres}}postgres{{/isPostgres}}{{^isPostgres}}clickhouse{{/isPostgres}}:
@@ -79,13 +83,19 @@ const dockerComposeTemplate = `services:
 {{#services}}
   {{{.}}}
 
-{{/services}}`
+{{/services}}
+{{#hasDataDir}}
+volumes:
+  pipe-data:
+{{/hasDataDir}}`
 
 interface DockerComposeTemplateValues {
   projectName: string
   target: Target
   packageManager: PackageManager
   hasRpcFallback: boolean
+  /** A named volume keeps `./data/` when the container is recreated. */
+  hasDataDir: boolean
 }
 
 export function renderDockerCompose(values: DockerComposeTemplateValues): string {
@@ -101,5 +111,5 @@ export function renderDockerCompose(values: DockerComposeTemplateValues): string
     ? Mustache.render(postgresService, postgresDefaults)
     : Mustache.render(clickhouseService, clickhouseDefaults)
 
-  return Mustache.render(dockerComposeTemplate, { services: [indexer, db] })
+  return Mustache.render(dockerComposeTemplate, { services: [indexer, db], hasDataDir: values.hasDataDir })
 }

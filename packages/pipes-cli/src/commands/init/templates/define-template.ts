@@ -24,6 +24,7 @@ export interface DefineTemplateInput<N extends NetworkType, Schema extends z.Zod
   disabled?: boolean
   copySrc?: string | boolean
   dependencies?: Record<string, string>
+  usesDataDir?: boolean
   render(params: InferTemplateParams<Schema>, ctx: TemplateContext<N>): TemplateArtifacts
   prompt?(ctx: PromptContext): Promise<InferTemplateParams<Schema>> | InferTemplateParams<Schema>
   postSetup?(params: InferTemplateParams<Schema>, ctx: TemplateContext<N>): Promise<void> | void
@@ -41,6 +42,7 @@ export function defineTemplate<N extends NetworkType, Schema extends z.ZodObject
     disabled: input.disabled,
     copySrc: input.copySrc,
     dependencies: input.dependencies,
+    usesDataDir: input.usesDataDir,
     render: input.render,
     prompt: input.prompt,
     postSetup: input.postSetup,
