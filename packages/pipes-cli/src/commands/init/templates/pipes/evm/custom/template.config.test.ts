@@ -38,6 +38,21 @@ describe('evm customTemplate', () => {
     expect(artifacts.decoderIds.length).toBeGreaterThan(0)
   })
 
+  it('render() names the ClickHouse columns as the generated rows name them', () => {
+    const swap = {
+      name: 'Swap',
+      type: 'event',
+      inputs: [
+        { name: '_from', type: 'address' },
+        { name: 'amountUSD', type: 'uint256' },
+      ],
+    }
+
+    const artifacts = customTemplate.render({ contracts: [{ ...weth, contractEvents: [swap] }] }, ctx)
+
+    expect(artifacts.clickhouseTable).toContain('  _from LowCardinality(FixedString(42)),\n  amount_u_s_d UInt256,\n')
+  })
+
   it('render() imports typegen output from the reference deployment even when ranges split decoders', () => {
     const twoDeployments = {
       ...weth,

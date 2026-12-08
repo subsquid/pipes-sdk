@@ -2,8 +2,15 @@ import { describe, expect, it } from 'vitest'
 
 import type { RawAbiEvent } from '~/services/sqd-abi.js'
 
+import { snakeCaseUtilsTemplate } from '../../templates/config-files/dynamic/utils.js'
 import type { DecoderGrouping } from '../../templates/pipes/evm/custom/decoder-grouping.js'
-import { extractCreateTableNames, extractExportConstNames, tableName, uniqueEventKey } from './shared.js'
+import {
+  clickhouseColumn,
+  extractCreateTableNames,
+  extractExportConstNames,
+  tableName,
+  uniqueEventKey,
+} from './shared.js'
 
 const transfer3: RawAbiEvent = {
   name: 'Transfer',
@@ -111,5 +118,22 @@ CREATE TABLE IF NOT EXISTS dupe (x Int);
 CREATE TABLE IF NOT EXISTS dupe (y Int);
 `
     expect(extractCreateTableNames(code)).toEqual(['dupe'])
+  })
+})
+
+describe('clickhouseColumn', () => {
+  const names = ['amountIn', 'amount_in', 'amountUSD', '_from', 'tokenID', 'value']
+
+  it('puts an underscore before each capital letter, and keeps the other characters', () => {
+    const columns = names.map(clickhouseColumn)
+
+    expect(columns).toEqual(['amount_in', 'amount_in', 'amount_u_s_d', '_from', 'token_i_d', 'value'])
+  })
+
+  it('gives the same names as the generated toSnakeCaseKeys, which writes the rows', () => {
+    const body = snakeCaseUtilsTemplate.match(/const toSnake = \(k: string\) => (.+)\n/)![1]!
+    const generated = new Function('k', `return ${body}`) as (name: string) => string
+
+    expect(names.map(generated)).toEqual(names.map(clickhouseColumn))
   })
 })

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import type { Config, NetworkType } from '~/types/init.js'
 
@@ -51,6 +51,25 @@ function configWithContracts(contracts: TestContract[]): Config<NetworkType> {
 function contractsOf(config: Config<NetworkType>): TestContract[] {
   return (config.templates[0]!.params as { contracts: TestContract[] }).contracts
 }
+
+describe('prepareConfig — columns', () => {
+  it('removes an event field that has the column of a metadata field, on every init path', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    onTestFinished(() => warn.mockRestore())
+    const withTimestamp = {
+      ...transferEvent,
+      inputs: [...transferEvent.inputs, { name: 'timestamp', type: 'uint256' }],
+    }
+    const config = configWithContracts([
+      { contractName: 'TokenA', contractEvents: [withTimestamp], deployments: [{ address: '0x1111' }] },
+    ])
+
+    await prepareConfig(config, { resolveContracts: async () => {} })
+    const names = contractsOf(config)[0]!.contractEvents![0]!.inputs.map(({ name }) => name)
+
+    expect(names).toEqual(['from', 'to', 'value'])
+  })
+})
 
 describe('prepareConfig — pipe id', () => {
   it('mints a pipeId when the config carries none', async () => {

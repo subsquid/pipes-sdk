@@ -2,11 +2,13 @@ import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
+import { SqdAbiService } from '~/services/sqd-abi.js'
 import { TypegenError } from '~/services/typegen.js'
 import { Config } from '~/types/init.js'
 
+import { ContractMismatchError } from './config/check-contract-inputs.js'
 import { InitHandler } from './init.handler.js'
 import { InitPipelineError } from './pipeline/index.js'
 import { getTemplate } from './templates/registry.js'
@@ -97,6 +99,75 @@ function configuredCustomWeth() {
     },
   }
 }
+
+describe('InitHandler.fromJson', () => {
+  const cases = {
+    svm: {
+      network: 'solana-mainnet',
+      address: 'whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc',
+      member: { name: 'swap', type: 'event', inputs: [{ name: 'amount', type: 'u64' }] },
+      wrongInput: { name: 'amountIn', type: 'u64' },
+    },
+    evm: {
+      network: 'ethereum-mainnet',
+      address: '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2',
+      member: { name: 'Transfer', type: 'event', inputs: [{ name: 'value', type: 'uint256' }] },
+      wrongInput: { name: 'amount', type: 'uint256' },
+    },
+  }
+
+  function customJson(networkType: keyof typeof cases, inputs: { name: string; type: string }[]) {
+    const { network, address, member } = cases[networkType]
+
+    return JSON.stringify({
+      projectFolder: 'tracked-contract',
+      networkType,
+      defaultNetwork: network,
+      packageManager: 'pnpm',
+      target: 'clickhouse',
+      templates: [
+        {
+          templateId: 'custom',
+          params: {
+            contracts: [
+              {
+                contractName: 'tracked',
+                contractEvents: [{ ...member, inputs }],
+                deployments: [{ address, range: { from: '0' } }],
+              },
+            ],
+          },
+        },
+      ],
+    })
+  }
+
+  function stubContractData(networkType: keyof typeof cases) {
+    const { address, member } = cases[networkType]
+    const spy = vi
+      .spyOn(SqdAbiService.prototype, 'getContractData')
+      .mockResolvedValue([{ contractAddress: address, contractName: 'tracked', contractEvents: [member] }])
+    onTestFinished(() => spy.mockRestore())
+  }
+
+  describe.each(['svm', 'evm'] as const)('%s', (networkType) => {
+    it('accepts a config with the names of the ABI or IDL', async () => {
+      stubContractData(networkType)
+
+      const json = customJson(networkType, cases[networkType].member.inputs)
+
+      await expect(InitHandler.fromJson(json)).resolves.toBeInstanceOf(InitHandler)
+    })
+
+    it('refuses a config with a name that the ABI or IDL does not have', async () => {
+      stubContractData(networkType)
+
+      const json = customJson(networkType, [cases[networkType].wrongInput])
+
+      await expect(InitHandler.fromJson(json)).rejects.toThrow(ContractMismatchError)
+    })
+  })
+})
 
 describeIntegration('InitHandler', () => {
   const PROJECT_NAME = 'my-project'
