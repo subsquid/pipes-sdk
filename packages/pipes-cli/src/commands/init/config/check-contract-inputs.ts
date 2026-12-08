@@ -109,7 +109,7 @@ function compare(contract: ContractParams, known: ContractMetadata, rules: Rules
 
 function compareInputs(member: RawAbiEvent, known: RawAbiEvent, { w, key, target }: Rules): string[] {
   // The decoder writes every field of the event into the row, so these checks also apply to the fields
-  // that the config does not select. prepareColumns checks the selected fields.
+  // that the config does not select. columnProblems checks the selected fields.
   const knownCollisions = sameColumn(known.inputs, key)
   if (knownCollisions.length > 0) {
     return knownCollisions.map(
