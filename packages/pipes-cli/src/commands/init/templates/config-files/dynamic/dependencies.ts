@@ -10,8 +10,6 @@ const networkDependencies: Record<NetworkType, Record<string, string>> = {
   evm: {
     '@subsquid/evm-codec': '0.3.0',
     '@subsquid/evm-abi': '0.3.1',
-    // contractFactorySqliteStore (dynamic contract tracking) is SQLite-backed
-    'better-sqlite3': '^12.4.5',
   },
   svm: {
     '@subsquid/borsh': '^0.3.0',
@@ -49,7 +47,7 @@ const targetDependencies: Record<Target, Record<string, string>> = {
 export function renderDependencies(
   target: Target,
   networkType: NetworkType,
-  options: { rpcFallback?: boolean } = {},
+  options: { rpcFallback?: boolean; templateDependencies?: Record<string, string> } = {},
 ): {
   dependencies: Record<string, string>
   devDependencies: Record<string, string>
@@ -59,6 +57,7 @@ export function renderDependencies(
     ...networkDependencies[networkType],
     ...targetDependencies[target],
     ...(options.rpcFallback ? rpcFallbackDependencies : {}),
+    ...options.templateDependencies,
   }
   const devDependencies = { ...baseDevDependencies }
 
