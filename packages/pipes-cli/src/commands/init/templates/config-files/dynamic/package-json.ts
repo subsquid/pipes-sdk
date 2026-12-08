@@ -18,7 +18,6 @@ const packageJsonTemplate = `{
   },
   {{#isBun}}
     "trustedDependencies": [
-    "better-sqlite3",
     "bufferutil",
     "es5-ext",
     "keccak",

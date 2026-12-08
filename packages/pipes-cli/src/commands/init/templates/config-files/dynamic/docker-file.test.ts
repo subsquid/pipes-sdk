@@ -19,7 +19,7 @@ describe('Dockerfile generation', () => {
       # Enable corepack (pnpm comes with Node 22)
       RUN corepack enable
 
-      # System deps to build native modules (e.g., better-sqlite3)
+      # System deps to build native modules (e.g., keccak)
       RUN apt-get update   && apt-get install -y --no-install-recommends python3 make g++   && rm -rf /var/lib/apt/lists/*
 
       # Install dependencies
@@ -70,7 +70,7 @@ describe('Dockerfile generation', () => {
       # Enable corepack (pnpm comes with Node 22)
       RUN corepack enable
 
-      # System deps to build native modules (e.g., better-sqlite3)
+      # System deps to build native modules (e.g., keccak)
       RUN apt-get update   && apt-get install -y --no-install-recommends python3 make g++   && rm -rf /var/lib/apt/lists/*
 
       # Install dependencies
@@ -118,7 +118,7 @@ describe('Dockerfile generation', () => {
 
       WORKDIR /app
 
-      # System deps to build native modules (e.g., better-sqlite3)
+      # System deps to build native modules (e.g., keccak)
       RUN apt-get update   && apt-get install -y --no-install-recommends python3 make g++   && rm -rf /var/lib/apt/lists/*
 
       # Install dependencies
@@ -166,7 +166,7 @@ describe('Dockerfile generation', () => {
       # Enable corepack (pnpm comes with Node 22)
       RUN corepack enable
 
-      # System deps to build native modules (e.g., better-sqlite3)
+      # System deps to build native modules (e.g., keccak)
       RUN apt-get update   && apt-get install -y --no-install-recommends python3 make g++   && rm -rf /var/lib/apt/lists/*
 
       # Install dependencies
