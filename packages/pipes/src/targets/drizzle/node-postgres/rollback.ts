@@ -7,7 +7,6 @@ import {
   getDrizzleTableExtraColumns,
   getDrizzleTableExtraConfig,
   getDrizzleTableName,
-  getDrizzleTableSchema,
 } from './consts.js'
 import { POSTGRES_ERROR_CODES, PostgresTargetError } from './errors.js'
 
@@ -17,18 +16,26 @@ export const SNAPSHOT_OPERATION_COLUMN = '___sqd__operation'
 const quote = (name: string) => `"${name}"`
 const literal = (value: string) => `'${value.replaceAll("'", "''")}'`
 
-/** The SQLSTATE of each refusal that the set-up script raises. */
-const SETUP_SQLSTATE = {
-  keyMismatch: 'SQD01',
-  valueMissing: 'SQD02',
-  columnAmbiguous: 'SQD03',
-} as const
-
-const SETUP_REFUSAL_CODES = new Map<string, string>([
-  [SETUP_SQLSTATE.keyMismatch, POSTGRES_ERROR_CODES.SNAPSHOT_KEY_MISMATCH],
-  [SETUP_SQLSTATE.valueMissing, POSTGRES_ERROR_CODES.SNAPSHOT_VALUE_MISSING],
-  [SETUP_SQLSTATE.columnAmbiguous, POSTGRES_ERROR_CODES.SNAPSHOT_COLUMN_AMBIGUOUS],
+/** The set-up script raises each refusal with its SDK code as the SQLSTATE. */
+const SETUP_REFUSAL_CODES = new Set<string>([
+  POSTGRES_ERROR_CODES.SNAPSHOT_KEY_MISMATCH,
+  POSTGRES_ERROR_CODES.SNAPSHOT_VALUE_MISSING,
+  POSTGRES_ERROR_CODES.SNAPSHOT_COLUMN_AMBIGUOUS,
+  POSTGRES_ERROR_CODES.SNAPSHOT_TABLE_CONFLICT,
 ])
+
+/** A column name can hold any text, so the tag must not occur in the body. */
+function dollarQuote(body: string) {
+  let delimiter = '$sqd$'
+
+  for (let i = 1; body.includes(delimiter); i++) {
+    delimiter = `$sqd${i}$`
+  }
+
+  return `${delimiter}${body}${delimiter}`
+}
+
+const keyMatch = (primaryKeys: string[]) => primaryKeys.map((key) => `t.${quote(key)} = s.${quote(key)}`).join(' AND ')
 
 /**
  * Drizzle puts the full script into the message of a failed query. This gives a refusal of the
@@ -36,10 +43,9 @@ const SETUP_REFUSAL_CODES = new Map<string, string>([
  */
 export function asSetupRefusal(error: unknown): PostgresTargetError | undefined {
   for (let current = error; current instanceof Error; current = current.cause) {
-    const sqlState = (current as { code?: unknown }).code
-    const code = typeof sqlState === 'string' ? SETUP_REFUSAL_CODES.get(sqlState) : undefined
+    const code = (current as { code?: unknown }).code
 
-    if (code) {
+    if (typeof code === 'string' && SETUP_REFUSAL_CODES.has(code)) {
       return new PostgresTargetError(code, current.message, { cause: error })
     }
   }
@@ -60,8 +66,6 @@ const SERIAL_STORAGE_TYPES: Record<string, string> = {
  * downstream has to translate between Drizzle property keys and column names.
  */
 export type SnapshotPlan = {
-  /** The schema of a `pgSchema` table. Without it, Postgres resolves each name through `search_path`. */
-  schema: string | undefined
   name: string
   snapshotName: string
   columns: SnapshotColumn[]
@@ -78,10 +82,8 @@ export type SnapshotColumn = {
   identityAlways: boolean
 }
 
-const qualify = (schema: string | undefined, name: string) => (schema ? `${quote(schema)}.${quote(name)}` : quote(name))
-
-export const trackedTable = (plan: SnapshotPlan) => qualify(plan.schema, plan.name)
-export const snapshotTable = (plan: SnapshotPlan) => qualify(plan.schema, plan.snapshotName)
+export const trackedTable = (plan: SnapshotPlan) => quote(plan.name)
+export const snapshotTable = (plan: SnapshotPlan) => quote(plan.snapshotName)
 
 export function buildSnapshotPlan(table: Table, resolveColumnName: (col: Column) => string): SnapshotPlan {
   const name = getDrizzleTableName(table)
@@ -113,7 +115,6 @@ export function buildSnapshotPlan(table: Table, resolveColumnName: (col: Column)
   }
 
   return {
-    schema: getDrizzleTableSchema(table),
     name,
     snapshotName: `${name}__snapshots`,
     columns: Object.values(columns).map((col) => ({
@@ -129,17 +130,21 @@ export function buildSnapshotPlan(table: Table, resolveColumnName: (col: Column)
 
 /**
  * A snapshot table outlives the tracked schema that it had at its creation, so
- * `CREATE TABLE IF NOT EXISTS` alone is not sufficient. This script brings the table in line:
- * - A new tracked column gets a nullable snapshot column. The script copies the value of the tracked
- *   row into each before-image: that is the value that the migration gave the row. The before-image
- *   of a deleted row keeps `NULL`.
- * - The script cannot tell a renamed column from a removed column and a new column. It stops when a
- *   new column comes together with before-image values in a column that the tracked table lost.
- * - It stops when a before-image has `NULL` in a column that is `NOT NULL` in the database, because
- *   a rollback cannot restore that row. A rollback deletes an 'INSERT' row, so that row needs no value.
- * - It rebuilds a table that has a different set of key columns, unless the table holds undo data.
+ * `CREATE TABLE IF NOT EXISTS` alone is not sufficient. Undo data are the rows above
+ * `finalizedBlock`: a fork does not go below that block. When the layout of the table differs from
+ * the plan (key, or a column added or removed):
+ * - With no undo data, the script drops the table, and `CREATE TABLE` makes it again from the plan.
+ * - With undo data, it permits only two changes, each of which keeps every restore correct:
+ *   - A new column. Each before-image gets the value of the tracked row: that is the value that the
+ *     migration gave the row. The before-image of a deleted row keeps `NULL`.
+ *   - A removed column. A restore does not write it, so the script drops it.
+ * - It refuses all other changes: a different key, or a new and a removed column together, which can
+ *   be a rename.
  *
- * Only the rows above `finalizedBlock` are undo data: a fork does not go below that block.
+ * On each start, it also refuses a before-image with `NULL` in a column that is `NOT NULL` in the
+ * database, because a rollback cannot restore that row. And it refuses a table with the snapshot
+ * name that is not a snapshot table: Postgres cuts a name at 63 bytes, so the name can find the
+ * tracked table.
  *
  * Run it under read committed and after `generateTrackedLockSQL`. The checks then see each row that
  * a writer committed, and no trigger adds a row later.
@@ -163,16 +168,13 @@ function generateSnapshotTableSQL(plan: SnapshotPlan, finalizedBlock: number | u
   const liveRows = finalizedBlock === undefined ? 'true' : `${block} > ${finalizedBlock}`
   const beforeImages = `${liveRows} AND ${operation} <> 'INSERT'`
 
-  const keyMatch = primaryKeys.map((key) => `s.${quote(key)} = t.${quote(key)}`).join(' AND ')
-
   // A restore leaves a generated column out, so it needs no snapshot value.
   const restoredColumns = columns.filter((col) => !col.generated).map((col) => col.name)
 
   const colsDDL = columns.map((col) => `${quote(col.name)} ${col.sqlType}`).join(',\n  ')
-  const addColumns = columns.map((col) => `ADD COLUMN IF NOT EXISTS ${quote(col.name)} ${col.sqlType}`)
+  const addColumns = columns.map((col) => `ADD COLUMN ${quote(col.name)} ${col.sqlType}`)
 
-  return `
-DO $sqd$
+  const body = `
 DECLARE
   tracked regclass := to_regclass(${literal(trackedTable(plan))});
   snapshot regclass := to_regclass(${literal(snapshot)});
@@ -183,22 +185,29 @@ DECLARE
   add_columns text[] := ${textArray(addColumns)};
   live_rows text := ${literal(liveRows)};
   before_images text := ${literal(beforeImages)};
-  key_match text := ${literal(keyMatch)};
+  key_match text := ${literal(keyMatch(primaryKeys))};
   key_columns name[];
   missing_columns name[];
   missing_add text[];
-  lost_columns name[];
-  lost_values text;
+  removed_columns name[];
   fill text;
   null_cases text;
   null_filter text;
   null_columns text[];
   null_block bigint;
   key_matches boolean;
-  has_rows boolean;
+  has_undo boolean;
 BEGIN
   IF snapshot IS NULL THEN
     RETURN;
+  END IF;
+
+  IF snapshot = tracked OR (SELECT count(*) FROM pg_attribute a
+    WHERE a.attrelid = snapshot AND a.attname = ANY (system_columns) AND NOT a.attisdropped) < 2
+  THEN
+    RAISE EXCEPTION 'The snapshot table name of % finds the table %, which is not a snapshot table. Postgres cuts a name at 63 bytes, so the snapshot table name of a long table name can find the tracked table. Give the tracked table a shorter name, or rename the other table.',
+      tracked, snapshot
+      USING ERRCODE = ${literal(POSTGRES_ERROR_CODES.SNAPSHOT_TABLE_CONFLICT)};
   END IF;
 
   SELECT array_agg(a.attname) INTO key_columns
@@ -206,65 +215,60 @@ BEGIN
   JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
   WHERE c.conrelid = snapshot AND c.contype = 'p';
 
-  -- ON CONFLICT accepts the key columns in any order.
-  key_matches := cardinality(key_columns) = cardinality(expected_key)
-    AND key_columns @> expected_key AND key_columns <@ expected_key;
-
-  IF key_matches IS NOT TRUE THEN
-    EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', snapshot);
-    EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s WHERE %s)', snapshot, live_rows) INTO has_rows;
-
-    IF has_rows THEN
-      RAISE EXCEPTION 'Snapshot table % has the primary key %, but the tracked table needs %. The snapshot table holds undo data for unfinalized blocks, and a rebuild deletes this data. Restore the previous primary key of the tracked table. As an alternative, delete all rows of the snapshot table: a fork then cannot undo the writes of these blocks.',
-        snapshot, key_columns, expected_key
-        USING ERRCODE = ${literal(SETUP_SQLSTATE.keyMismatch)};
-    END IF;
-
-    EXECUTE format('DROP TABLE %s', snapshot);
-
-    RETURN;
-  END IF;
-
   SELECT array_agg(c.name), array_agg(c.add_column) INTO missing_columns, missing_add
   FROM unnest(snapshot_columns, add_columns) AS c(name, add_column)
   WHERE NOT EXISTS (
     SELECT 1 FROM pg_attribute a WHERE a.attrelid = snapshot AND a.attname = c.name AND NOT a.attisdropped
   );
 
-  IF missing_columns IS NOT NULL THEN
+  SELECT array_agg(a.attname) INTO removed_columns
+  FROM pg_attribute a
+  WHERE a.attrelid = snapshot AND a.attnum > 0 AND NOT a.attisdropped
+    AND a.attname <> ALL (snapshot_columns || system_columns);
+
+  -- ON CONFLICT accepts the key columns in any order.
+  key_matches := cardinality(key_columns) = cardinality(expected_key)
+    AND key_columns @> expected_key AND key_columns <@ expected_key;
+
+  IF key_matches IS NOT TRUE OR missing_columns IS NOT NULL OR removed_columns IS NOT NULL THEN
     EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', snapshot);
+    EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s WHERE %s)', snapshot, live_rows) INTO has_undo;
 
-    -- A column that the tracked table keeps is not a renamed column.
-    SELECT array_agg(a.attname), string_agg(format('%I IS NOT NULL', a.attname), ' OR ')
-    INTO lost_columns, lost_values
-    FROM pg_attribute a
-    WHERE a.attrelid = snapshot AND a.attnum > 0 AND NOT a.attisdropped
-      AND a.attname <> ALL (snapshot_columns || system_columns)
-      AND NOT EXISTS (
-        SELECT 1 FROM pg_attribute t WHERE t.attrelid = tracked AND t.attname = a.attname AND NOT t.attisdropped
-      );
+    IF NOT has_undo THEN
+      EXECUTE format('DROP TABLE %s', snapshot);
 
-    IF lost_columns IS NOT NULL THEN
-      EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s WHERE %s AND (%s))', snapshot, before_images, lost_values)
-        INTO has_rows;
-
-      IF has_rows THEN
-        RAISE EXCEPTION 'Snapshot table % holds undo data in the columns %, which the tracked table no longer has, and the tracked table has the new columns %. The target cannot tell a renamed column from a removed column. If you renamed a column, rename it in the snapshot table too. If you removed a column, drop it from the snapshot table.',
-          snapshot, lost_columns, missing_columns
-          USING ERRCODE = ${literal(SETUP_SQLSTATE.columnAmbiguous)};
-      END IF;
+      RETURN;
     END IF;
 
-    EXECUTE format('ALTER TABLE %s %s', snapshot, array_to_string(missing_add, ', '));
+    IF key_matches IS NOT TRUE THEN
+      RAISE EXCEPTION 'Snapshot table % has the primary key %, but the tracked table needs %. The snapshot table holds undo data for unfinalized blocks, and a rebuild deletes this data. Restore the previous primary key of the tracked table. As an alternative, delete all rows of the snapshot table: a fork then cannot undo the writes of these blocks.',
+        snapshot, key_columns, expected_key
+        USING ERRCODE = ${literal(POSTGRES_ERROR_CODES.SNAPSHOT_KEY_MISMATCH)};
+    END IF;
 
-    SELECT string_agg(format('%1$I = t.%1$I', c.name), ', ') INTO fill
-    FROM unnest(missing_columns) AS c(name)
-    WHERE EXISTS (
-      SELECT 1 FROM pg_attribute t WHERE t.attrelid = tracked AND t.attname = c.name AND NOT t.attisdropped
-    );
+    IF missing_columns IS NOT NULL AND removed_columns IS NOT NULL THEN
+      RAISE EXCEPTION 'Snapshot table % holds undo data and has the columns %, which the tracked table no longer has, and the tracked table has the new columns %. The target cannot tell a renamed column from a removed column. If you renamed a column, rename it in the snapshot table too. If you removed a column, drop it from the snapshot table.',
+        snapshot, removed_columns, missing_columns
+        USING ERRCODE = ${literal(POSTGRES_ERROR_CODES.SNAPSHOT_COLUMN_AMBIGUOUS)};
+    END IF;
 
-    IF fill IS NOT NULL THEN
-      EXECUTE format('UPDATE %s s SET %s FROM %s t WHERE %s AND %s', snapshot, fill, tracked, key_match, before_images);
+    IF removed_columns IS NOT NULL THEN
+      EXECUTE format('ALTER TABLE %s %s', snapshot,
+        (SELECT string_agg(format('DROP COLUMN %I', c.name), ', ') FROM unnest(removed_columns) AS c(name)));
+    END IF;
+
+    IF missing_columns IS NOT NULL THEN
+      EXECUTE format('ALTER TABLE %s %s', snapshot, array_to_string(missing_add, ', '));
+
+      SELECT string_agg(format('%1$I = t.%1$I', c.name), ', ') INTO fill
+      FROM unnest(missing_columns) AS c(name)
+      WHERE EXISTS (
+        SELECT 1 FROM pg_attribute t WHERE t.attrelid = tracked AND t.attname = c.name AND NOT t.attisdropped
+      );
+
+      IF fill IS NOT NULL THEN
+        EXECUTE format('UPDATE %s s SET %s FROM %s t WHERE %s AND %s', snapshot, fill, tracked, key_match, before_images);
+      END IF;
     END IF;
   END IF;
 
@@ -287,10 +291,13 @@ BEGIN
   IF null_block IS NOT NULL THEN
     RAISE EXCEPTION 'Snapshot table % holds before-images with no value for the NOT NULL columns %, up to block %. A rollback cannot restore these rows. Remove NOT NULL from these columns, and set it again when block % is final.',
       snapshot, null_columns, null_block, null_block
-      USING ERRCODE = ${literal(SETUP_SQLSTATE.valueMissing)};
+      USING ERRCODE = ${literal(POSTGRES_ERROR_CODES.SNAPSHOT_VALUE_MISSING)};
   END IF;
 END
-$sqd$;
+`
+
+  return `
+DO ${dollarQuote(body)};
 
 CREATE TABLE IF NOT EXISTS ${snapshot} (
   ${colsDDL},
@@ -314,7 +321,7 @@ export function generateTriggerSQL(plan: SnapshotPlan, finalizedBlock?: number) 
   const { name, columns } = plan
   const tracked = trackedTable(plan)
   const snapshot = snapshotTable(plan)
-  const triggerFunction = plan.schema ? `${quote(plan.schema)}.maybe_snapshot_${name}` : `maybe_snapshot_${name}`
+  const triggerFunction = `maybe_snapshot_${name}`
   const snapshotKey = [SNAPSHOT_BLOCK_COLUMN, ...plan.primaryKeys].map(quote).join(',')
 
   const colNames = columns.map((c) => quote(c.name)).join(', ')
@@ -325,7 +332,7 @@ export function generateTriggerSQL(plan: SnapshotPlan, finalizedBlock?: number) 
 -- ===== SNAPSHOT SETUP FOR ${plan.snapshotName} =====
 ${generateSnapshotTableSQL(plan, finalizedBlock)}
 
-CREATE OR REPLACE FUNCTION ${triggerFunction}() RETURNS trigger AS $$
+CREATE OR REPLACE FUNCTION ${triggerFunction}() RETURNS trigger AS ${dollarQuote(`
 DECLARE
   snapshot_enabled BOOLEAN := COALESCE(NULLIF(current_setting('sqd.snapshot_enabled', true), '')::boolean, false);
   block_num BIGINT := COALESCE(NULLIF(current_setting('sqd.snapshot_block_number', true), '')::BIGINT, -1);
@@ -351,7 +358,7 @@ BEGIN
 
    RETURN NEW;
 END;
-$$ LANGUAGE plpgsql;
+`)} LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS ${name}_snapshot_trigger ON ${tracked};
 
@@ -379,13 +386,11 @@ const earliestSnapshotPerRow = (plan: SnapshotPlan, blockNumber: number, selecti
 /** A row first seen above the fork ('INSERT') had no prior value, so rewinding drops it. */
 export function generateForkDeleteSQL(plan: SnapshotPlan, blockNumber: number) {
   const primaryKeys = plan.primaryKeys.map(quote).join(', ')
-  const matchKey = plan.primaryKeys.map((c) => `t.${quote(c)} = s.${quote(c)}`).join(' AND ')
-
   return `
 DELETE FROM ${trackedTable(plan)} t
 USING (${earliestSnapshotPerRow(plan, blockNumber, `${primaryKeys}, ${quote(SNAPSHOT_OPERATION_COLUMN)}`)}
 ) s
-WHERE s.${quote(SNAPSHOT_OPERATION_COLUMN)} = 'INSERT' AND ${matchKey};`
+WHERE s.${quote(SNAPSHOT_OPERATION_COLUMN)} = 'INSERT' AND ${keyMatch(plan.primaryKeys)};`
 }
 
 /**
@@ -422,8 +427,7 @@ ON CONFLICT (${primaryKeys}) ${onConflict};`
  * We topologically sort and then reverse to get delete order.
  */
 export function orderTablesForDelete(tables: Table[]): Table[] {
-  // Two schemas can each hold a table with the same name.
-  const nameOf = (t: Table) => `${getDrizzleTableSchema(t) ?? ''}.${getDrizzleTableName(t)}`
+  const nameOf = (t: Table) => getDrizzleTableName(t)
   const byName = new Map<string, Table>()
   for (const t of tables) byName.set(nameOf(t), t)
 

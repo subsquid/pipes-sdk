@@ -39,4 +39,6 @@ export const POSTGRES_ERROR_CODES = {
   SNAPSHOT_VALUE_MISSING: 'E2110',
   /** A lost column and a new column came together: a rename, or a removal and an addition. */
   SNAPSHOT_COLUMN_AMBIGUOUS: 'E2111',
+  /** The snapshot table name finds a table that is not a snapshot table, for example the tracked table. */
+  SNAPSHOT_TABLE_CONFLICT: 'E2112',
 } as const

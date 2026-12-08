@@ -6,7 +6,6 @@ import {
   integer,
   jsonb,
   numeric,
-  pgSchema,
   pgTable,
   primaryKey,
   serial,
@@ -1534,6 +1533,15 @@ describe('Drizzle target', () => {
       b: integer('b').notNull().default(0),
     })
 
+    const itemsRenamedToB = pgTable('items', {
+      itemId: integer('item_id').primaryKey(),
+      b: integer('b').notNull(),
+    })
+
+    const itemsKeyOnly = pgTable('items', {
+      itemId: integer('item_id').primaryKey(),
+    })
+
     type Item = typeof itemsAfter.$inferSelect
     type ItemsTable = PgTableWithColumns<any> & { itemId: AnyPgColumn }
 
@@ -1552,25 +1560,12 @@ describe('Drizzle target', () => {
     const keyRefusal = { code: 'E2109' }
     const missingValueRefusal = { code: 'E2110' }
 
-    const test = withPortal.extend<{ snapshotWriter: PoolClient; appSchema: string }>({
+    const test = withPortal.extend<{ snapshotWriter: PoolClient }>({
       snapshotWriter: async ({}, use) => {
         const client = await pool.connect()
         await use(client)
         await client.query('ROLLBACK')
         client.release()
-      },
-      // "public" keeps a table with the same name, so a bare name resolves to the wrong table.
-      appSchema: async ({}, use) => {
-        await execute(`
-          DROP SCHEMA IF EXISTS "app" CASCADE;
-          CREATE SCHEMA "app";
-          CREATE TABLE "app".items (
-            item_id integer PRIMARY KEY,
-            a integer NOT NULL
-          );
-        `)
-        await use('app')
-        await execute(`DROP SCHEMA "app" CASCADE`)
       },
     })
 
@@ -1886,7 +1881,7 @@ describe('Drizzle target', () => {
       await execute(`ALTER TABLE items RENAME COLUMN a TO amount`)
 
       await expect(startTarget(chain.url, [itemsRenamed])).rejects.toThrowErrorMatchingInlineSnapshot(`
-        [TargetConfiguration: Snapshot table items__snapshots holds undo data in the columns {a}, which the tracked table no longer has, and the tracked table has the new columns {amount}. The target cannot tell a renamed column from a removed column. If you renamed a column, rename it in the snapshot table too. If you removed a column, drop it from the snapshot table.
+        [TargetConfiguration: Snapshot table items__snapshots holds undo data and has the columns {a}, which the tracked table no longer has, and the tracked table has the new columns {amount}. The target cannot tell a renamed column from a removed column. If you renamed a column, rename it in the snapshot table too. If you removed a column, drop it from the snapshot table.
 
         See: https://docs.sqd.dev/en/sdk/pipes-sdk/errors/E2111]
       `)
@@ -1896,40 +1891,74 @@ describe('Drizzle target', () => {
       expect(await itemAfterRollback(chain, itemsRenamed)).toEqual({ itemId: 1, amount: 10 })
     })
 
-    withPortal('adds a column when a removed column holds no undo data', async ({ portal: serve }) => {
+    withPortal('makes the snapshot table again when it holds no undo data', async ({ portal: serve }) => {
       const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
 
       await startTarget(chain.url, [itemsBefore])
       await execute(`
         ALTER TABLE items__snapshots ADD COLUMN removed integer;
         INSERT INTO items__snapshots (item_id, a, removed, "___sqd__operation", "___sqd__block_number")
-        VALUES (1, 10, 5, 'UPDATE', 1), (1, 20, NULL, 'UPDATE', 2);
-        ALTER TABLE items ADD COLUMN b integer;
+        VALUES (1, 10, 5, 'UPDATE', 1);
+        ALTER TABLE items RENAME COLUMN a TO b;
       `)
 
-      await startTarget(chain.url, [itemsAfter])
+      // Block 1 is final, so no fork restores this row, and a rename needs no snapshot change.
+      await startTarget(chain.url, [itemsRenamedToB])
 
-      expect(await snapshotColumns()).toContain('b')
+      expect(await snapshotColumns()).toEqual(['item_id', 'b', '___sqd__operation', '___sqd__block_number'])
     })
 
     withPortal(
-      'does not take a column that the tracked table keeps for a renamed column',
+      'drops a removed column, so a later column with its name gets the new value',
       async ({ portal: serve }) => {
         const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
 
-        await startTarget(chain.url, [itemsBefore])
-        await execute(`
-        ALTER TABLE items ADD COLUMN kept integer, ADD COLUMN b integer;
-        ALTER TABLE items__snapshots ADD COLUMN kept integer;
-        INSERT INTO items__snapshots (item_id, a, kept, "___sqd__operation", "___sqd__block_number")
-        VALUES (1, 10, 5, 'UPDATE', 2);
-      `)
+        await writeBeforeFork(chain.url)
+        await execute(`ALTER TABLE items DROP COLUMN a`)
+        await startTarget(chain.url, [itemsKeyOnly])
 
-        await startTarget(chain.url, [itemsAfter])
+        expect(await snapshotColumns()).toEqual(['item_id', '___sqd__operation', '___sqd__block_number'])
 
-        expect(await snapshotColumns()).toContain('b')
+        await execute(`ALTER TABLE items ADD COLUMN a integer NOT NULL DEFAULT 100`)
+
+        expect(await itemAfterRollback(chain, itemsBefore)).toEqual({ itemId: 1, a: 100 })
       },
     )
+
+    // Postgres cuts the snapshot table name to the name of the tracked table, so a rebuild drops the tracked table.
+    withPortal(
+      'refuses a tracked table whose snapshot table name finds the tracked table',
+      async ({ portal: serve }) => {
+        const longName = `t${'x'.repeat(62)}`
+        const long = pgTable(longName, { id: integer('id').primaryKey() })
+
+        await execute(`CREATE TABLE "${longName}" (id integer PRIMARY KEY)`)
+
+        const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
+
+        await expect(startTarget(chain.url, [long])).rejects.toMatchObject({ code: 'E2112' })
+
+        const tracked = await execute(`SELECT to_regclass('"${longName}"') IS NOT NULL AS exists`)
+        expect(tracked.rows).toEqual([{ exists: true }])
+      },
+    )
+
+    // The set-up script is in a dollar-quoted block, and this name holds the default tags.
+    withPortal('sets up a column whose name holds a dollar-quote tag', async ({ portal: serve }) => {
+      const tagName = 'cost$sqd$$'
+      const itemsWithTag = pgTable('items', {
+        itemId: integer('item_id').primaryKey(),
+        a: integer('a').notNull(),
+        cost: integer(tagName),
+      })
+
+      const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
+
+      await writeBeforeFork(chain.url)
+      await execute(`ALTER TABLE items ADD COLUMN "${tagName}" integer DEFAULT 7`)
+
+      expect(await itemAfterRollback(chain, itemsWithTag)).toEqual({ itemId: 1, a: 10, cost: 7 })
+    })
 
     // Postgres cuts a name at 63 bytes, so the catalog holds a shorter name than the schema gives.
     withPortal('restarts a table that has names longer than 63 bytes', async ({ portal: serve }) => {
@@ -1969,27 +1998,6 @@ describe('Drizzle target', () => {
 
       const snapshots = await execute(`SELECT * FROM wide__snapshots`)
       expect(snapshots.rowCount).toBe(2)
-    })
-
-    test('keeps each name of a pgSchema table in that schema', async ({ portal: serve, appSchema }) => {
-      const appItems = pgSchema(appSchema).table('items', {
-        itemId: integer('item_id').primaryKey(),
-        a: integer('a').notNull(),
-      })
-
-      const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
-
-      await writeBeforeFork(chain.url, appItems)
-
-      expect(await itemAfterRollback(chain, appItems)).toEqual({ itemId: 1, a: 10 })
-
-      const inPublic = await execute(`
-        SELECT
-          to_regclass('public.items__snapshots') AS snapshot_table,
-          (SELECT count(*)::int FROM pg_trigger WHERE tgrelid = 'public.items'::regclass AND NOT tgisinternal) AS triggers,
-          (SELECT count(*)::int FROM public.items) AS rows
-      `)
-      expect(inPublic.rows).toEqual([{ snapshot_table: null, triggers: 0, rows: 0 }])
     })
 
     withPortal('adds a NOT NULL column when the table holds only inserted keys', async ({ portal: serve }) => {

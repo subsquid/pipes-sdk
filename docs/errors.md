@@ -470,9 +470,9 @@ state and destination for a deliberate reindex.
 ### E2109 · Snapshot table has a different primary key
 
 The `<table>__snapshots` table of a tracked table has a different set of primary key columns than the
-tracked table needs, and it holds undo data for unfinalized blocks. The target rebuilds such a table
-only when it holds no undo data, because a rebuild deletes that data. The pipe stops at its start and
-changes nothing.
+tracked table needs, and it holds undo data for unfinalized blocks. The target makes the snapshot
+table again only when it holds no undo data, because that deletes the data. The pipe stops at its
+start and changes nothing.
 
 **Fix** — restore the previous primary key of the tracked table. As an alternative, delete all rows of
 the snapshot table and start the pipe again. After the delete, a fork cannot undo the writes of the
@@ -492,15 +492,25 @@ final.
 
 ### E2111 · Column change is ambiguous
 
-The tracked table has a new column, and the `<table>__snapshots` table holds undo data in a column
-that the tracked table no longer has. The target cannot tell a renamed column from a removed column
-and a new column, and each needs a different change of the snapshot table. The pipe stops at its start
-and changes nothing.
+The tracked table has a new column and lost a column, and the `<table>__snapshots` table holds undo
+data for unfinalized blocks. The target cannot tell a renamed column from a removed column and a new
+column, and each needs a different change of the snapshot table. The pipe stops at its start and
+changes nothing.
 
 **Fix** — if you renamed the column, rename it in the snapshot table too:
 `ALTER TABLE "<table>__snapshots" RENAME COLUMN "<old>" TO "<new>"`. If you removed the column, drop
 it from the snapshot table: `ALTER TABLE "<table>__snapshots" DROP COLUMN "<old>"`. Then start the pipe
-again.
+again. As an alternative, start the pipe when the blocks of the undo data are final: the target then
+makes the snapshot table again.
+
+### E2112 · Snapshot table name finds a different table
+
+The name `<table>__snapshots` finds a table that is not a snapshot table. Postgres cuts a name at
+63 bytes, so for a tracked table with a name of 63 bytes or more, the snapshot table name is the name
+of the tracked table. The pipe stops at its start and changes nothing.
+
+**Fix** — give the tracked table a shorter name. If a table of your own has the snapshot table name,
+rename that table.
 
 ## BigQuery target
 
