@@ -43,6 +43,8 @@ export interface Template<N extends NetworkType, P = undefined> {
   readonly defaultParams?: P
   readonly disabled?: boolean
   readonly copySrc?: string | boolean
+  /** Packages the generated code of this template imports, beyond the network and target ones. */
+  readonly dependencies?: Record<string, string>
   render(params: P, ctx: TemplateContext<N>): TemplateArtifacts
   prompt?(ctx: unknown): Promise<P> | P
   postSetup?(params: P, ctx: TemplateContext<N>): Promise<void> | void

@@ -4,7 +4,7 @@ import { SqliteOptions, SqliteSync, loadSqlite, rollbackQuietly } from '~/driver
 import { jsonParse, jsonStringify } from '~/internal/json.js'
 
 import { IndexedParams } from '../evm-decoder.js'
-import { EventArgs, FactoryPersistentAdapter, InternalFactoryEvent } from '../factory.js'
+import { EventArgs, FactoryPersistentAdapter, FactoryProgress, InternalFactoryEvent } from '../factory.js'
 
 type Row = {
   factory: string
@@ -16,6 +16,10 @@ type Row = {
 }
 
 const VERSION = '1.0.0'
+// Set in a store that records the progress of each factory from its creation.
+const TRACKS_PROGRESS = 'tracks_progress'
+// The new blocks overlap or touch the stored blocks, so the two join into one range. A gap replaces them.
+const JOINS = 'excluded.from_block <= to_block + 1 AND excluded.to_block >= from_block - 1'
 
 class SqliteFactoryAdapter<T extends EventArgs> implements FactoryPersistentAdapter<InternalFactoryEvent<T>> {
   #db: SqliteSync
@@ -48,7 +52,12 @@ class SqliteFactoryAdapter<T extends EventArgs> implements FactoryPersistentAdap
 
   async migrate(): Promise<void> {
     this.#transaction(() => {
+      const isNew = !this.#db.get(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'metadata'`)
+
       this.#db.exec(`CREATE TABLE IF NOT EXISTS "metadata" (id TEXT, value TEXT, PRIMARY KEY (id))`)
+      if (isNew) {
+        this.#db.exec(`INSERT INTO "metadata" (id, value) VALUES (?, ?)`, [TRACKS_PROGRESS, '1'])
+      }
       this.#db.exec(
         `INSERT INTO "metadata" (id, value) VALUES (?, ?)  ON CONFLICT (id) DO UPDATE SET "value" = excluded.value`,
         ['version', VERSION],
@@ -68,6 +77,9 @@ class SqliteFactoryAdapter<T extends EventArgs> implements FactoryPersistentAdap
         )
       `)
       this.#db.exec(`CREATE INDEX IF NOT EXISTS factory_block_number_idx ON factory (block_number)`)
+      this.#db.exec(
+        `CREATE TABLE IF NOT EXISTS factory_progress (factory TEXT, from_block INTEGER, to_block INTEGER, PRIMARY KEY (factory))`,
+      )
     })
   }
 
@@ -140,8 +152,18 @@ class SqliteFactoryAdapter<T extends EventArgs> implements FactoryPersistentAdap
     return this.#lookupCache[address]
   }
 
-  async save(entities: InternalFactoryEvent<any>[]): Promise<void> {
+  async save(entities: InternalFactoryEvent<any>[], progress?: FactoryProgress): Promise<void> {
     this.#transaction(() => {
+      if (progress) {
+        this.#db.exec(
+          `INSERT INTO factory_progress (factory, from_block, to_block) VALUES (?, ?, ?)
+           ON CONFLICT (factory) DO UPDATE SET
+             from_block = CASE WHEN ${JOINS} THEN MIN(from_block, excluded.from_block) ELSE excluded.from_block END,
+             to_block = CASE WHEN ${JOINS} THEN MAX(to_block, excluded.to_block) ELSE excluded.to_block END`,
+          [progress.factory, progress.from, progress.to],
+        )
+      }
+
       for (const entity of entities) {
         this.#db.exec(
           `INSERT OR IGNORE INTO factory ('address', 'factory', 'block_number', 'transaction_index', 'log_index', 'event') VALUES (?,?,?,?,?,?)`,
@@ -161,8 +183,26 @@ class SqliteFactoryAdapter<T extends EventArgs> implements FactoryPersistentAdap
   }
 
   async remove(blockNumber: number): Promise<void> {
-    this.#db.exec(`DELETE FROM factory WHERE block_number > ?`, [blockNumber])
+    this.#transaction(() => {
+      this.#db.exec(`DELETE FROM factory WHERE block_number > ?`, [blockNumber])
+      this.#db.exec(`UPDATE factory_progress SET to_block = ? WHERE to_block > ?`, [blockNumber, blockNumber])
+    })
     this.clearCache()
+  }
+
+  async progress(factory: string): Promise<{ from: number; to: number } | null | undefined> {
+    const row = this.#db.get<{ from_block: number; to_block: number }>(
+      `SELECT from_block, to_block FROM factory_progress WHERE factory = ?`,
+      [factory],
+    )
+    if (row) {
+      return { from: row.from_block, to: row.to_block }
+    }
+
+    // A store of an earlier version has no progress, so a resumed pipe does not check it.
+    const tracksProgress = this.#db.get(`SELECT 1 FROM "metadata" WHERE id = ?`, [TRACKS_PROGRESS])
+
+    return tracksProgress ? null : undefined
   }
 
   private clearCache() {

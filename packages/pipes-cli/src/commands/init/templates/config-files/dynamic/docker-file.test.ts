@@ -19,7 +19,7 @@ describe('Dockerfile generation', () => {
       # Enable corepack (pnpm comes with Node 22)
       RUN corepack enable
 
-      # System deps to build native modules (e.g., better-sqlite3)
+      # System deps to build native modules (e.g., keccak)
       RUN apt-get update   && apt-get install -y --no-install-recommends python3 make g++   && rm -rf /var/lib/apt/lists/*
 
       # Install dependencies
@@ -50,7 +50,7 @@ describe('Dockerfile generation', () => {
       COPY src/schemas.ts ./src/schemas.ts
 
       # Default command
-      CMD ["sh", "-lc", "pnpm run db:generate && pnpm run db:migrate && node dist/index.js"]
+      CMD ["sh", "-lc", "pnpm run db:generate && pnpm run db:migrate && exec node dist/index.js"]
       "
     `)
   })
@@ -70,7 +70,7 @@ describe('Dockerfile generation', () => {
       # Enable corepack (pnpm comes with Node 22)
       RUN corepack enable
 
-      # System deps to build native modules (e.g., better-sqlite3)
+      # System deps to build native modules (e.g., keccak)
       RUN apt-get update   && apt-get install -y --no-install-recommends python3 make g++   && rm -rf /var/lib/apt/lists/*
 
       # Install dependencies
@@ -101,7 +101,7 @@ describe('Dockerfile generation', () => {
       COPY src/schemas.ts ./src/schemas.ts
 
       # Default command
-      CMD ["sh", "-lc", "npm run db:generate && npm run db:migrate && node dist/index.js"]
+      CMD ["sh", "-lc", "npm run db:generate && npm run db:migrate && exec node dist/index.js"]
       "
     `)
   })
@@ -118,7 +118,7 @@ describe('Dockerfile generation', () => {
 
       WORKDIR /app
 
-      # System deps to build native modules (e.g., better-sqlite3)
+      # System deps to build native modules (e.g., keccak)
       RUN apt-get update   && apt-get install -y --no-install-recommends python3 make g++   && rm -rf /var/lib/apt/lists/*
 
       # Install dependencies
@@ -146,7 +146,7 @@ describe('Dockerfile generation', () => {
       COPY src/schemas.ts ./src/schemas.ts
 
       # Default command
-      CMD ["sh", "-lc", "bun run db:generate && bun run db:migrate && node dist/index.js"]
+      CMD ["sh", "-lc", "bun run db:generate && bun run db:migrate && exec node dist/index.js"]
       "
     `)
   })
@@ -166,7 +166,7 @@ describe('Dockerfile generation', () => {
       # Enable corepack (pnpm comes with Node 22)
       RUN corepack enable
 
-      # System deps to build native modules (e.g., better-sqlite3)
+      # System deps to build native modules (e.g., keccak)
       RUN apt-get update   && apt-get install -y --no-install-recommends python3 make g++   && rm -rf /var/lib/apt/lists/*
 
       # Install dependencies
@@ -197,7 +197,7 @@ describe('Dockerfile generation', () => {
       COPY src/schemas.ts ./src/schemas.ts
 
       # Default command
-      CMD ["sh", "-lc", "yarn run db:generate && yarn run db:migrate && node dist/index.js"]
+      CMD ["sh", "-lc", "yarn run db:generate && yarn run db:migrate && exec node dist/index.js"]
       "
     `)
   })

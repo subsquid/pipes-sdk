@@ -392,6 +392,20 @@ jobs:
             exit 1
           fi
 
+          # Projects that `pipes init` generates have their own @subsquid/pipes range, which the
+          # pin above does not check. Prove that npm has a version in that range too. The range
+          # comes from the function that writes the generated package.json.
+          PROJECT_RANGE=$(pnpm exec tsx -e "import { renderDependencies } from './packages/pipes-cli/src/commands/init/templates/config-files/dynamic/dependencies.ts'; process.stdout.write(renderDependencies('clickhouse', 'evm').dependencies['@subsquid/pipes'] ?? '')")
+          if [ -z "$PROJECT_RANGE" ]; then
+            echo "::error::Cannot read the @subsquid/pipes range of generated projects from renderDependencies."
+            exit 1
+          fi
+          echo "Generated projects require @subsquid/pipes@$PROJECT_RANGE"
+          if ! npm view "@subsquid/pipes@$PROJECT_RANGE" version >/dev/null 2>&1; then
+            echo "::error::No @subsquid/pipes version on npm satisfies $PROJECT_RANGE, the range of generated projects. Release the core first, then re-run."
+            exit 1
+          fi
+
       # Auth is npm Trusted Publishing (OIDC) — no NPM_TOKEN. Each of the three
       # packages needs a trusted publisher on npmjs.com pointing at
       # subsquid-labs/pipes-sdk -> .github/workflows/release.yml.

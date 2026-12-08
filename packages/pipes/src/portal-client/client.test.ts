@@ -209,6 +209,20 @@ describe('PortalClient fork detection', () => {
   })
 })
 
+describe('PortalClient apiKey', () => {
+  it('refuses an apiKey that is not a valid header value, and does not show the key', () => {
+    let error: Error | undefined
+    try {
+      new PortalClient({ url: 'http://127.0.0.1', apiKey: 'secret\nkey' })
+    } catch (e) {
+      error = e as Error
+    }
+
+    expect(error?.message).toBe('The `apiKey` option is not a valid HTTP header value.')
+    expect(error?.cause).toBeUndefined()
+  })
+})
+
 describe('PortalClient malformed response', () => {
   const range = { ...query, fromBlock: 1, toBlock: 5, includeAllBlocks: true }
 

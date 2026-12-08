@@ -4,7 +4,7 @@ import path from 'node:path'
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { SqdAbiService } from './sqd-abi.js'
+import { SqdAbiService, parseEvents } from './sqd-abi.js'
 
 describe('SQD Typegen Service', () => {
   const PROJECT_NAME = 'my-project'
@@ -156,4 +156,24 @@ describe('SQD Typegen Service', () => {
     expect(usdcData!.contractName).not.toMatch(/proxy/i)
     expect(eventNames.length).toBeGreaterThan(2)
   }, 30_000)
+})
+
+describe('parseEvents', () => {
+  it('names an unnamed input as evm-typegen decodes it: _<index>', () => {
+    const abi = [
+      {
+        type: 'event',
+        name: 'Paid',
+        inputs: [
+          { name: '', type: 'address', indexed: true },
+          { name: 'amount', type: 'uint256' },
+          { name: '', type: 'uint256' },
+        ],
+      },
+    ]
+
+    const names = parseEvents(abi)[0]!.inputs.map(({ name }) => name)
+
+    expect(names).toEqual(['_0', 'amount', '_2'])
+  })
 })

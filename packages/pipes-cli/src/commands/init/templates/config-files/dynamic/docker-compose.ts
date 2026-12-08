@@ -40,7 +40,7 @@ const indexerService = `{{projectName}}:
     {{#hasRpcFallback}}
       RPC_URL: \${RPC_URL:-}
     {{/hasRpcFallback}}
-    command: ["sh", "-lc", "{{#isPostgres}}{{packageManager}} run db:generate && {{packageManager}} run db:migrate && {{/isPostgres}}node dist/index.js"]
+    command: ["sh", "-lc", "{{#isPostgres}}{{packageManager}} run db:generate && {{packageManager}} run db:migrate && {{/isPostgres}}exec node dist/index.js"]
     depends_on:
       {{#isPostgres}}postgres{{/isPostgres}}{{^isPostgres}}clickhouse{{/isPostgres}}:
         condition: service_healthy

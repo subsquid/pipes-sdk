@@ -230,20 +230,55 @@ function lineExcerpt(line: string) {
 
 /**
  * E1008: Thrown when a block from the portal does not match the schema of the fields the query selects.
- * The message names the block and the field.
+ * The message names the block and each field that does not match.
  */
 export class BlockValidationError extends PipeError {
-  constructor({ block, failure }: { block?: number; failure: string }) {
+  constructor({
+    block,
+    failures,
+    rule,
+  }: {
+    block?: number
+    failures: string[]
+    rule?: BlockRule
+  }) {
     const name = block === undefined ? 'A block without a number' : `Block ${formatNumber(block)}`
+    const subject = `${name} does not match the schema of the selected fields`
 
-    super('E1008', SdkErrorName.PortalContract, [
-      `${name} does not match the schema of the selected fields: ${failure}.`,
-      'The pipe stopped before the block reached any output or target.',
-      '',
-      'Report it with the block number and the field.',
-      'Either the portal sent a wrong value, or the SDK schema rejects a value the chain really has.',
-    ])
+    const listing =
+      failures.length === 1 ? [`${subject}: ${failures[0]}.`] : [`${subject}:`, ...failures.map((f) => `  - ${f}`)]
+    const head = [...listing, 'The pipe stopped before the block reached any output or target.', '']
+
+    const fix = rule === undefined ? REPORT_LINES : ruleLines(rule)
+
+    super('E1008', SdkErrorName.PortalContract, [...head, ...fix])
   }
+}
+
+// Without a rule the search stops at the first failure, so the block has one failing field.
+const REPORT_LINES = [
+  'Report it with the block number and the field.',
+  'Either the portal sent a wrong value, or the SDK schema rejects a value the chain really has.',
+]
+
+/** `partial` is true when the search for failures stopped before the end of the block. */
+type BlockRule = { text: string; merge: boolean; fields: number; partial?: boolean }
+
+function ruleLines(rule: BlockRule): string[] {
+  const several = rule.fields > 1
+  const condition = several ? 'If the chain really has these values' : 'If the chain really has this value'
+  const relax = several ? 'relax the fields in the stream options:' : 'relax the field in the stream options:'
+  const keep = several ? 'Keep the flags that the fields already have:' : 'Keep the flags that the field already has:'
+  const action = rule.merge ? `merge this rule into the \`schema\` option. ${keep}` : relax
+
+  const report = several
+    ? 'Otherwise, report it with the block number and the fields.'
+    : 'Otherwise, report it with the block number and the field.'
+  const unchecked = rule.partial
+    ? ['The SDK did not check the fields after the last field in the list. This block can stop the pipe again.']
+    : []
+
+  return [`${condition}, ${action}`, '', `  ${rule.text}`, '', report, ...unchecked]
 }
 
 // ─── Shutdown (E3xxx) ─────────────────────────────────────────────────────────

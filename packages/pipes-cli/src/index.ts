@@ -4,6 +4,7 @@ import pkg from '../package.json' with { type: 'json' }
 import { CONFIG_SCHEMA_URL } from './commands/init/config/params.js'
 import { InitHandler } from './commands/init/init.handler.js'
 import { InitPrompt } from './commands/init/init.prompt.js'
+import type { StageFailure } from './commands/init/pipeline/index.js'
 import { ConfigService } from './services/config.service.js'
 import { withErrorHandling } from './utils/error-handling.js'
 import { getInputType } from './utils/string.js'
@@ -33,19 +34,26 @@ program
             break
         }
 
-        await handler.handle()
+        setExitCode(await handler.handle())
       } else if (options.configId) {
         const configService = new ConfigService()
         const configJson = await configService.getConfigJsonByHash(options.configId)
         const handler = await InitHandler.fromJson(configJson)
-        await handler.handle()
+        setExitCode(await handler.handle())
       } else if (options.schema) {
         InitHandler.jsonSchema()
       } else {
         const initConfig = new InitPrompt()
-        await initConfig.run()
+        setExitCode(await initConfig.run())
       }
     }),
   )
+
+// A project with a failed step is not ready, so a script that runs init must not read it as success.
+function setExitCode(failures: StageFailure[]) {
+  if (failures.length > 0) {
+    process.exitCode = 1
+  }
+}
 
 program.parse()

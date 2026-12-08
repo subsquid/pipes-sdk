@@ -4,6 +4,8 @@ import { generatePipeId } from '~/utils/random-id.js'
 import { oldestRange } from '~/utils/range.js'
 import { resolveDuplicateContractNames as realResolver } from '~/utils/resolve-duplicate-contracts.js'
 
+import { ColumnConflictError, columnProblems } from './column-names.js'
+
 type RawAbiEventShape = { name: string; type: string; inputs: Array<{ name: string; type: string }> }
 type RangeShape = { from: string; to?: string }
 type DeploymentShape = { address: string; range?: RangeShape }
@@ -35,6 +37,8 @@ export async function prepareConfig(config: Config<NetworkType>, options: Prepar
   const normalize =
     config.networkType === 'evm' ? (address: string) => address.toLowerCase() : (address: string) => address
 
+  const problems: string[] = []
+
   for (const { params } of config.templates) {
     const contracts = (params as { contracts?: ContractShape[] } | undefined)?.contracts
     if (Array.isArray(contracts)) {
@@ -43,6 +47,7 @@ export async function prepareConfig(config: Config<NetworkType>, options: Prepar
       }
       mergeContractsSharingDeployments(contracts, normalize)
       await resolveNames(contracts, resolve)
+      problems.push(...columnProblems(contracts, config))
     }
 
     // Templates with a fixed ABI (e.g. ERC-20 transfers) carry a bare deployments list.
@@ -50,6 +55,10 @@ export async function prepareConfig(config: Config<NetworkType>, options: Prepar
     if (Array.isArray(deployments) && !Array.isArray(contracts)) {
       mergeDuplicateDeployments(deployments, normalize)
     }
+  }
+
+  if (problems.length > 0) {
+    throw new ColumnConflictError(problems)
   }
 }
 

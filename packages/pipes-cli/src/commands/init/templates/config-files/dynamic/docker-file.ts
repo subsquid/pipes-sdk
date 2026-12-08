@@ -13,7 +13,7 @@ WORKDIR /app
 RUN corepack enable
 
 {{/isBun}}
-# System deps to build native modules (e.g., better-sqlite3)
+# System deps to build native modules (e.g., keccak)
 RUN apt-get update \
   && apt-get install -y --no-install-recommends python3 make g++ \
   && rm -rf /var/lib/apt/lists/*
@@ -53,7 +53,7 @@ COPY src/schemas.ts ./src/schemas.ts
 COPY migrations ./dist/migrations
 {{/isPostgres}}
 # Default command
-CMD ["sh", "-lc", "{{#isPostgres}}{{packageManager}} run db:generate && {{packageManager}} run db:migrate && {{/isPostgres}}node dist/index.js"]
+CMD ["sh", "-lc", "{{#isPostgres}}{{packageManager}} run db:generate && {{packageManager}} run db:migrate && {{/isPostgres}}exec node dist/index.js"]
 `
 
 interface DockerfileTemplateValues {

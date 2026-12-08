@@ -169,7 +169,8 @@ type CreateClientRequest = (this: object, params: { url: URL }) => ClientRequest
 /**
  * Wraps the calls of every ClickHouse HTTP connection in this process so `kill` runs at `point`,
  * and returns the switch, to be told of every batch and fork, and what unwraps it. A killed run
- * never unwraps: its process dies at the point.
+ * never unwraps: its process dies at the point. Arm it before you create a client: a connection
+ * binds `createClientRequest` when it is created, so the `sent` point misses an older one.
  */
 export function armRequestKillSwitch({
   point,

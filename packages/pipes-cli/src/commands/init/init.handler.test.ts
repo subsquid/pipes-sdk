@@ -2,10 +2,13 @@ import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
+import { SqdAbiService } from '~/services/sqd-abi.js'
+import { TypegenError } from '~/services/typegen.js'
 import { Config } from '~/types/init.js'
 
+import { ContractMismatchError } from './config/check-contract-inputs.js'
 import { InitHandler } from './init.handler.js'
 import { InitPipelineError } from './pipeline/index.js'
 import { getTemplate } from './templates/registry.js'
@@ -96,6 +99,75 @@ function configuredCustomWeth() {
     },
   }
 }
+
+describe('InitHandler.fromJson', () => {
+  const cases = {
+    svm: {
+      network: 'solana-mainnet',
+      address: 'whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc',
+      member: { name: 'swap', type: 'event', inputs: [{ name: 'amount', type: 'u64' }] },
+      wrongInput: { name: 'amountIn', type: 'u64' },
+    },
+    evm: {
+      network: 'ethereum-mainnet',
+      address: '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2',
+      member: { name: 'Transfer', type: 'event', inputs: [{ name: 'value', type: 'uint256' }] },
+      wrongInput: { name: 'amount', type: 'uint256' },
+    },
+  }
+
+  function customJson(networkType: keyof typeof cases, inputs: { name: string; type: string }[]) {
+    const { network, address, member } = cases[networkType]
+
+    return JSON.stringify({
+      projectFolder: 'tracked-contract',
+      networkType,
+      defaultNetwork: network,
+      packageManager: 'pnpm',
+      target: 'clickhouse',
+      templates: [
+        {
+          templateId: 'custom',
+          params: {
+            contracts: [
+              {
+                contractName: 'tracked',
+                contractEvents: [{ ...member, inputs }],
+                deployments: [{ address, range: { from: '0' } }],
+              },
+            ],
+          },
+        },
+      ],
+    })
+  }
+
+  function stubContractData(networkType: keyof typeof cases) {
+    const { address, member } = cases[networkType]
+    const spy = vi
+      .spyOn(SqdAbiService.prototype, 'getContractData')
+      .mockResolvedValue([{ contractAddress: address, contractName: 'tracked', contractEvents: [member] }])
+    onTestFinished(() => spy.mockRestore())
+  }
+
+  describe.each(['svm', 'evm'] as const)('%s', (networkType) => {
+    it('accepts a config with the names of the ABI or IDL', async () => {
+      stubContractData(networkType)
+
+      const json = customJson(networkType, cases[networkType].member.inputs)
+
+      await expect(InitHandler.fromJson(json)).resolves.toBeInstanceOf(InitHandler)
+    })
+
+    it('refuses a config with a name that the ABI or IDL does not have', async () => {
+      stubContractData(networkType)
+
+      const json = customJson(networkType, [cases[networkType].wrongInput])
+
+      await expect(InitHandler.fromJson(json)).rejects.toThrow(ContractMismatchError)
+    })
+  })
+})
 
 describeIntegration('InitHandler', () => {
   const PROJECT_NAME = 'my-project'
@@ -190,7 +262,7 @@ describeIntegration('InitHandler', () => {
             CLICKHOUSE_DATABASE: pipes
             CLICKHOUSE_USER: default
             CLICKHOUSE_PASSWORD: password
-          command: ["sh", "-lc", "node dist/index.js"]
+          command: ["sh", "-lc", "exec node dist/index.js"]
           depends_on:
             clickhouse:
               condition: service_healthy
@@ -261,7 +333,7 @@ describeIntegration('InitHandler', () => {
             dockerfile: Dockerfile
           environment:
             DB_CONNECTION_STR: postgresql://postgres:password@postgres:5432/pipes
-          command: ["sh", "-lc", "pnpm run db:generate && pnpm run db:migrate && node dist/index.js"]
+          command: ["sh", "-lc", "pnpm run db:generate && pnpm run db:migrate && exec node dist/index.js"]
           depends_on:
             postgres:
               condition: service_healthy
@@ -368,5 +440,63 @@ describeIntegration('InitHandler', () => {
     expect(thrown).toBeInstanceOf(InitPipelineError)
     expect((thrown as InitPipelineError).stageId).toBe('write-index-ts')
     await expect(exists(projectDir)).resolves.toBe(false)
+  })
+})
+
+describe('InitHandler next steps', () => {
+  const handler = () =>
+    new InitHandler({
+      projectFolder: 'my-project',
+      networkType: 'svm',
+      defaultNetwork: 'solana-mainnet',
+      templates: [],
+      target: 'clickhouse',
+      packageManager: 'pnpm',
+    })
+
+  const typegenFailure = {
+    stageId: 'generate-types',
+    label: 'Generating contract types',
+    error: new TypegenError([
+      {
+        address: '675kPX',
+        command: 'npx --yes @subsquid/solana-typegen@latest src/contracts/ 675kPX',
+        cause: 'no IDL',
+      },
+    ]),
+  }
+
+  it('says the project is ready when every step finished', () => {
+    const message = handler().nextStepsMessage([])
+
+    expect(message).toContain('YOUR PIPES SDK PROJECT IS READY TO GO')
+    expect(message).not.toContain('FIRST')
+  })
+
+  it('does not say the project is ready when typegen failed, and gives the command to run again', () => {
+    const message = handler().nextStepsMessage([typegenFailure])
+
+    expect(message).not.toContain('READY TO GO')
+    expect(message).toContain('YOUR PIPES SDK PROJECT NEEDS ATTENTION')
+    expect(message).toContain('⚠ FIRST — GENERATE CONTRACT TYPES')
+    expect(message).toContain('    npx --yes @subsquid/solana-typegen@latest src/contracts/ 675kPX')
+  })
+
+  it('gives the typegen commands when the step also failed for another reason', () => {
+    const failure = { ...typegenFailure, error: new AggregateError([new Error('boom'), typegenFailure.error], 'both') }
+
+    const message = handler().nextStepsMessage([failure])
+
+    expect(message).toContain('⚠ FIRST — GENERATE CONTRACT TYPES')
+    expect(message).toContain('    npx --yes @subsquid/solana-typegen@latest src/contracts/ 675kPX')
+  })
+
+  it('does not say the project is ready when another step failed', () => {
+    const lint = { stageId: 'lint-project', label: 'Linting project', error: new Error('lint failed') }
+
+    const message = handler().nextStepsMessage([lint])
+
+    expect(message).toContain('YOUR PIPES SDK PROJECT NEEDS ATTENTION')
+    expect(message).not.toContain('GENERATE CONTRACT TYPES')
   })
 })

@@ -5,5 +5,8 @@ packages:
   - docs
 
 onlyBuiltDependencies:
-  - better-sqlite3
   - esbuild
+
+# better-sqlite3 13 ships prebuilt binaries, but pnpm still runs node-gyp for it when its build is allowed
+ignoredBuiltDependencies:
+  - better-sqlite3

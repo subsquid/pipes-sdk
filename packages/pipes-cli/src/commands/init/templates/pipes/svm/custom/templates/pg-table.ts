@@ -3,6 +3,7 @@ import Mustache from 'mustache'
 import { svmToPostgresType } from '~/utils/db-type-map.js'
 
 import { tableToSchemaName } from '../../../../../builders/schema-builder/index.js'
+import { storedInputs } from '../../../../../config/column-names.js'
 import { CustomTemplateParams } from '../template.config.js'
 import { ProgramTable, programTables } from './naming.js'
 
@@ -57,7 +58,7 @@ export function getContractWithDbTypes(tables: ProgramTable[]) {
     event: instruction.name,
     schemaName: tableToSchemaName(table),
     tableName: table,
-    inputs: instruction.inputs.map((i) => ({
+    inputs: storedInputs(instruction.inputs, 'svm', 'postgresql').map((i) => ({
       ...i,
       dbType: svmToPostgresType(i.type),
     })),

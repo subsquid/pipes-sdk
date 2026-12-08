@@ -4,6 +4,7 @@ import { evmToPostgresType } from '~/utils/db-type-map.js'
 
 import { tableToSchemaName } from '../../../../../builders/schema-builder/index.js'
 import { tableName } from '../../../../../builders/target-builder/shared.js'
+import { storedInputs } from '../../../../../config/column-names.js'
 import { type DecoderGrouping } from '../decoder-grouping.js'
 
 export const customContractPgTemplate = `
@@ -63,7 +64,7 @@ export function getContractWithDbTypes(grouping: DecoderGrouping) {
         schemaName: tableToSchemaName(tbl),
         tableName: tbl,
         shared: grouping.shared,
-        inputs: e.inputs.map((i) => ({
+        inputs: storedInputs(e.inputs, 'evm', 'postgresql').map((i) => ({
           ...i,
           dbType: evmToPostgresType(i.type),
         })),

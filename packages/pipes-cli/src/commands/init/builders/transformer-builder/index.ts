@@ -1,6 +1,7 @@
 import Mustache from 'mustache'
 
 import { SqdAbiService } from '~/services/sqd-abi.js'
+import { TypegenError } from '~/services/typegen.js'
 import { Config, NetworkType } from '~/types/init.js'
 import { generateImportStatement, mergeImports, splitImportsAndCode } from '~/utils/merge-imports.js'
 import { ProjectWriter } from '~/utils/project-writer.js'
@@ -12,7 +13,7 @@ import { EvmTransformerBuilder } from './evm-transformer-builder.js'
 import { SvmTransformerBuilder } from './svm-transformer-builder.js'
 
 export class TransformerBuilder<N extends NetworkType> {
-  protected static readonly BASE_IMPORTS = ['import "dotenv/config"']
+  protected static readonly BASE_IMPORTS = ['import "dotenv/config"', 'import { PipelineStoppedError } from "@subsquid/pipes"']
   private transformerBuilder: BaseTransformerBuilder<NetworkType>
 
   constructor(
@@ -37,7 +38,7 @@ export class TransformerBuilder<N extends NetworkType> {
   async runPostSetups() {
     const abiService = new SqdAbiService()
 
-    await Promise.all(
+    const results = await Promise.allSettled(
       this.config.templates.map(async ({ template, params }) => {
         if (template.postSetup) {
           await template.postSetup(params, {
@@ -49,6 +50,11 @@ export class TransformerBuilder<N extends NetworkType> {
         }
       }),
     )
+
+    const errors = results.flatMap((result) => (result.status === 'rejected' ? [result.reason] : []))
+    if (errors.length > 0) {
+      throw postSetupError(errors)
+    }
   }
 
   async render() {
@@ -97,4 +103,23 @@ export class TransformerBuilder<N extends NetworkType> {
     const imports = templates.map(splitImportsAndCode).flatMap(({ imports }) => imports)
     return mergeImports(imports).map(generateImportStatement)
   }
+}
+
+/**
+ * One error for all the failed post-setups. Each custom template entry runs its own typegen,
+ * and the user needs the commands of all of them.
+ */
+function postSetupError(reasons: unknown[]): Error {
+  const typegenFailures = reasons.flatMap((reason) => (reason instanceof TypegenError ? reason.failures : []))
+  const typegen = typegenFailures.length > 0 ? [new TypegenError(typegenFailures)] : []
+  const others = reasons
+    .filter((reason) => !(reason instanceof TypegenError))
+    .map((reason) => (reason instanceof Error ? reason : new Error(String(reason))))
+
+  const errors = [...others, ...typegen]
+  if (errors.length === 1) {
+    return errors[0]!
+  }
+
+  return new AggregateError(errors, errors.map((error) => error.message).join('\n'))
 }

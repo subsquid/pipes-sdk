@@ -1,8 +1,8 @@
 import type { NetworkType, Target } from '~/types/init.js'
 
 const baseDependencies: Record<string, string> = {
-  '@subsquid/pipes': '^1.0.0-beta.10',
-  dotenv: '^16.4.5',
+  '@subsquid/pipes': '^1.0.0-beta.14',
+  dotenv: '^18.0.10',
   zod: '^4.3.4',
 }
 
@@ -10,8 +10,6 @@ const networkDependencies: Record<NetworkType, Record<string, string>> = {
   evm: {
     '@subsquid/evm-codec': '0.3.0',
     '@subsquid/evm-abi': '0.3.1',
-    // contractFactorySqliteStore (dynamic contract tracking) is SQLite-backed
-    'better-sqlite3': '^12.4.5',
   },
   svm: {
     '@subsquid/borsh': '^0.3.0',
@@ -37,19 +35,19 @@ const baseDevDependencies: Record<string, string> = {
 
 const targetDependencies: Record<Target, Record<string, string>> = {
   clickhouse: {
-    '@clickhouse/client': '^1.14.0',
+    '@clickhouse/client': '^1.25.0',
   },
   postgresql: {
-    'drizzle-kit': '^0.30.0',
-    'drizzle-orm': '^0.44.7',
-    pg: '^8.16.3',
+    'drizzle-kit': '^0.31.11',
+    'drizzle-orm': '^0.45.4',
+    pg: '^8.23.1',
   },
 }
 
 export function renderDependencies(
   target: Target,
   networkType: NetworkType,
-  options: { rpcFallback?: boolean } = {},
+  options: { rpcFallback?: boolean; templateDependencies?: Record<string, string> } = {},
 ): {
   dependencies: Record<string, string>
   devDependencies: Record<string, string>
@@ -59,6 +57,7 @@ export function renderDependencies(
     ...networkDependencies[networkType],
     ...targetDependencies[target],
     ...(options.rpcFallback ? rpcFallbackDependencies : {}),
+    ...options.templateDependencies,
   }
   const devDependencies = { ...baseDevDependencies }
 

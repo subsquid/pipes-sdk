@@ -34,6 +34,8 @@ export const uniswapV3SwapsTemplate = defineTemplate({
   paramsSchema: UniswapV3SwapsPipeTemplateParamsSchema,
   defaultParams: defaults,
   copySrc: 'src',
+  // contractFactorySqliteStore keeps the discovered pools in SQLite
+  dependencies: { 'better-sqlite3': '^13.2.0' },
   async prompt(ctx) {
     const factoryAddress = await ctx.text('Uniswap V3 compatible factory address', defaults.factoryAddress)
     const range = await ctx.blockRange('Block range', { contractAddresses: [factoryAddress.trim()] })

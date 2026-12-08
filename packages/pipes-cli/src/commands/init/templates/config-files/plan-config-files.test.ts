@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 
 import type { Config, NetworkType, PackageManager, Target } from '~/types/init.js'
 
+import { erc20TransfersTemplate } from '../pipes/evm/erc20-transfers/template.config.js'
+import { uniswapV3SwapsTemplate } from '../pipes/evm/uniswap-v3-swaps/template.config.js'
 import { planConfigFiles } from './plan-config-files.js'
 
 function makeConfig(overrides: Partial<Config<NetworkType>> = {}): Config<NetworkType> {
@@ -141,6 +143,26 @@ describe('planConfigFiles', () => {
       const composeOn = contentsOf(planConfigFiles(makeConfig({ rpcFallback: true }), 'proj'), 'docker-compose.yml')
       expect(composeOn).toContain('RPC_URL: ${RPC_URL:-}')
       expect(contentsOf(planConfigFiles(makeConfig(), 'proj'), 'docker-compose.yml')).not.toContain('RPC_URL')
+    })
+  })
+
+  describe('template dependencies', () => {
+    const packageJsonOf = (templates: Config<NetworkType>['templates']) => {
+      const specs = planConfigFiles(makeConfig({ target: 'postgresql', templates }), 'proj')
+
+      return JSON.parse(specs.find((s) => s.path === 'package.json')!.contents)
+    }
+
+    it('adds better-sqlite3 for a template that uses the factory store', () => {
+      const pkg = packageJsonOf([{ template: uniswapV3SwapsTemplate, params: uniswapV3SwapsTemplate.defaultParams }])
+
+      expect(pkg.dependencies['better-sqlite3']).toBe('^13.2.0')
+    })
+
+    it('does not add better-sqlite3 for a template without a factory', () => {
+      const pkg = packageJsonOf([{ template: erc20TransfersTemplate, params: erc20TransfersTemplate.defaultParams }])
+
+      expect(pkg.dependencies['better-sqlite3']).toBeUndefined()
     })
   })
 })

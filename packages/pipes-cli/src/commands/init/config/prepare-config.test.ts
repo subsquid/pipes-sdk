@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import type { Config, NetworkType } from '~/types/init.js'
 
 import { getTemplate } from '../templates/registry.js'
+import { checkContractInputs } from './check-contract-inputs.js'
 import { prepareConfig } from './prepare-config.js'
 
 const transferEvent = {
@@ -51,6 +52,75 @@ function configWithContracts(contracts: TestContract[]): Config<NetworkType> {
 function contractsOf(config: Config<NetworkType>): TestContract[] {
   return (config.templates[0]!.params as { contracts: TestContract[] }).contracts
 }
+
+describe('prepareConfig — columns', () => {
+  const paid = (...names: string[]) => ({
+    name: 'Paid',
+    type: 'event',
+    inputs: names.map((name) => ({ name, type: 'uint256' })),
+  })
+
+  function silentWarn() {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    onTestFinished(() => warn.mockRestore())
+
+    return warn
+  }
+
+  it('keeps a decoder for each event signature when a metadata field leaves the table', async () => {
+    silentWarn()
+    const range = { from: '100' }
+    const config = configWithContracts([
+      {
+        contractName: 'Old',
+        contractEvents: [paid('timestamp', 'amount')],
+        deployments: [{ address: '0x1111', range }],
+      },
+      { contractName: 'New', contractEvents: [paid('amount')], deployments: [{ address: '0x2222', range }] },
+    ])
+
+    await prepareConfig(config, { resolveContracts: async () => {} })
+    const { template, params } = config.templates[0]!
+    const artifacts = template.render(params, {
+      network: 'ethereum-mainnet',
+      projectPath: '/tmp/proj',
+      networkType: 'evm',
+    })
+
+    expect(artifacts.decoderIds).toHaveLength(2)
+    expect(artifacts.clickhouseTable).not.toContain('  timestamp UInt256,')
+  })
+
+  it('leaves a metadata-named field to the ABI check', async () => {
+    silentWarn()
+    const config = configWithContracts([
+      { contractName: 'Token', contractEvents: [paid('timestamp', 'amount')], deployments: [{ address: '0x1111' }] },
+    ])
+    const abi = {
+      getContractData: async () => [
+        { contractAddress: '0x1111', contractName: 'Token', contractEvents: [paid('amount')] },
+      ],
+    }
+
+    await prepareConfig(config, { resolveContracts: async () => {} })
+
+    await expect(checkContractInputs(config, abi)).rejects.toThrow('Token.Paid: no parameter "timestamp"')
+  })
+
+  it('refuses fields that the table cannot store', async () => {
+    const config = configWithContracts([
+      {
+        contractName: 'Token',
+        contractEvents: [paid('amountUSD', 'amount_u_s_d')],
+        deployments: [{ address: '0x1111' }],
+      },
+    ])
+
+    await expect(prepareConfig(config, { resolveContracts: async () => {} })).rejects.toThrow(
+      'Token.Paid: the fields "amountUSD", "amount_u_s_d" give the column "amount_u_s_d". Keep one of them.',
+    )
+  })
+})
 
 describe('prepareConfig — pipe id', () => {
   it('mints a pipeId when the config carries none', async () => {

@@ -1,7 +1,7 @@
 {
   "name": "@subsquid/pipes-cli",
   "type": "module",
-  "version": "1.0.0-beta.4",
+  "version": "1.0.0-beta.6",
   "author": "Subsquid Team",
   "repository": {
     "type": "git",
@@ -63,7 +63,7 @@
     "@subsquid/solana-typegen": "^0.9.0",
     "chalk": "^4.1.2",
     "commander": "^14.0.2",
-    "drizzle-orm": "^0.44.7",
+    "drizzle-orm": "^0.45.4",
     "inquirer": "^13.1.0",
     "mustache": "^4.2.0",
     "ora": "9.3.0",

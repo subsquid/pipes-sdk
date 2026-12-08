@@ -4,11 +4,14 @@ import path from 'node:path'
 import chalk from 'chalk'
 import { z } from 'zod'
 
+import { SqdAbiService } from '~/services/sqd-abi.js'
+import { TypegenError } from '~/services/typegen.js'
 import { type Config, type NetworkType, targetTypes } from '~/types/init.js'
 import { deriveProjectName } from '~/utils/project-name.js'
 import { ProjectWriter } from '~/utils/project-writer.js'
 import { createSpinner } from '~/utils/spinner.js'
 
+import { checkContractInputs } from './config/check-contract-inputs.js'
 import { CONFIG_SCHEMA_URL, configJsonSchema, configJsonSchemaRaw } from './config/params.js'
 import { prepareConfig } from './config/prepare-config.js'
 import { PIPE_CONFIG_FILENAME } from './config/serialize-config.js'
@@ -26,7 +29,8 @@ export class InitHandler {
     this.projectWriter = new ProjectWriter(this.config.projectFolder)
   }
 
-  async handle(): Promise<void> {
+  /** Creates the project. Returns the optional steps that failed: with any of them, the project is not ready. */
+  async handle(): Promise<StageFailure[]> {
     const spinner = createSpinner('Setting up new Pipes SDK project...')
     spinner.start()
 
@@ -57,7 +61,9 @@ export class InitHandler {
       spinner.succeed(`${this.config.projectFolder} project initialized successfully`)
     }
 
-    this.nextSteps(failures)
+    console.log(this.nextStepsMessage(failures))
+
+    return failures
   }
 
   private reportFailures(failures: StageFailure[]): void {
@@ -74,9 +80,10 @@ export class InitHandler {
     }
   }
 
-  private nextSteps(failures: StageFailure[] = []): void {
+  nextStepsMessage(failures: StageFailure[] = []): string {
     const sep = `${chalk.green('─'.repeat(64))}`
     const installFailed = failures.some((failure) => failure.stageId === 'install-dependencies')
+    const typegen = failures.flatMap(({ error }) => errorsOf(error)).find((error) => error instanceof TypegenError)
     const configPath = path.join(this.config.projectFolder, PIPE_CONFIG_FILENAME)
 
     const installFirst = installFailed
@@ -86,6 +93,20 @@ export class InitHandler {
 
 `
       : ''
+
+    const typegenCommands = typegen?.failures.map(({ command }) => `    ${chalk.gray.italic(command)}`).join('\n')
+    const typegenFirst = typegen
+      ? `  ${chalk.bold.yellow('⚠ FIRST — GENERATE CONTRACT TYPES')}
+  The project does not compile without them (see the error above). Once you've fixed the cause, run in the project folder:
+${typegenCommands}
+
+`
+      : ''
+
+    const title =
+      failures.length === 0
+        ? chalk.bold.green('🦑 YOUR PIPES SDK PROJECT IS READY TO GO 🦑')
+        : chalk.bold.yellow('🦑 YOUR PIPES SDK PROJECT NEEDS ATTENTION 🦑')
 
     const configNote = `  ${chalk.gray('Config saved to')} ${chalk.cyan(configPath)}${chalk.gray('.')}
   ${chalk.gray('To change the generated code, edit this config and re-run')} ${chalk.gray.italic(`pipes init --config ${configPath}`)}
@@ -103,14 +124,14 @@ export class InitHandler {
     const message = `
   ${sep}
 
-            ${chalk.bold.green('🦑 YOUR PIPES SDK PROJECT IS READY TO GO 🦑')}
+            ${title}
 
   ${sep}
 
   ${chalk.gray.bold("What's next?")}
 
 
-${installFirst}  ${chalk.bold.yellow('⚡ QUICKSTART')}
+${installFirst}${typegenFirst}  ${chalk.bold.yellow('⚡ QUICKSTART')}
 
   1) Enter the project folder
     ${chalk.gray.italic(`cd ${this.config.projectFolder}`)}
@@ -132,18 +153,22 @@ ${installFirst}  ${chalk.bold.yellow('⚡ QUICKSTART')}
 ${configNote}
   ${chalk.gray('Need help? Check our documentation at')} ${chalk.bold.gray.underline('https://docs.sqd.dev/en/sdk/pipes-sdk')}`
 
-    console.log(message)
+    return message
   }
 
   static async fromFile(filePath: string): Promise<InitHandler> {
-    const config = InitHandler.parseConfig(readFileSync(filePath, 'utf8'))
-    await prepareConfig(config)
-    return new InitHandler(config)
+    return InitHandler.fromConfig(InitHandler.parseConfig(readFileSync(filePath, 'utf8')))
   }
 
   static async fromJson(jsonString: string): Promise<InitHandler> {
-    const config = InitHandler.parseConfig(jsonString)
+    return InitHandler.fromConfig(InitHandler.parseConfig(jsonString))
+  }
+
+  // A config file can name events, instructions and arguments that the ABI or IDL does not have. The prompt reads them from the ABI or IDL.
+  private static async fromConfig(config: Config<NetworkType>): Promise<InitHandler> {
     await prepareConfig(config)
+    await checkContractInputs(config, new SqdAbiService())
+
     return new InitHandler(config)
   }
 
@@ -156,4 +181,9 @@ ${configNote}
     const schema = { $schema, $id: CONFIG_SCHEMA_URL, title: 'Subsquid Pipes CLI configuration', ...rest }
     console.log(JSON.stringify(schema, null, 2))
   }
+}
+
+/** A failed step can carry several errors, such as typegen failures together with another error. */
+function errorsOf(error: Error): unknown[] {
+  return error instanceof AggregateError ? error.errors : [error]
 }

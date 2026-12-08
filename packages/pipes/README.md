@@ -55,6 +55,13 @@ async function main() {
 void main()
 ```
 
+For a portal that requires an API key, pass it with the URL. The client sends it in the
+`x-api-key` header:
+
+```ts
+portal: { url: 'https://portal.sqd.dev/datasets/ethereum-mainnet', apiKey: process.env.PORTAL_API_KEY },
+```
+
 To persist instead of printing, replace the loop with `.pipeTo(target)`. See the
 [ClickHouse](https://github.com/subsquid/pipes-sdk/blob/main/docs/examples/evm/04.clickhouse.example.ts)
 and [Drizzle/PostgreSQL](https://github.com/subsquid/pipes-sdk/blob/main/docs/examples/evm/08.drizzle.example.ts)

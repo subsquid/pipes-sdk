@@ -87,7 +87,7 @@ Use the ABI type generator when you need typed events for a contract that is not
 Generated files should live under \`src/contracts/\` so they can be imported in \`src/index.ts\`.
 
 \`\`\`sh
-npx @subsquid/evm-typegen@latest src/contracts \\
+npx @subsquid/evm-typegen@^4 src/contracts \\
   0x000000000004444c5dc75cB358380D2e3dE08A90 \\
   --chain-id 1
 \`\`\`
@@ -158,6 +158,7 @@ Decodes ERC20 transfers, maps them to rows, and writes them to ClickHouse with r
 
 \`\`\`ts
 import { createClient } from '@clickhouse/client'
+import { PipelineStoppedError } from '@subsquid/pipes'
 import { commonAbis, evmEventDecoder, evmPortalStream } from '@subsquid/pipes/evm'
 import { clickhouseTarget } from '@subsquid/pipes/targets/clickhouse'
 
@@ -228,7 +229,14 @@ async function main() {
     )
 }
 
-void main()
+// \`pipeTo\` rejects with PipelineStoppedError (E3001) after a clean stop on SIGINT or SIGTERM.
+void main().catch((error) => {
+  if (error instanceof PipelineStoppedError) {
+    process.exit(0)
+  }
+
+  throw error
+})
 \`\`\`
 
 `

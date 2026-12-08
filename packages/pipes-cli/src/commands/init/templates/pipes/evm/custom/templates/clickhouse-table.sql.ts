@@ -1,9 +1,9 @@
-import { toSnakeCase } from 'drizzle-orm/casing'
 import Mustache from 'mustache'
 
 import { evmToClickhouseType } from '~/utils/db-type-map.js'
 
-import { tableName } from '../../../../../builders/target-builder/shared.js'
+import { clickhouseColumn, tableName } from '../../../../../builders/target-builder/shared.js'
+import { storedInputs } from '../../../../../config/column-names.js'
 import { type DecoderGrouping } from '../decoder-grouping.js'
 
 export const customContractChTemplate = `
@@ -45,9 +45,9 @@ function getContractWithDbTypes(grouping: DecoderGrouping) {
       decoderId: group.decoderId,
       tableName: tableName(grouping, group.contracts[0].contractName, e, group.events),
       shared: grouping.shared,
-      inputs: e.inputs.map((i) => ({
+      inputs: storedInputs(e.inputs, 'evm', 'clickhouse').map((i) => ({
         ...i,
-        name: toSnakeCase(i.name),
+        name: clickhouseColumn(i.name),
         dbType: evmToClickhouseType(i.type),
       })),
     })),

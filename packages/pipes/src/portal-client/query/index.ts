@@ -1,9 +1,8 @@
 import { unexpectedCase } from '@subsquid/util-internal'
 import { ValidationFailure, Validator } from '@subsquid/util-internal-validation'
 
-import { BlockValidationError } from '~/core/errors.js'
-
 import * as bitcoin from './bitcoin.js'
+import { castBlocksWith } from './cast-blocks.js'
 import * as evm from './evm.js'
 import * as hyperliquidFills from './hyperliquid-fills.js'
 import * as solana from './solana.js'
@@ -76,19 +75,22 @@ export function getBlockSchema<Block>(query: Query): Validator<Block, any> {
   return schema
 }
 
-/** Casts raw portal blocks to `schema`, naming the block and the field a value of which does not match it. */
-export function castBlocks<Block>(schema: Validator<Block, any>, blocks: unknown[]): Block[] {
-  return blocks.map((block) => {
-    const result = schema.cast(block)
-    if (result instanceof ValidationFailure) {
-      const number = (block as { header?: { number?: unknown } } | null)?.header?.number
+/**
+ * Casts raw portal blocks to `schema`, naming the block and the field a value of which does not match it.
+ * `ruleHint` names the schema rule that accepts the value, for a stream that has schema rules.
+ */
+export function castBlocks<Block>(
+  schema: Validator<Block, any>,
+  blocks: unknown[],
+  ruleHint?: (failure: ValidationFailure) => { text: string; merge: boolean } | undefined,
+): Block[] {
+  const explain =
+    ruleHint &&
+    ((failure: ValidationFailure) => {
+      const hint = ruleHint(failure)
 
-      throw new BlockValidationError({
-        block: typeof number === 'number' ? number : undefined,
-        failure: result.toString(),
-      })
-    }
+      return { failures: [failure], rule: hint && { ...hint, fields: 1, partial: false } }
+    })
 
-    return result
-  })
+  return castBlocksWith(schema, blocks, explain)
 }

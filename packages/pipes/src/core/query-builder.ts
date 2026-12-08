@@ -40,18 +40,56 @@ export type RangeAnchors = {
   timestamps: Map<number, number>
 }
 
+// The keys of a data request whose values are lists of filters, such as `logs`.
+type RequestFamily<R> = { [K in keyof R]-?: NonNullable<R[K]> extends readonly unknown[] ? K : never }[keyof R]
+
+/**
+ * Every request family of `R`. The key order is the order of the families in the Portal query. The type
+ * requires each family, so the merge, which reads only these keys, drops no filter.
+ */
+export type RequestFamilies<R> = { readonly [K in RequestFamily<R>]: true }
+
 export type QueryTransformerOpts<In, Out, Query extends QueryBuilder<any>> = TransformerArgs<In, Out> & {
   setupQuery?: SetupQueryFn<Query>
 }
 
-export abstract class QueryBuilder<F extends {}, R = any> {
+export abstract class QueryBuilder<F extends {}, R extends object = any> {
   protected fields: F = {} as F
   protected requests: RangeRequest<R, NaturalRange>[] = []
 
   abstract getType(): string
-  abstract mergeDataRequests(...requests: R[]): R
   abstract addFields(fields: F): QueryBuilder<F, R>
   abstract build(opts?: { setupQuery?: SetupQueryFn<any> }): QueryAwareTransformer<any, any, any>
+
+  /**
+   * The query's JSON is the portal-cache key, so a merged request lists the families in this order,
+   * whatever order the requests were added in.
+   */
+  protected abstract readonly requestFamilies: RequestFamilies<R>
+
+  /**
+   * Merges the data requests of overlapping ranges: the lists of each family in `requestFamilies` are
+   * appended, and `includeAllBlocks` is set last when any request sets it.
+   */
+  mergeDataRequests(...requests: R[]): R {
+    const merged: Record<string, unknown> = {}
+
+    for (const family of Object.keys(this.requestFamilies)) {
+      const items = requests.flatMap((request) => (request as Record<string, unknown[] | undefined>)[family] ?? [])
+      if (items.length > 0) {
+        merged[family] = items
+      }
+    }
+
+    const includeAllBlocks = requests.some(
+      (request) => (request as { includeAllBlocks?: boolean }).includeAllBlocks === true,
+    )
+    if (includeAllBlocks) {
+      merged['includeAllBlocks'] = true
+    }
+
+    return merged as R
+  }
 
   /** Returns the registered range requests. */
   getRequests() {
@@ -66,6 +104,23 @@ export abstract class QueryBuilder<F extends {}, R = any> {
   /** Adds a block range (without a data request) to the query. */
   addRange(range: PortalRange): this {
     this.requests.push({ range: parsePortalRange(range) } as any)
+    return this
+  }
+
+  /** Requests every block in `range`, including blocks that no data request matches. */
+  includeAllBlocks(range?: Range): this {
+    this.requests.push({ range: parsePortalRange(range ?? { from: 0 }), request: { includeAllBlocks: true } as R })
+
+    return this
+  }
+
+  /** Adds one filter of the `type` family, scoped to `options.range`. */
+  protected addRequest(type: keyof R, options: RequestOptions<object>): this {
+    this.requests.push({
+      range: parsePortalRange(options.range),
+      request: { [type]: [{ ...options.request }] } as R,
+    })
+
     return this
   }
 
@@ -132,7 +187,7 @@ export abstract class QueryBuilder<F extends {}, R = any> {
       }
     }
 
-    const ranges = mergeRangeRequests(resolvedRequests, this.mergeDataRequests)
+    const ranges = mergeRangeRequests(resolvedRequests, (a, b) => this.mergeDataRequests(a, b))
     const bound = resumeFrom === undefined ? undefined : { from: resumeFrom }
 
     if (!ranges.length) {
@@ -484,14 +539,6 @@ export function rangeDifference(a: Range, b: Range): Range[] {
  */
 export function rangeEnd(range: Range): number {
   return range.to ?? Number.POSITIVE_INFINITY
-}
-
-/**
- * Concatenates two optional arrays of query items. Returns `undefined` when both are empty/absent.
- */
-export function concatQueryLists<T extends object>(a?: T[], b?: T[]): T[] | undefined {
-  let result = [...(a || []), ...(b || [])]
-  return result.length ? result : undefined
 }
 
 /**
