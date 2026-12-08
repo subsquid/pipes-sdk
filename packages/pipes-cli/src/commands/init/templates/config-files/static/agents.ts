@@ -158,6 +158,7 @@ Decodes ERC20 transfers, maps them to rows, and writes them to ClickHouse with r
 
 \`\`\`ts
 import { createClient } from '@clickhouse/client'
+import { PipelineStoppedError } from '@subsquid/pipes'
 import { commonAbis, evmEventDecoder, evmPortalStream } from '@subsquid/pipes/evm'
 import { clickhouseTarget } from '@subsquid/pipes/targets/clickhouse'
 
@@ -228,7 +229,14 @@ async function main() {
     )
 }
 
-void main()
+// \`pipeTo\` rejects with PipelineStoppedError (E3001) after a clean stop on SIGINT or SIGTERM.
+void main().catch((error) => {
+  if (error instanceof PipelineStoppedError) {
+    process.exit(0)
+  }
+
+  throw error
+})
 \`\`\`
 
 `

@@ -34,6 +34,7 @@ describe('SVM Template Builder', () => {
 
     expect(indexerContent).toMatchInlineSnapshot(`
       "import "dotenv/config";
+      import { PipelineStoppedError } from "@subsquid/pipes";
       import { solanaInstructionDecoder, solanaPortalStream } from "@subsquid/pipes/solana";
       import { z } from "zod";
       import path from "node:path";
@@ -110,7 +111,14 @@ describe('SVM Template Builder', () => {
         }))
       }
 
-      void main()
+      void main().catch((error) => {
+        // A stop on SIGINT or SIGTERM is not a failure. Exit now, because an open database pool can keep the process alive.
+        if (error instanceof PipelineStoppedError) {
+          process.exit(0)
+        }
+
+        throw error
+      })
       "
     `)
   })
@@ -129,6 +137,7 @@ describe('SVM Template Builder', () => {
 
     expect(indexerContent).toMatchInlineSnapshot(`
       "import "dotenv/config";
+      import { PipelineStoppedError } from "@subsquid/pipes";
       import { solanaPortalStream, solanaQuery } from "@subsquid/pipes/solana";
       import { z } from "zod";
       import { chunkForInsert, drizzleTarget } from "@subsquid/pipes/targets/drizzle/node-postgres";
@@ -225,7 +234,14 @@ describe('SVM Template Builder', () => {
         }))
       }
 
-      void main()
+      void main().catch((error) => {
+        // A stop on SIGINT or SIGTERM is not a failure. Exit now, because an open database pool can keep the process alive.
+        if (error instanceof PipelineStoppedError) {
+          process.exit(0)
+        }
+
+        throw error
+      })
       "
     `)
   })

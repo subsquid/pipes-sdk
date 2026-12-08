@@ -190,7 +190,7 @@ describeIntegration('InitHandler', () => {
             CLICKHOUSE_DATABASE: pipes
             CLICKHOUSE_USER: default
             CLICKHOUSE_PASSWORD: password
-          command: ["sh", "-lc", "node dist/index.js"]
+          command: ["sh", "-lc", "exec node dist/index.js"]
           depends_on:
             clickhouse:
               condition: service_healthy
@@ -261,7 +261,7 @@ describeIntegration('InitHandler', () => {
             dockerfile: Dockerfile
           environment:
             DB_CONNECTION_STR: postgresql://postgres:password@postgres:5432/pipes
-          command: ["sh", "-lc", "pnpm run db:generate && pnpm run db:migrate && node dist/index.js"]
+          command: ["sh", "-lc", "pnpm run db:generate && pnpm run db:migrate && exec node dist/index.js"]
           depends_on:
             postgres:
               condition: service_healthy
