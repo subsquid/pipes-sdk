@@ -20,6 +20,7 @@ export type ConfigFileSpec = {
 export function planConfigFiles(config: Config<NetworkType>, projectName: string): ConfigFileSpec[] {
   const isPostgres = config.target === 'postgresql'
   const hasRpcFallback = config.rpcFallback === true
+  const hasDataDir = config.templates.some(({ template }) => template.usesDataDir)
   const templateDependencies = Object.assign({}, ...config.templates.map(({ template }) => template.dependencies))
   const { dependencies, devDependencies } = renderDependencies(config.target, config.networkType, {
     rpcFallback: hasRpcFallback,
@@ -62,6 +63,7 @@ export function planConfigFiles(config: Config<NetworkType>, projectName: string
         target: config.target,
         packageManager: config.packageManager,
         hasRpcFallback,
+        hasDataDir,
       }),
     },
     {
@@ -75,6 +77,11 @@ export function planConfigFiles(config: Config<NetworkType>, projectName: string
     },
     { path: 'src/utils/index.ts', contents: renderUtilsTemplate(config) },
   )
+
+  if (hasDataDir) {
+    // The SQLite store does not create its directory, and git does not keep an empty one.
+    specs.push({ path: 'data/.gitkeep', contents: '' })
+  }
 
   return specs
 }
