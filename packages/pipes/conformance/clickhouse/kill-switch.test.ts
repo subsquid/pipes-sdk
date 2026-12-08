@@ -150,13 +150,13 @@ describe('armRequestKillSwitch', () => {
    */
   async function killAt(database: Database, when: RequestKillPoint['when']) {
     const application = `ct-arm-${when}`
-    const client = clickhouseClient({ server: database.server, database: database.name, application })
     const { disarm } = armRequestKillSwitch({
       point: { name: 'insert', request: '^insert transfers$', at: 1, when },
       kill: (evidence) => {
         throw new Killed(evidence)
       },
     })
+    const client = clickhouseClient({ server: database.server, database: database.name, application })
 
     let rejected: unknown
     try {
