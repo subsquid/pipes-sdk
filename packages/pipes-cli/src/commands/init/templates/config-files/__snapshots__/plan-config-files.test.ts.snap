@@ -16,7 +16,7 @@ exports[`planConfigFiles > package.json snapshots per (packageManager, target) >
     "@clickhouse/client": "^1.25.0",
     "@subsquid/evm-abi": "0.3.1",
     "@subsquid/evm-codec": "0.3.0",
-    "@subsquid/pipes": "^1.0.0-beta.13",
+    "@subsquid/pipes": "^1.0.0-beta.14",
     "dotenv": "^18.0.10",
     "zod": "^4.3.4"
   },
@@ -46,7 +46,7 @@ exports[`planConfigFiles > package.json snapshots per (packageManager, target) >
     "@clickhouse/client": "^1.25.0",
     "@subsquid/evm-abi": "0.3.1",
     "@subsquid/evm-codec": "0.3.0",
-    "@subsquid/pipes": "^1.0.0-beta.13",
+    "@subsquid/pipes": "^1.0.0-beta.14",
     "dotenv": "^18.0.10",
     "zod": "^4.3.4"
   },
@@ -78,7 +78,7 @@ exports[`planConfigFiles > package.json snapshots per (packageManager, target) >
   "dependencies": {
     "@subsquid/evm-abi": "0.3.1",
     "@subsquid/evm-codec": "0.3.0",
-    "@subsquid/pipes": "^1.0.0-beta.13",
+    "@subsquid/pipes": "^1.0.0-beta.14",
     "dotenv": "^18.0.10",
     "drizzle-kit": "^0.31.11",
     "drizzle-orm": "^0.45.4",

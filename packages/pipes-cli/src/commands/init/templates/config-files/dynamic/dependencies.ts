@@ -1,7 +1,7 @@
 import type { NetworkType, Target } from '~/types/init.js'
 
 const baseDependencies: Record<string, string> = {
-  '@subsquid/pipes': '^1.0.0-beta.13',
+  '@subsquid/pipes': '^1.0.0-beta.14',
   dotenv: '^18.0.10',
   zod: '^4.3.4',
 }
