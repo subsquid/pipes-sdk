@@ -13,11 +13,11 @@ exports[`planConfigFiles > package.json snapshots per (packageManager, target) >
     "lint": "biome check . --write"
   },
   "dependencies": {
-    "@clickhouse/client": "^1.14.0",
+    "@clickhouse/client": "^1.25.0",
     "@subsquid/evm-abi": "0.3.1",
     "@subsquid/evm-codec": "0.3.0",
     "@subsquid/pipes": "^1.0.0-beta.13",
-    "dotenv": "^16.4.5",
+    "dotenv": "^18.0.10",
     "zod": "^4.3.4"
   },
   "devDependencies": {
@@ -43,11 +43,11 @@ exports[`planConfigFiles > package.json snapshots per (packageManager, target) >
     "lint": "biome check . --write"
   },
   "dependencies": {
-    "@clickhouse/client": "^1.14.0",
+    "@clickhouse/client": "^1.25.0",
     "@subsquid/evm-abi": "0.3.1",
     "@subsquid/evm-codec": "0.3.0",
     "@subsquid/pipes": "^1.0.0-beta.13",
-    "dotenv": "^16.4.5",
+    "dotenv": "^18.0.10",
     "zod": "^4.3.4"
   },
   "devDependencies": {
@@ -79,10 +79,10 @@ exports[`planConfigFiles > package.json snapshots per (packageManager, target) >
     "@subsquid/evm-abi": "0.3.1",
     "@subsquid/evm-codec": "0.3.0",
     "@subsquid/pipes": "^1.0.0-beta.13",
-    "dotenv": "^16.4.5",
-    "drizzle-kit": "^0.30.0",
-    "drizzle-orm": "^0.44.7",
-    "pg": "^8.16.3",
+    "dotenv": "^18.0.10",
+    "drizzle-kit": "^0.31.11",
+    "drizzle-orm": "^0.45.4",
+    "pg": "^8.23.1",
     "zod": "^4.3.4"
   },
   "devDependencies": {

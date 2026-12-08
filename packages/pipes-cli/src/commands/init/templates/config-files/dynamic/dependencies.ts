@@ -2,7 +2,7 @@ import type { NetworkType, Target } from '~/types/init.js'
 
 const baseDependencies: Record<string, string> = {
   '@subsquid/pipes': '^1.0.0-beta.13',
-  dotenv: '^16.4.5',
+  dotenv: '^18.0.10',
   zod: '^4.3.4',
 }
 
@@ -35,12 +35,12 @@ const baseDevDependencies: Record<string, string> = {
 
 const targetDependencies: Record<Target, Record<string, string>> = {
   clickhouse: {
-    '@clickhouse/client': '^1.14.0',
+    '@clickhouse/client': '^1.25.0',
   },
   postgresql: {
-    'drizzle-kit': '^0.30.0',
-    'drizzle-orm': '^0.44.7',
-    pg: '^8.16.3',
+    'drizzle-kit': '^0.31.11',
+    'drizzle-orm': '^0.45.4',
+    pg: '^8.23.1',
   },
 }
 
