@@ -809,6 +809,13 @@ stopped with `E1008`. A stream on `arbitrum-one`, `etherlink-mainnet`, `etherlin
 The new presets are `evmSchemas.arbitrum`, `evmSchemas.etherlink`, `evmSchemas.hedera` and
 `evmSchemas.metis`.
 
+### Clearer default progress log
+
+- A backfill with no batch in the last interval logs `ETA: unknown`. Before, it logged `IN SYNC`.
+- At the chain head, the `IN SYNC` line appears when the pipe gets there, and then once a minute. Before, it appeared on each interval (5 seconds by default).
+- A resumed pipe logs `Resuming indexing from block N`, where `N` is the next block it reads. Before, the line named the last block it had processed.
+- A pipe that reads to the end of its range logs `Indexing complete at block N, the end of the range. This run took 3m 12s`. Before, the last line was the last interval line, often below 100%. A stop on a signal or an error does not log it. To replace the line, pass `progress: { onComplete }`.
+
 ### A pipe does not resume on a factory store that misses blocks
 
 Before, when the factory store was lost or replaced (a deleted SQLite file, a new container) and the
