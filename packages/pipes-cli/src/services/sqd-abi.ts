@@ -1,5 +1,3 @@
-import { execSync } from 'node:child_process'
-
 import { Address, address as toSvmAddress } from '@solana/addresses'
 import { RpcClient } from '@subsquid/rpc-client'
 import { fetchIdl } from '@subsquid/solana-typegen/lib/util/fetch.js'
@@ -7,6 +5,11 @@ import { toCamelCase } from 'drizzle-orm/casing'
 
 import { getEvmChainId, getNetworkFromChainId } from '~/commands/init/config/networks.js'
 import { NetworkType } from '~/types/init.js'
+
+import { runTypegen } from './typegen.js'
+
+/** Typegen writes here, relative to the project folder. The templates import from `./contracts/`. */
+const CONTRACTS_DIR = 'src/contracts/'
 
 export interface ContractMetadata {
   contractAddress: string
@@ -120,16 +123,16 @@ class EvmAbiService extends AbiService {
   private static SERVICE_URL = 'https://cloud.sqd.dev/chains/api/v1/evm/abi'
 
   override generateTypes(projectPath: string, contractAddresses: string[], chainId?: string): void {
-    const outputDir = `${projectPath}/src/contracts/`
+    // Pinned to 4.x: typegen 5 emits a directory per contract against evm-abi 1.x,
+    // while the templates import `./contracts/<address>.js` and the project depends
+    // on evm-abi 0.3.x (the version @subsquid/pipes is built against).
+    const chainOption = chainId ? ` --chain-id ${chainId}` : ''
+    const runs = contractAddresses.map((address) => ({
+      address,
+      command: `npx --yes @subsquid/evm-typegen@^4 ${CONTRACTS_DIR} ${address}${chainOption}`,
+    }))
 
-    for (const address of contractAddresses) {
-      // Pinned to 4.x: typegen 5 emits a directory per contract against evm-abi 1.x,
-      // while the templates import `./contracts/<address>.js` and the project depends
-      // on evm-abi 0.3.x (the version @subsquid/pipes is built against).
-      const cmd = `npx --yes @subsquid/evm-typegen@^4 ${outputDir} ${address} ${chainId ? `--chain-id ${chainId}` : ''}`
-
-      execSync(cmd, { stdio: 'ignore' })
-    }
+    runTypegen(projectPath, runs)
   }
 
   private static ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
@@ -267,13 +270,12 @@ class SvmAbiService extends AbiService {
   private static SERVICE_URL = 'https://api.mainnet-beta.solana.com'
 
   override generateTypes(projectPath: string, contractAddresses: string[]): void {
-    const outputDir = `${projectPath}/src/contracts/`
+    const runs = contractAddresses.map((address) => ({
+      address,
+      command: `npx --yes @subsquid/solana-typegen@latest ${CONTRACTS_DIR} ${address}`,
+    }))
 
-    for (const address of contractAddresses) {
-      execSync(`npx --yes @subsquid/solana-typegen@latest ${outputDir} ${address}`, {
-        stdio: 'ignore',
-      })
-    }
+    runTypegen(projectPath, runs)
   }
 
   override getContractData(contractAddresses: string[]): Promise<ContractMetadata[]> {

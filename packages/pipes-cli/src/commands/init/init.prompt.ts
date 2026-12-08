@@ -11,14 +11,16 @@ import { templatePromptLoop } from './config/template-prompt-loop.js'
 import { validateProjectFolder } from './config/validate-project-folder.js'
 import { validateRpcUrl } from './config/validate-rpc-url.js'
 import { InitHandler } from './init.handler.js'
+import type { StageFailure } from './pipeline/index.js'
 
 export class InitPrompt {
-  async run() {
+  async run(): Promise<StageFailure[]> {
     try {
       const { config, rpcUrl } = await this.promptConfig()
       await prepareConfig(config)
       const handler = new InitHandler(config, { rpcUrl })
-      await handler.handle()
+
+      return await handler.handle()
     } catch (error) {
       if (error instanceof Error) {
         throw error

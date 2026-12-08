@@ -5,6 +5,8 @@ import { promisify } from 'util'
 
 import { TemplateFileNotFoundError, UnexpectedTemplateFileError } from '~/commands/init/init.errors.js'
 
+import { COMMAND_MAX_BUFFER, commandOutput } from './command-output.js'
+
 const execAsync = promisify(exec)
 
 export class ProjectWriter {
@@ -52,19 +54,14 @@ export class ProjectWriter {
     try {
       return await execAsync(command, {
         cwd: this.projectAbsolutePath,
-        // Installs can print more than the default 1 MB; don't fail on buffer size.
-        maxBuffer: 64 * 1024 * 1024,
+        maxBuffer: COMMAND_MAX_BUFFER,
       })
     } catch (error) {
-      // exec puts the child's output on the error object, not in its message —
-      // and package managers often write the real reason to stdout. Surface it
+      // Package managers often write the real reason to stdout. Surface it
       // so "Command failed" isn't the whole story.
-      const err = error as { stdout?: string; stderr?: string; message?: string }
-      const output = [err.stderr, err.stdout]
-        .map((chunk) => (chunk ?? '').toString().trim())
-        .filter(Boolean)
-        .join('\n')
-      const detail = output || err.message || 'unknown error'
+      const { stdout, stderr } = commandOutput(error)
+      const output = [stderr, stdout].filter(Boolean).join('\n')
+      const detail = output || (error as { message?: string }).message || 'unknown error'
 
       throw new Error(`\`${command}\` failed:\n${detail}`, { cause: error })
     }

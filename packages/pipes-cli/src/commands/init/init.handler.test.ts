@@ -4,6 +4,7 @@ import path from 'node:path'
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
+import { TypegenError } from '~/services/typegen.js'
 import { Config } from '~/types/init.js'
 
 import { InitHandler } from './init.handler.js'
@@ -368,5 +369,63 @@ describeIntegration('InitHandler', () => {
     expect(thrown).toBeInstanceOf(InitPipelineError)
     expect((thrown as InitPipelineError).stageId).toBe('write-index-ts')
     await expect(exists(projectDir)).resolves.toBe(false)
+  })
+})
+
+describe('InitHandler next steps', () => {
+  const handler = () =>
+    new InitHandler({
+      projectFolder: 'my-project',
+      networkType: 'svm',
+      defaultNetwork: 'solana-mainnet',
+      templates: [],
+      target: 'clickhouse',
+      packageManager: 'pnpm',
+    })
+
+  const typegenFailure = {
+    stageId: 'generate-types',
+    label: 'Generating contract types',
+    error: new TypegenError([
+      {
+        address: '675kPX',
+        command: 'npx --yes @subsquid/solana-typegen@latest src/contracts/ 675kPX',
+        cause: 'no IDL',
+      },
+    ]),
+  }
+
+  it('says the project is ready when every step finished', () => {
+    const message = handler().nextStepsMessage([])
+
+    expect(message).toContain('YOUR PIPES SDK PROJECT IS READY TO GO')
+    expect(message).not.toContain('FIRST')
+  })
+
+  it('does not say the project is ready when typegen failed, and gives the command to run again', () => {
+    const message = handler().nextStepsMessage([typegenFailure])
+
+    expect(message).not.toContain('READY TO GO')
+    expect(message).toContain('YOUR PIPES SDK PROJECT NEEDS ATTENTION')
+    expect(message).toContain('⚠ FIRST — GENERATE CONTRACT TYPES')
+    expect(message).toContain('    npx --yes @subsquid/solana-typegen@latest src/contracts/ 675kPX')
+  })
+
+  it('gives the typegen commands when the step also failed for another reason', () => {
+    const failure = { ...typegenFailure, error: new AggregateError([new Error('boom'), typegenFailure.error], 'both') }
+
+    const message = handler().nextStepsMessage([failure])
+
+    expect(message).toContain('⚠ FIRST — GENERATE CONTRACT TYPES')
+    expect(message).toContain('    npx --yes @subsquid/solana-typegen@latest src/contracts/ 675kPX')
+  })
+
+  it('does not say the project is ready when another step failed', () => {
+    const lint = { stageId: 'lint-project', label: 'Linting project', error: new Error('lint failed') }
+
+    const message = handler().nextStepsMessage([lint])
+
+    expect(message).toContain('YOUR PIPES SDK PROJECT NEEDS ATTENTION')
+    expect(message).not.toContain('GENERATE CONTRACT TYPES')
   })
 })
