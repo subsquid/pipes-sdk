@@ -5,6 +5,14 @@ import { getEventSuffix } from '~/utils/event-signature.js'
 
 import type { DecoderGrouping } from '../../templates/pipes/evm/custom/decoder-grouping.js'
 
+/**
+ * The ClickHouse column of a decoded field. It must give the same name as `toSnakeCaseKeys`
+ * in the generated utils, because that function writes the rows, and ClickHouse skips a field with no column.
+ */
+export function clickhouseColumn(name: string): string {
+  return name.replace(/[A-Z]/g, (m) => `_${m.toLowerCase()}`)
+}
+
 export function tableName(
   grouping: DecoderGrouping,
   contractName: string,

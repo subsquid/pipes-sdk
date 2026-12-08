@@ -4,6 +4,8 @@ import { generatePipeId } from '~/utils/random-id.js'
 import { oldestRange } from '~/utils/range.js'
 import { resolveDuplicateContractNames as realResolver } from '~/utils/resolve-duplicate-contracts.js'
 
+import { prepareColumns } from './column-names.js'
+
 type RawAbiEventShape = { name: string; type: string; inputs: Array<{ name: string; type: string }> }
 type RangeShape = { from: string; to?: string }
 type DeploymentShape = { address: string; range?: RangeShape }
@@ -51,6 +53,8 @@ export async function prepareConfig(config: Config<NetworkType>, options: Prepar
       mergeDuplicateDeployments(deployments, normalize)
     }
   }
+
+  prepareColumns(config)
 }
 
 /** Same address listed twice within one contract: keep the first, widen to the oldest range. */

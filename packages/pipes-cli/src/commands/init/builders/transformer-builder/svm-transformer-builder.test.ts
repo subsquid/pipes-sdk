@@ -152,6 +152,8 @@ describe('SVM Template Builder', () => {
         blockNumber: number
         blockHash: string
         blockTime: number
+        transactionIndex: number
+        account: string
         tokenAddress: string
         owner: string
         amount: number
@@ -165,50 +167,44 @@ describe('SVM Template Builder', () => {
             timestamp: true,
           },
           tokenBalance: {
-            preDecimals: true,
-            preAmount: true,
-            postAmount: true,
+            transactionIndex: true,
+            account: true,
+            preMint: true,
+            postMint: true,
+            postDecimals: true,
             preOwner: true,
             postOwner: true,
-            preMint: true,
+            postAmount: true,
           },
         })
         .addTokenBalanceRequest({
           range: { from: '372,195,730' },
           request: {
             // You can filter in that way. it is much faster, but the query has a limit of 5000 addresses
-            // preMint: ['tokenProgramId']
+            // postMint: ['tokenMintAddress']
           },
         })
         .build()
         .pipe((data) =>
           data.flatMap((block) =>
-            block.tokenBalances.flatMap((balance) => {
-              const balances: TokenBalance[] = []
+            block.tokenBalances.map((balance): TokenBalance => {
+              // A new account has only post fields. A closed account has only pre fields, and its balance is 0.
+              const closed = balance.postMint == null
+              const tokenAddress = closed ? balance.preMint : balance.postMint
+              const owner = closed ? balance.preOwner : balance.postOwner
+              const amount = balance.postAmount ?? 0n
+              const decimals = balance.postDecimals ?? 0
 
-              const tokenAddress = balance.preMint
-
-              if (!tokenAddress) return balances
-
-              balances.push({
+              return {
                 blockNumber: block.header.number,
                 blockHash: block.header.hash,
                 blockTime: block.header.timestamp,
-                tokenAddress: tokenAddress.toString(),
-                owner: balance.preOwner?.toString() ?? '',
-                amount: Number(balance.preAmount) / 10 ** Number(balance.preDecimals),
-              })
-
-              balances.push({
-                blockNumber: block.header.number,
-                blockHash: block.header.hash,
-                blockTime: block.header.timestamp,
-                tokenAddress: tokenAddress.toString(),
-                owner: balance.postOwner?.toString() ?? '',
-                amount: Number(balance.postAmount) / 10 ** Number(balance.preDecimals),
-              })
-
-              return balances.filter((balance): balance is TokenBalance => balance.owner !== '')
+                transactionIndex: balance.transactionIndex,
+                account: balance.account.toString(),
+                tokenAddress: tokenAddress?.toString() ?? '',
+                owner: owner?.toString() ?? '',
+                amount: Number(amount) / 10 ** decimals,
+              }
             }),
           ),
         )

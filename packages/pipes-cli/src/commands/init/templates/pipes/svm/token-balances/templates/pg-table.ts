@@ -6,13 +6,15 @@ export const tokenBalancesTable = pgTable(
     blockNumber: integer().notNull(),
     blockHash: varchar({ length: 88 }).notNull(),
     blockTime: bigint({ mode: 'number' }).notNull(),
+    transactionIndex: integer().notNull(),
+    account: varchar({ length: 44 }).notNull(),
     tokenAddress: varchar({ length: 44 }).notNull(),
     owner: varchar({ length: 44 }).notNull(),
     amount: numeric().notNull(),
   },
   (table) => [
     primaryKey({
-      columns: [table.blockNumber, table.tokenAddress, table.owner],
+      columns: [table.blockNumber, table.transactionIndex, table.account],
     }),
   ],
 )

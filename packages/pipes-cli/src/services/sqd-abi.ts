@@ -203,7 +203,7 @@ class EvmAbiService extends AbiService {
       const metadata: ContractMetadata = {
         contractAddress: address,
         contractName: contractData.ContractName,
-        contractEvents: this.parseEvents(JSON.parse(contractData.ABI)),
+        contractEvents: parseEvents(JSON.parse(contractData.ABI)),
       }
 
       const implementation = contractData.Implementation?.trim()
@@ -252,17 +252,6 @@ class EvmAbiService extends AbiService {
 
   private isContractVerified(abiRes: string) {
     return !abiRes.includes('Contract source code not verified')
-  }
-
-  private parseEvents(abi: RawAbi): RawAbiEvent[] {
-    return abi
-      .filter((item): item is RawAbiEvent => item.type === 'event')
-      .map((item) => ({
-        ...item,
-        inputs: item.inputs.map((input) => ({
-          ...input,
-        })),
-      }))
   }
 }
 
@@ -313,6 +302,20 @@ class SvmAbiService extends AbiService {
     const client = new RpcClient({ url: SvmAbiService.SERVICE_URL })
     return await fetchIdl(client, address)
   }
+}
+
+/** The events of an ABI, as evm-typegen decodes them. */
+export function parseEvents(abi: RawAbi): RawAbiEvent[] {
+  return abi
+    .filter((item): item is RawAbiEvent => item.type === 'event')
+    .map((item) => ({
+      ...item,
+      // evm-typegen decodes an unnamed input as `_<index>`, so the columns must use that name.
+      inputs: item.inputs.map((input, index) => ({
+        ...input,
+        name: input.name || `_${index}`,
+      })),
+    }))
 }
 
 export class ContractCodeNotVerifiedError extends Error {

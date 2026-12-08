@@ -4,12 +4,14 @@ import path from 'node:path'
 import chalk from 'chalk'
 import { z } from 'zod'
 
+import { SqdAbiService } from '~/services/sqd-abi.js'
 import { TypegenError } from '~/services/typegen.js'
 import { type Config, type NetworkType, targetTypes } from '~/types/init.js'
 import { deriveProjectName } from '~/utils/project-name.js'
 import { ProjectWriter } from '~/utils/project-writer.js'
 import { createSpinner } from '~/utils/spinner.js'
 
+import { checkContractInputs } from './config/check-contract-inputs.js'
 import { CONFIG_SCHEMA_URL, configJsonSchema, configJsonSchemaRaw } from './config/params.js'
 import { prepareConfig } from './config/prepare-config.js'
 import { PIPE_CONFIG_FILENAME } from './config/serialize-config.js'
@@ -155,14 +157,18 @@ ${configNote}
   }
 
   static async fromFile(filePath: string): Promise<InitHandler> {
-    const config = InitHandler.parseConfig(readFileSync(filePath, 'utf8'))
-    await prepareConfig(config)
-    return new InitHandler(config)
+    return InitHandler.fromConfig(InitHandler.parseConfig(readFileSync(filePath, 'utf8')))
   }
 
   static async fromJson(jsonString: string): Promise<InitHandler> {
-    const config = InitHandler.parseConfig(jsonString)
+    return InitHandler.fromConfig(InitHandler.parseConfig(jsonString))
+  }
+
+  // A config file can name events, instructions and arguments that the ABI or IDL does not have. The prompt reads them from the ABI or IDL.
+  private static async fromConfig(config: Config<NetworkType>): Promise<InitHandler> {
     await prepareConfig(config)
+    await checkContractInputs(config, new SqdAbiService())
+
     return new InitHandler(config)
   }
 
