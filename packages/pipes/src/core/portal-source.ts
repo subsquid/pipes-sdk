@@ -25,7 +25,7 @@ import { formatBlock, formatDuration } from './formatters.js'
 import { LogLevel, Logger, defaultLogger, formatWarning, pipeLogger } from './logger.js'
 import { Metrics, MetricsServer, noopMetricsServer } from './metrics-server.js'
 import { Profiler, Span, SpanHooks } from './profiling.js'
-import { ProgressEvent, StartEvent } from './progress-tracker.js'
+import { ProgressEvent, ProgressTrackerOptions } from './progress-tracker.js'
 import { QueryBuilder, type Range, type RangeAnchors, hashQuery } from './query-builder.js'
 import { PipeToOptions, resolveShutdown, withShutdown } from './shutdown.js'
 import { ReadOptions, Target, TargetState } from './target.js'
@@ -209,11 +209,7 @@ export type PortalStreamOptions<Query> = {
   cache?: PortalCache
   transformers?: Transformer<any, any>[]
   metrics?: MetricsServer
-  progress?: {
-    interval?: number
-    onStart?: (data: StartEvent) => void
-    onProgress?: (progress: ProgressEvent) => void
-  }
+  progress?: ProgressTrackerOptions
 }
 
 export class PortalStream<Q extends QueryBuilder<any>, T = any> {
@@ -661,15 +657,24 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
     this.#started = false
 
     const profiler = Span.root('stop', this.#options.profiler).addLabels('core')
-
     const span = profiler.start({ name: 'transformers', labels: 'core' })
-    const ctx = this.context(span)
-    await Promise.all(this.#transformers.map((t) => t.stop(ctx)))
-    span.end()
 
-    profiler.end()
+    // A stop hook that throws must not keep the metrics server open.
+    try {
+      const ctx = this.context(span)
+      await Promise.all(this.#transformers.map((t) => t.stop(ctx)))
+    } finally {
+      span.end()
+      profiler.end()
 
-    await this.#metricServer.stop()
+      await this.#metricServer.stop()
+    }
+  }
+
+  /** Runs the `complete` hooks. Call it only after `stop`, when the range is complete. */
+  private async complete() {
+    const ctx = { logger: this.#logger }
+    await Promise.all(this.#transformers.map((t) => t.complete(ctx)))
   }
 
   /**
@@ -686,7 +691,7 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
     return withShutdown(shutdown, this.#logger, (stop) => this.writeTo(target, stop))
   }
 
-  private writeTo(target: Target<T>, stop?: AbortSignal) {
+  private async writeTo(target: Target<T>, stop?: AbortSignal) {
     const self = this
 
     // Decided before write(), so the flag handed to the target is the stream it will actually read.
@@ -697,7 +702,9 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
 
     const finalized = this.#portal.finalized || forceFinalized
 
-    return target.write({
+    let readToEnd = false
+
+    await target.write({
       id: this.#id,
       finalized,
       logger: this.#logger,
@@ -707,11 +714,19 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
         // A fork resumes the run, it does not restart the lifecycle (WP-30).
         try {
           yield* self.readAcrossForks(target, state, { ...options, finalized, signal: stop })
+
+          // A stop on a signal also ends the read, but the range is not complete.
+          readToEnd = !stop?.aborted
         } finally {
           await self.stop()
         }
       },
     })
+
+    // The target can write after its read loop ends, so the range is complete only when `write` resolves.
+    if (readToEnd && !stop?.aborted) {
+      await this.complete()
+    }
   }
 
   /**
@@ -798,5 +813,8 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
     } finally {
       await this.stop()
     }
+
+    // A `break` or an error does not get here.
+    await this.complete()
   }
 }

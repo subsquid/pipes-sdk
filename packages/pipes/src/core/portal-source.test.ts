@@ -10,6 +10,7 @@ import { TransformerArgs, createTransformer } from '~/core/transformer.js'
 import type { BlockCursor } from '~/core/types.js'
 import { evmPortalStream, evmQuery } from '~/evm/index.js'
 import { PortalBlockStreamOptions, PortalClient, PortalClientOptions, Query } from '~/portal-client/index.js'
+import { mockBlock } from '~/testing/evm/index.js'
 import {
   MockChainPortal,
   MockPortal,
@@ -662,6 +663,30 @@ describe('stop lifecycle', () => {
     await expect(readAll(stream)).rejects.toThrow('start failed')
 
     expect(stopSpy).toHaveBeenCalledTimes(1)
+  })
+
+  withPortal('stops the metrics server when a transformer stop hook fails', async ({ portal: serve }) => {
+    const portal = await serve({ blocks: [mockBlock({ number: 1 })] })
+    const metrics = { ...mockMetricsServer().server, stop: vi.fn(async () => {}) }
+
+    const stream = evmPortalStream({
+      id: 'test',
+      portal: portal.url,
+      logger: 'silent',
+      metrics,
+      outputs: blockDecoder({ from: 1, to: 1 }),
+    }).pipe(
+      createTransformer({
+        profiler: { name: 'boom' },
+        transform: (data) => data,
+        stop: () => {
+          throw new Error('stop failed')
+        },
+      }),
+    )
+
+    await expect(readAll(stream)).rejects.toThrow('stop failed')
+    expect(metrics.stop).toHaveBeenCalledOnce()
   })
 
   withPortal('runs the start and stop hooks once across a fork', async ({ portal: serve }) => {

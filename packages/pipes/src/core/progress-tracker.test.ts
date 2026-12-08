@@ -1,10 +1,22 @@
-import { describe, expect, it } from 'vitest'
+import { test as base, describe, expect, it, vi } from 'vitest'
 
 import { evmQuery } from '~/evm/evm-query-builder.js'
 import { evmPortalStream } from '~/evm/index.js'
+import { mockBlock } from '~/testing/evm/index.js'
 import { mockMetricsServer, readAll } from '~/testing/index.js'
 import { withPortal } from '~/testing/portal-fixture.js'
 import { StubPortalClient, stubBatch } from '~/testing/stub-portal.js'
+
+import { PipelineStoppedError } from './errors.js'
+import type { Logger } from './logger.js'
+import {
+  type CompleteEvent,
+  type ProgressEvent,
+  defaultOnComplete,
+  defaultOnStart,
+  defaultProgressLog,
+} from './progress-tracker.js'
+import { createTarget } from './target.js'
 
 function blockOutputs(range: { from: number; to?: number }) {
   return evmQuery()
@@ -207,5 +219,279 @@ describe('Pipeline metrics', () => {
     const statuses = metrics.counter('sqd_portal_requests_total').calls.map((call) => call.labels?.['status'])
     expect(statuses).toEqual(['204', '200', '204'])
     expect(metrics.gauge('sqd_processed_block').lastValue).toBe(1)
+  })
+})
+
+function spyLogger() {
+  const info = vi.fn()
+
+  return { logger: { info } as unknown as Logger, info }
+}
+
+function progressAt({ current, to, perSecond }: { current: number; to: number; perSecond: number }) {
+  const remaining = to - current
+  const requests = { count: 0, percent: 0 }
+
+  return {
+    state: {
+      from: 0,
+      to,
+      current,
+      percent: (current / to) * 100,
+      etaSeconds: perSecond > 0 ? remaining / perSecond : 0,
+    },
+    intervalStats: {
+      requests: { total: { count: 0 }, successful: requests, rateLimited: requests, failed: requests },
+      processedBlocks: { count: 0, perSecond },
+      bytesDownloaded: { count: 0, perSecond: 0 },
+    },
+  } satisfies ProgressEvent['progress']
+}
+
+function messagesOf(info: ReturnType<typeof vi.fn>): string[] {
+  return info.mock.calls.map(([entry]) => (typeof entry === 'string' ? entry : entry.message))
+}
+
+describe('default progress log', () => {
+  it('names the next block on a resume', () => {
+    const { logger, info } = spyLogger()
+
+    defaultOnStart({ state: { initial: 0, current: { number: 12_394_835, hash: '0x1' } }, logger })
+
+    expect(messagesOf(info)).toEqual(['Resuming indexing from block 12,394,836'])
+  })
+
+  it('names the first block on a fresh start', () => {
+    const { logger, info } = spyLogger()
+
+    defaultOnStart({ state: { initial: 12_369_621 }, logger })
+
+    expect(messagesOf(info)).toEqual(['Start indexing from block 12,369,621'])
+  })
+
+  it('gives no ETA, not "in sync", when no batch arrived during a backfill', () => {
+    const { logger, info } = spyLogger()
+    const log = defaultProgressLog()
+
+    log({ progress: progressAt({ current: 2_163, to: 10_000, perSecond: 0 }), logger })
+
+    expect(messagesOf(info)).toEqual(['2,163 / 10,000 (21.63%), ETA: unknown'])
+  })
+
+  it('logs the head once a minute, not on each interval', () => {
+    const { logger, info } = spyLogger()
+    let now = 0
+    const log = defaultProgressLog(() => now)
+    const head = progressAt({ current: 10_000, to: 10_000, perSecond: 0 })
+
+    for (const at of [0, 5_000, 55_000, 60_000, 65_000]) {
+      now = at
+      log({ progress: head, logger })
+    }
+
+    expect(messagesOf(info)).toEqual(['10,000 / 10,000 (100%), IN SYNC', '10,000 / 10,000 (100%), IN SYNC'])
+  })
+
+  it('logs the head again at once after the pipe falls behind', () => {
+    const { logger, info } = spyLogger()
+    const log = defaultProgressLog(() => 0)
+
+    log({ progress: progressAt({ current: 10_000, to: 10_000, perSecond: 0 }), logger })
+    log({ progress: progressAt({ current: 10_000, to: 20_000, perSecond: 100 }), logger })
+    log({ progress: progressAt({ current: 20_000, to: 20_000, perSecond: 0 }), logger })
+
+    expect(messagesOf(info)).toEqual([
+      '10,000 / 10,000 (100%), IN SYNC',
+      '10,000 / 20,000 (50%), ETA: 1m 40s',
+      '20,000 / 20,000 (100%), IN SYNC',
+    ])
+  })
+})
+
+describe('default end log', () => {
+  it('names the last block and the time of the run', () => {
+    const { logger, info } = spyLogger()
+
+    defaultOnComplete({ state: { current: 22_000_000, elapsedMs: 192_000 }, logger })
+
+    expect(messagesOf(info)).toEqual([
+      'Indexing complete at block 22,000,000, the end of the range. This run took 3m 12s',
+    ])
+  })
+
+  it('names no block when the pipe processed none', () => {
+    const { logger, info } = spyLogger()
+
+    defaultOnComplete({ state: { elapsedMs: 0 }, logger })
+
+    expect(messagesOf(info)).toEqual(['Indexing complete, the end of the range. This run took 0s'])
+  })
+})
+
+describe('end of the range', () => {
+  const chainOf = (count: number) => Array.from({ length: count }, (_, i) => mockBlock({ number: i + 1 }))
+
+  /** `maxBytes: 1` hands each response over as its own batch. */
+  function streamTo(url: string, to: number, onComplete: (event: CompleteEvent) => void) {
+    return evmPortalStream({
+      id: 'complete',
+      portal: { url, maxBytes: 1 },
+      logger: 'silent',
+      outputs: blockOutputs({ from: 1, to }),
+      progress: { onComplete },
+    })
+  }
+
+  function targetOf(onBatch: (block: number) => unknown) {
+    return createTarget<any>({
+      write: async ({ read }) => {
+        for await (const { ctx } of read()) {
+          await onBatch(ctx.stream.state.current.number)
+        }
+      },
+    })
+  }
+
+  withPortal('reports the last block once, when pipeTo reads the whole range', async ({ portal }) => {
+    const chain = await portal({ blocks: chainOf(3), blocksPerResponse: 1 })
+    const onComplete = vi.fn()
+
+    await streamTo(chain.url, 3, onComplete).pipeTo(targetOf(() => {}))
+
+    expect(onComplete).toHaveBeenCalledOnce()
+    expect(onComplete.mock.calls[0][0].state.current).toBe(3)
+  })
+
+  withPortal('does not report it after a stop on a signal', async ({ portal }) => {
+    const chain = await portal({ blocks: chainOf(3), blocksPerResponse: 1 })
+    const onComplete = vi.fn()
+
+    const target = targetOf((block) => {
+      if (block === 1) {
+        process.emit('SIGTERM', 'SIGTERM')
+      }
+    })
+    const run = streamTo(chain.url, 3, onComplete).pipeTo(target, { shutdown: { timeout: '1s' } })
+
+    await expect(run).rejects.toBeInstanceOf(PipelineStoppedError)
+    expect(onComplete).not.toHaveBeenCalled()
+  })
+
+  withPortal('does not report it when the target fails on the last block', async ({ portal }) => {
+    const chain = await portal({ blocks: chainOf(3), blocksPerResponse: 1 })
+    const onComplete = vi.fn()
+
+    const target = targetOf((block) => {
+      if (block === 3) {
+        throw new Error('insert failed')
+      }
+    })
+
+    await expect(streamTo(chain.url, 3, onComplete).pipeTo(target)).rejects.toThrow('insert failed')
+    expect(onComplete).not.toHaveBeenCalled()
+  })
+
+  withPortal('does not report it when the target fails after its read loop', async ({ portal }) => {
+    const chain = await portal({ blocks: chainOf(3), blocksPerResponse: 1 })
+    const onComplete = vi.fn()
+
+    // A target such as Parquet saves its last output after the read loop ends.
+    const target = createTarget<any>({
+      write: async ({ read }) => {
+        for await (const _batch of read()) {
+          // consume
+        }
+
+        throw new Error('final checkpoint failed')
+      },
+    })
+
+    await expect(streamTo(chain.url, 3, onComplete).pipeTo(target)).rejects.toThrow('final checkpoint failed')
+    expect(onComplete).not.toHaveBeenCalled()
+  })
+
+  withPortal('reports the cursor of the start when a second run has no block to read', async ({ portal }) => {
+    const blocks = chainOf(3)
+    const chain = await portal({ blocks, blocksPerResponse: 1 })
+    const onComplete = vi.fn()
+    const stream = streamTo(chain.url, 3, onComplete)
+
+    const stopAtFirst = targetOf((block) => {
+      if (block === 1) {
+        process.emit('SIGTERM', 'SIGTERM')
+      }
+    })
+    await expect(stream.pipeTo(stopAtFirst, { shutdown: { timeout: '1s' } })).rejects.toBeInstanceOf(
+      PipelineStoppedError,
+    )
+
+    const resumeAtEnd = createTarget<any>({
+      write: async ({ read }) => {
+        for await (const _batch of read({ latest: { number: 3, hash: blocks[2].header.hash }, finalized: null })) {
+          // consume
+        }
+      },
+    })
+    await stream.pipeTo(resumeAtEnd)
+
+    expect(onComplete).toHaveBeenCalledOnce()
+    expect(onComplete.mock.calls[0][0].state.current).toBe(3)
+  })
+
+  withPortal('reports it for a loop that reads the whole range, not for a loop that breaks', async ({ portal }) => {
+    const chain = await portal({ blocks: chainOf(3), blocksPerResponse: 1 })
+    const whole = vi.fn()
+    const broken = vi.fn()
+
+    await readAll(streamTo(chain.url, 3, whole))
+    for await (const _batch of streamTo(chain.url, 3, broken)) {
+      break
+    }
+
+    expect(whole).toHaveBeenCalledOnce()
+    expect(broken).not.toHaveBeenCalled()
+  })
+})
+
+describe('interval log during a stall', () => {
+  /** A fake `Date` only: the interval timer stays real, so the log runs while the test waits. */
+  const withFakeDate = base.extend<{ clock: void }>({
+    clock: [
+      async ({}, use) => {
+        vi.useFakeTimers({ toFake: ['Date'] })
+        await use()
+        vi.useRealTimers()
+      },
+      { auto: true },
+    ],
+  })
+
+  withFakeDate('drops the old rate when no batch arrives for longer than 10 seconds', async () => {
+    const head = { latest: { number: 1_000, hash: '0x1000' } }
+    const portal = new StubPortalClient(async function* () {
+      yield stubBatch([1, 2, 3, 4, 5], head)
+      vi.setSystemTime(Date.now() + 1_000)
+      yield stubBatch([6, 7, 8, 9, 10], head)
+    })
+    const onProgress = vi.fn()
+
+    const stream = evmPortalStream({
+      id: 'stall',
+      portal,
+      logger: 'silent',
+      outputs: blockOutputs({ from: 1, to: 1_000 }),
+      progress: { interval: 5, onProgress },
+    })
+    const batches = stream[Symbol.asyncIterator]()
+    await batches.next()
+    await batches.next()
+
+    vi.setSystemTime(Date.now() + 11_000)
+    onProgress.mockClear()
+    await vi.waitFor(() => expect(onProgress).toHaveBeenCalled())
+    await batches.return?.()
+
+    const [{ progress }] = onProgress.mock.calls[0] as [ProgressEvent]
+    expect(progress.intervalStats.processedBlocks.perSecond).toBe(0)
   })
 })

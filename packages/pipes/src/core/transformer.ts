@@ -42,6 +42,13 @@ export type TransformerOptions<In, Out> = {
    */
   head?: (ctx: HeadContext) => Promise<void> | void
   stop?: (ctx: StopContext) => Promise<void> | void
+  /**
+   * Called after `stop` when the stream read to the end of its range and the target finished its
+   * last write. A stop on a signal, an error or a `break` does not call it.
+   *
+   * @internal
+   */
+  complete?: (ctx: StopContext) => Promise<void> | void
 }
 
 export type TransformerArgs<In, Out> = Transformer<In, Out> | TransformerOptions<In, Out> | TransformerFn<In, Out>
@@ -89,11 +96,21 @@ export class Transformer<In, Out> {
   /**
    * @internal
    */
-  async stop(ctx: { logger: Logger }) {
+  async stop(ctx: StopContext) {
     await this.options.stop?.(ctx)
 
     if (this.children.length === 0) return
     await Promise.all(this.children.map((t) => t.stop(ctx)))
+  }
+
+  /**
+   * @internal
+   */
+  async complete(ctx: StopContext) {
+    await this.options.complete?.(ctx)
+
+    if (this.children.length === 0) return
+    await Promise.all(this.children.map((t) => t.complete(ctx)))
   }
 
   /**

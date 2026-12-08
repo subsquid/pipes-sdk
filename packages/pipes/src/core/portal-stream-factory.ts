@@ -53,7 +53,7 @@ export function createChainStream<QB extends QueryBuilder<any>, Data>(
     metrics,
     profiler,
     transformers: [
-      progressTracker({ interval: progress?.interval, onStart: progress?.onStart, onProgress: progress?.onProgress }),
+      progressTracker(progress ?? {}),
       createTransformer<unknown[], unknown[]>({ profiler: { name: 'normalize data' }, transform: cast }),
       mergeOutputs(outputs),
     ],

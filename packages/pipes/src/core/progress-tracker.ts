@@ -1,6 +1,6 @@
 import { Counter, Gauge, Histogram } from '~/core/index.js'
 
-import { formatBlock, formatEta, formatNumber, humanBytes } from './formatters.js'
+import { formatBlock, formatDuration, formatEta, formatNumber, humanBytes } from './formatters.js'
 import { Logger } from './logger.js'
 import { BatchContext } from './portal-source.js'
 import { createTransformer } from './transformer.js'
@@ -61,6 +61,16 @@ export type ProgressEvent = {
         perSecond: number
       }
     }
+  }
+  logger: Logger
+}
+
+export type CompleteEvent = {
+  state: {
+    /** The last block the pipe processed, or undefined when it processed none. */
+    current?: number
+    /** The time from the start of this run to the end of the range. */
+    elapsedMs: number
   }
   logger: Logger
 }
@@ -221,6 +231,8 @@ class ProgressHistory {
 export type ProgressTrackerOptions = {
   onStart?: (state: StartEvent) => void
   onProgress?: (state: ProgressEvent) => void
+  /** Called once when the stream reads to the end of its range. A stop on a signal does not call it. */
+  onComplete?: (state: CompleteEvent) => void
   interval?: number
 }
 
@@ -236,9 +248,90 @@ const DEFAULT_BYTES_BUCKETS = [
   11534336, // 11mb
 ]
 
-export function progressTracker<T>({ onProgress, onStart, interval = 5000 }: ProgressTrackerOptions) {
+/** At the head, the default progress log repeats its line at most this often. */
+const IN_SYNC_LOG_INTERVAL_MS = 60_000
+
+/** The default start log. The cursor is the last block the pipe processed, so the stream resumes after it. */
+export function defaultOnStart({ state, logger }: StartEvent) {
+  if (state.current) {
+    logger.info(`Resuming indexing from block ${formatBlock(state.current.number + 1)}`)
+    return
+  }
+
+  logger.info(`Start indexing from block ${formatBlock(state.initial)}`)
+}
+
+/** The default end log. The interval log can stop below 100%, so this line shows that the range is complete. */
+export function defaultOnComplete({ state, logger }: CompleteEvent) {
+  const at = state.current === undefined ? '' : ` at block ${formatBlock(state.current)}`
+
+  logger.info(`Indexing complete${at}, the end of the range. This run took ${formatDuration(state.elapsedMs)}`)
+}
+
+/** The default progress log. At the head it logs when it gets there, and then once a minute. */
+export function defaultProgressLog(now: () => number = () => performance.now()) {
+  let lastInSyncLog: number | undefined
+
+  return ({ progress: { state, intervalStats }, logger }: ProgressEvent) => {
+    if (state.current === 0 && state.to === 0) {
+      logger.info({ message: 'Initializing...' })
+      return
+    }
+
+    const rate = intervalStats.processedBlocks.perSecond
+    const remaining = Math.max(state.to - state.current, 0)
+
+    // A rate of 0 means that no batch arrived in the interval. It gives no ETA, so it does not mean "in sync".
+    const inSync = remaining === 0 || (rate > 0 && state.etaSeconds < 1)
+
+    if (inSync) {
+      const repeat = lastInSyncLog !== undefined && now() - lastInSyncLog < IN_SYNC_LOG_INTERVAL_MS
+      if (repeat) {
+        return
+      }
+
+      lastInSyncLog = now()
+    } else {
+      lastInSyncLog = undefined
+    }
+
+    const eta = inSync ? 'IN SYNC' : rate > 0 ? formatEta(state.etaSeconds) : 'ETA: unknown'
+    const bps = rate > 1 ? formatNumber(rate, 0) : rate.toFixed(2)
+
+    const msg: Record<string, string> = {
+      message: `${formatNumber(state.current)} / ${formatNumber(state.to)} (${formatNumber(state.percent)}%), ${eta}`,
+      blocks: `${bps} blocks/second`,
+      bytes: `${humanBytes(intervalStats.bytesDownloaded.perSecond)}/second`,
+    }
+
+    if (intervalStats.requests.total.count > 0) {
+      msg['requests'] = [
+        intervalStats.requests.successful.percent > 0
+          ? `${formatNumber(intervalStats.requests.successful.percent)}% successful`
+          : false,
+        intervalStats.requests.rateLimited.percent
+          ? `${formatNumber(intervalStats.requests.rateLimited.percent)}% rate limited`
+          : false,
+        intervalStats.requests.failed.percent > 0
+          ? `${formatNumber(intervalStats.requests.failed.percent)}% failed`
+          : false,
+      ]
+        .filter(Boolean)
+        .join(', ')
+    }
+
+    logger.info(msg)
+  }
+}
+
+export function progressTracker<T>({ onProgress, onStart, onComplete, interval = 5000 }: ProgressTrackerOptions) {
   let ticker: NodeJS.Timeout | null = null
   let lastProgress: ProgressEvent['progress'] | null = null
+  let history = new ProgressHistory()
+  let startedAt = 0
+  let startBlock: number | undefined
+  // Set on each start, so the head-log throttle of the default log starts again.
+  let logProgress: (event: ProgressEvent) => void = () => {}
 
   let pipeId = ''
   let processedBlock: Gauge<'id'> | null = null
@@ -252,56 +345,8 @@ export function progressTracker<T>({ onProgress, onStart, interval = 5000 }: Pro
   let batchSizeBlocks: Histogram<'id'> | null = null
   let batchSizeBytes: Histogram<'id'> | null = null
 
-  const history = new ProgressHistory()
-
-  if (!onStart) {
-    onStart = ({ state, logger }) => {
-      if (state.current) {
-        logger.info(`Resuming indexing from ${formatBlock(state.current.number)} block`)
-        return
-      }
-
-      logger.info(`Start indexing from ${formatBlock(state.initial)} block`)
-    }
-  }
-
-  if (!onProgress) {
-    onProgress = ({ progress: { state, intervalStats }, logger }) => {
-      if (state.current === 0 && state.to === 0) {
-        logger.info({ message: 'Initializing...' })
-        return
-      }
-
-      const bps =
-        intervalStats.processedBlocks.perSecond > 1
-          ? formatNumber(intervalStats.processedBlocks.perSecond, 0)
-          : intervalStats.processedBlocks.perSecond.toFixed(2)
-
-      const msg: Record<string, string> = {
-        message: `${formatNumber(state.current)} / ${formatNumber(state.to)} (${formatNumber(state.percent)}%), ${formatEta(state.etaSeconds)}`,
-        blocks: `${bps} blocks/second`,
-        bytes: `${humanBytes(intervalStats.bytesDownloaded.perSecond)}/second`,
-      }
-
-      if (intervalStats.requests.total.count > 0) {
-        msg['requests'] = [
-          intervalStats.requests.successful.percent > 0
-            ? `${formatNumber(intervalStats.requests.successful.percent)}% successful`
-            : false,
-          intervalStats.requests.rateLimited.percent
-            ? `${formatNumber(intervalStats.requests.rateLimited.percent)}% rate limited`
-            : false,
-          intervalStats.requests.failed.percent > 0
-            ? `${formatNumber(intervalStats.requests.failed.percent)}% failed`
-            : false,
-        ]
-          .filter(Boolean)
-          .join(', ')
-      }
-
-      logger.info(msg)
-    }
-  }
+  onStart ??= defaultOnStart
+  onComplete ??= defaultOnComplete
 
   const countRequests = (id: string, requests: Record<number, number>) => {
     for (const [statusCode, count] of Object.entries(requests)) {
@@ -345,11 +390,19 @@ export function progressTracker<T>({ onProgress, onStart, interval = 5000 }: Pro
     start: ({ id, metrics, state, logger }) => {
       pipeId = id
 
+      // One stream can run `pipeTo` again, so nothing of the last run carries over.
+      lastProgress = null
+      history = new ProgressHistory()
+      startedAt = performance.now()
+      startBlock = state.current?.number
+      logProgress = onProgress ?? defaultProgressLog()
+
       if (interval > 0) {
         ticker = setInterval(() => {
           if (!lastProgress) return
 
-          onProgress({ progress: lastProgress, logger })
+          // Calculate again: during a stall no batch updates `lastProgress`, so its rate gets old.
+          logProgress({ progress: history.calculate(), logger })
         }, interval)
       }
 
@@ -449,6 +502,12 @@ export function progressTracker<T>({ onProgress, onStart, interval = 5000 }: Pro
       if (ticker) {
         clearInterval(ticker)
       }
+    },
+    complete: ({ logger }) => {
+      // A resume onto a complete range reads no block, so the cursor of the start is the last block.
+      const current = lastProgress?.state.current ?? startBlock
+
+      onComplete({ state: { current, elapsedMs: performance.now() - startedAt }, logger })
     },
   })
 }
