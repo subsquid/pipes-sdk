@@ -23,6 +23,19 @@ describe('castBlocks', () => {
     )
   })
 
+  it('gives the rule from the ruleHint callback', () => {
+    const ruleHint = () => ({ text: 'schema: { block: { timestamp: { decimal: true } } }', merge: false })
+    const cast = () => castBlocks(schema, [{ header: { number: 1, timestamp: 'noon' } }], ruleHint)
+
+    expect(cast).toThrow(
+      'If the chain really has this value, relax the field in the stream options:\n' +
+        '\n' +
+        '  schema: { block: { timestamp: { decimal: true } } }\n' +
+        '\n' +
+        'Otherwise, report it with the block number and the field.',
+    )
+  })
+
   it('says so when the block has no number to name', () => {
     const cast = () => castBlocks(schema, [{ header: { timestamp: 1000 } }])
 

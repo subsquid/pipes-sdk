@@ -1,11 +1,12 @@
-import { Validator } from '@subsquid/util-internal-validation'
+import { ValidationFailure, Validator } from '@subsquid/util-internal-validation'
 
 import { ChainStreamOptions, createChainStream } from '~/core/portal-stream-factory.js'
 
-import { BlockStreamClient, PortalClientOptions, castBlocks } from '../portal-client/index.js'
+import { BlockStreamClient, PortalClientOptions } from '../portal-client/index.js'
+import { castBlocksWith } from '../portal-client/query/cast-blocks.js'
 import * as evm from '../portal-client/query/evm.js'
 import { EvmQueryBuilder, evmQuery } from './evm-query-builder.js'
-import { EvmSchemaPresetName, effectiveSchemaRules, presetsOfSource } from './evm-schemas.js'
+import { EvmSchemaPresetName, effectiveSchemaRules, mergeSchemaRules, presetsOfSource } from './evm-schemas.js'
 import type {
   EvmCheckedRules,
   EvmOutputs,
@@ -75,7 +76,8 @@ export function createEvmPortalStream<Out extends EvmOutputs, E extends EvmSchem
 
   // Checks the rules before the merge, because the merge drops a field rule that is not an object.
   const ownSchema = evm.prepareBlockSchema(rules)
-  const blockSchema = presets.length === 0 ? ownSchema : evm.prepareBlockSchema(effectiveSchemaRules(presets, rules))
+  const effectiveRules = presets.length === 0 ? rules : effectiveSchemaRules(presets, rules)
+  const blockSchema = presets.length === 0 ? ownSchema : evm.prepareBlockSchema(effectiveRules)
 
   // The query of each range request holds the same field selection object.
   const schemas = new WeakMap<evm.FieldSelection, Validator<evm.Block<F>, unknown>>()
@@ -95,8 +97,15 @@ export function createEvmPortalStream<Out extends EvmOutputs, E extends EvmSchem
     (data, ctx) => {
       const query: evm.Query = ctx.stream.query.raw
 
-      return castBlocks(schemaOf(query.fields), data, (failure) =>
-        evm.schemaRuleHint(failure, { merge: rules !== undefined }),
+      const recast = (block: unknown) => (extra: evm.SchemaRules) => {
+        const schema = evm.getBlockSchema(query.fields, mergeSchemaRules(effectiveRules ?? {}, extra))
+        const result = schema.cast(block)
+
+        return result instanceof ValidationFailure ? result : undefined
+      }
+
+      return castBlocksWith(schemaOf(query.fields), data, (failure, block) =>
+        evm.blockMismatch(failure, recast(block), { merge: rules !== undefined }),
       )
     },
   )

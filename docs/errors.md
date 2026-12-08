@@ -266,7 +266,9 @@ A block from the portal has a value that the schema of the selected fields does 
 a string where the block timestamp must be a number. The message names the block and the path of the
 field (`/header/timestamp`). The pipe stops before the block reaches any output or target.
 
-On an EVM stream, when a schema rule accepts the value, the message names that rule.
+On an EVM stream, the message names each field of the block that does not match, and one schema rule
+for all the values that a rule can accept. If no rule accepts a value, the list stops at that field, because the SDK cannot
+check the fields after it. The message then says that the block can stop the pipe again.
 
 Some datasets have such values in their history. On Arbitrum One, Cronos, Etherlink, Hedera, Mantle
 and Metis, the stream relaxes the affected fields by itself, so you need no option. `evmSchemaDatasets` lists these datasets, and
@@ -287,8 +289,8 @@ evmPortalStream({
 - `{ optional: true }` accepts `null` or a missing value. The field is optional in the block type.
 - `{ decimal: true }` accepts a decimal string such as `"1"` in a `bigint` field.
 
-When the stream already has a `schema`, the message shows only the rule for the field. Merge it
-into your rules, and keep the flags that the field already has.
+When the stream already has a `schema`, the message shows only the rules for the fields. Merge them
+into your rules, and keep the flags that the fields already have.
 
 On a dataset with built-in rules, the `schema` option adds to them. A flag that you set wins, also
 `false`, and the other built-in rules stay. For example,

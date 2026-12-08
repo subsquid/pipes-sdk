@@ -631,6 +631,89 @@ export type SchemaRuleHint = { text: string; merge: boolean }
 
 /** Names the schema rule that accepts the value a block failed on, if such a rule exists. */
 export function schemaRuleHint(failure: ValidationFailure, { merge = false } = {}): SchemaRuleHint | undefined {
+  const flag = flagOf(failure)
+  if (!flag) {
+    return
+  }
+
+  const rules: FlagRules = { [flag.section]: { [flag.field]: { [flag.flag]: true } } }
+
+  return { text: ruleText(rules, merge), merge }
+}
+
+/**
+ * Each value of a block that the schema rejects, and the rule that accepts those that a rule can accept.
+ * `partial` is true when the search stopped before it checked the full block.
+ */
+export type BlockMismatch = {
+  failures: ValidationFailure[]
+  rule?: SchemaRuleHint & { fields: number; partial: boolean }
+}
+
+/**
+ * Finds every field of a block that the schema rejects, so that one rule fixes them all.
+ * The validator stops at the first failure, so `cast` casts the block again with the extra rules found so far.
+ * It returns the next failure, or `undefined` when the block matches.
+ * The search stops at a value that no rule accepts, because the validator cannot get past it.
+ */
+export function blockMismatch(
+  failure: ValidationFailure,
+  cast: (extra: SchemaRules) => ValidationFailure | undefined,
+  { merge = false } = {},
+): BlockMismatch {
+  const failures = [failure]
+  const rules: FlagRules = {}
+  let fields = 0
+  let partial = true
+
+  let current: ValidationFailure | undefined = failure
+  while (current) {
+    const flag = flagOf(current)
+    if (!flag) {
+      break
+    }
+
+    const section = (rules[flag.section] ??= {})
+    let fieldRule = section[flag.field]
+
+    // A flag found again did not accept the value, so the next cast would fail the same way.
+    if (fieldRule?.[flag.flag]) {
+      break
+    }
+
+    if (!fieldRule) {
+      fieldRule = section[flag.field] = {}
+      fields++
+    }
+    fieldRule[flag.flag] = true
+
+    try {
+      current = cast(rules as SchemaRules)
+    } catch {
+      // A validator can throw on a value that the first cast did not reach. The failures found so far stay in E1008.
+      break
+    }
+
+    if (current) {
+      failures.push(current)
+    } else {
+      partial = false
+    }
+  }
+
+  if (fields === 0) {
+    return { failures }
+  }
+
+  return { failures, rule: { text: ruleText(rules, merge), merge, fields, partial } }
+}
+
+/** One flag of one field rule. */
+type FieldFlag = { section: keyof SchemaRules; field: string; flag: keyof BigintFieldRule }
+
+type FlagRules = Partial<Record<keyof SchemaRules, Record<string, Partial<Record<keyof BigintFieldRule, true>>>>>
+
+function flagOf(failure: ValidationFailure): FieldFlag | undefined {
   // `path` holds the innermost key first.
   const path = [...failure.path].reverse()
   const section = RULE_SECTIONS[path[0]]
@@ -642,18 +725,32 @@ export function schemaRuleHint(failure: ValidationFailure, { merge = false } = {
     return
   }
 
-  let rule: string
   if (failure.value == null) {
-    rule = '{ optional: true }'
-  } else if (BIG_NAT.validate(failure.value) === undefined && isBigintField(section, field)) {
-    rule = '{ decimal: true }'
-  } else {
-    return
+    return { section, field: String(field), flag: 'optional' }
   }
 
-  const sectionRule = `${section}: { ${field}: ${rule} }`
+  const decimal = BIG_NAT.validate(failure.value) === undefined && isBigintField(section, field)
+  if (decimal) {
+    return { section, field: String(field), flag: 'decimal' }
+  }
 
-  return merge ? { text: sectionRule, merge } : { text: `schema: { ${sectionRule} }`, merge }
+  return
+}
+
+function ruleText(rules: FlagRules, merge: boolean): string {
+  const sections = Object.entries(rules).map(([section, fields]) => {
+    const fieldRules = Object.entries(fields ?? {}).map(([field, rule]) => {
+      const flagList = Object.keys(rule).map((flag) => `${flag}: true`)
+
+      return `${field}: { ${flagList.join(', ')} }`
+    })
+
+    return `${section}: { ${fieldRules.join(', ')} }`
+  })
+
+  const text = sections.join(', ')
+
+  return merge ? text : `schema: { ${text} }`
 }
 
 function isBigintField(section: keyof SchemaRules, field: string | number): boolean {
