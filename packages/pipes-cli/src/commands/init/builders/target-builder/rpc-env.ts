@@ -1,5 +1,9 @@
 import type { Config, NetworkType } from '~/types/init.js'
 
+/** `.env` lines for the Portal API key. The generated pipe sends no key when the value is empty. */
+export const portalEnvFileLines =
+  '# The API key of the Portal. Leave it empty for a portal that does not need a key.\nPORTAL_API_KEY=\n'
+
 /**
  * Extra field for the generated zod env schema; empty when the RPC fallback is
  * off. Required (`min(1)`) on purpose: the user opted into the fallback, so a

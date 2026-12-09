@@ -48,6 +48,7 @@ describe('SVM Template Builder', () => {
         CLICKHOUSE_PASSWORD: z.string(),
         CLICKHOUSE_URL: z.string(),
         CLICKHOUSE_DATABASE: z.string(),
+        PORTAL_API_KEY: z.string().optional(),
       }).parse(process.env)
 
       const custom = solanaInstructionDecoder({
@@ -67,7 +68,7 @@ describe('SVM Template Builder', () => {
       export async function main() {
         await solanaPortalStream({
           id: 'a1b2c3d4',
-          portal: 'https://portal.sqd.dev/datasets/ethereum-mainnet',
+          portal: { url: 'https://portal.sqd.dev/datasets/ethereum-mainnet', apiKey: env.PORTAL_API_KEY },
           outputs: {
             custom,
           },
@@ -146,6 +147,7 @@ describe('SVM Template Builder', () => {
 
       const env = z.object({
         DB_CONNECTION_STR: z.string(),
+        PORTAL_API_KEY: z.string().optional(),
       }).parse(process.env)
 
       interface TokenBalance {
@@ -156,7 +158,21 @@ describe('SVM Template Builder', () => {
         account: string
         tokenAddress: string
         owner: string
-        amount: number
+        /** The balance in whole tokens, as an exact decimal string */
+        amount: string
+      }
+
+      /** Converts an amount in base units to an exact decimal string, for example 1078283579.67893402 */
+      export function formatUnits(amount: bigint, decimals: number): string {
+        if (decimals === 0) {
+          return amount.toString()
+        }
+
+        const digits = amount.toString().padStart(decimals + 1, '0')
+        const whole = digits.slice(0, -decimals)
+        const fraction = digits.slice(-decimals).replace(/0+$/, '')
+
+        return fraction === '' ? whole : \`\${whole}.\${fraction}\`
       }
 
       const tokenBalances = solanaQuery()
@@ -203,7 +219,7 @@ describe('SVM Template Builder', () => {
                 account: balance.account.toString(),
                 tokenAddress: tokenAddress?.toString() ?? '',
                 owner: owner?.toString() ?? '',
-                amount: Number(amount) / 10 ** decimals,
+                amount: formatUnits(amount, decimals),
               }
             }),
           ),
@@ -212,7 +228,7 @@ describe('SVM Template Builder', () => {
       export async function main() {
         await solanaPortalStream({
           id: 'a1b2c3d4',
-          portal: 'https://portal.sqd.dev/datasets/solana-mainnet',
+          portal: { url: 'https://portal.sqd.dev/datasets/solana-mainnet', apiKey: env.PORTAL_API_KEY },
           outputs: {
             tokenBalances,
           },

@@ -1,9 +1,10 @@
 export const biomeConfigTemplate = JSON.stringify(
   {
-    $schema: 'https://biomejs.dev/schemas/2.3.11/schema.json',
+    // Keep in step with the @biomejs/biome version in dependencies.ts
+    $schema: 'https://biomejs.dev/schemas/2.6.10/schema.json',
     files: {
       ignoreUnknown: true,
-      includes: ['**/*.ts', '**/*.json', '!**/node_modules/**', '!**/dist/**', '!**/abi.support.ts'],
+      includes: ['**/*.ts', '**/*.json', '!**/node_modules', '!**/dist', '!**/abi.support.ts'],
     },
     vcs: {
       enabled: true,
@@ -19,7 +20,7 @@ export const biomeConfigTemplate = JSON.stringify(
     linter: {
       enabled: true,
       rules: {
-        recommended: true,
+        preset: 'recommended',
       },
     },
     javascript: {

@@ -14,7 +14,7 @@ export function columnKey(target: Target): (name: string) => string {
 /** The fields that `enrichEvents` writes into each row after the decoded fields. */
 const metadataFields: Record<NetworkType, string[]> = {
   evm: ['blockNumber', 'txHash', 'logIndex', 'timestamp', 'contractAddress'],
-  svm: ['blockNumber', 'transactionIndex', 'instructionAddress', 'programId', 'timestamp'],
+  svm: ['blockNumber', 'transactionIndex', 'signature', 'instructionAddress', 'programId', 'timestamp'],
 }
 
 /** The `sign` column of a ClickHouse `CollapsingMergeTree`. A decoded field with this column would replace the sign. */

@@ -1,5 +1,5 @@
 import { exec } from 'child_process'
-import { copyFileSync, cpSync, existsSync, mkdirSync, statSync, writeFileSync } from 'fs'
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs'
 import path from 'path'
 import { promisify } from 'util'
 
@@ -31,6 +31,12 @@ export class ProjectWriter {
     if (existsSync(filePath)) return
 
     this.createFile(relativePath, content)
+  }
+
+  readFileIfExists(relativePath: string): string | undefined {
+    const filePath = path.join(this.projectAbsolutePath, relativePath)
+
+    return existsSync(filePath) ? readFileSync(filePath, 'utf8') : undefined
   }
 
   copyFile(absoluteSourcePath: string, relativeTargetPath: string) {

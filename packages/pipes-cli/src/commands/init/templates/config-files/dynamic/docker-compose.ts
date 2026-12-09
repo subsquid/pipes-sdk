@@ -1,6 +1,6 @@
 import Mustache from 'mustache'
 
-import { PackageManager, Target } from '~/types/init.js'
+import { Target } from '~/types/init.js'
 
 interface DbConfig {
   user: string
@@ -23,11 +23,15 @@ export const clickhouseDefaults: DbConfig = {
   port: '8123',
 }
 
-const indexerService = `{{projectName}}:
+// A fixed service name: a project folder named like the database service would give two services with one name.
+// `on-failure` does not restart a pipe that completes its range, and the limit stops a loop on a fatal error.
+// The grace period is longer than the 30 s shutdown timeout of the SDK.
+const pipeService = `pipe:
     build:
       context: .
       dockerfile: Dockerfile
     environment:
+      PORTAL_API_KEY: \${PORTAL_API_KEY:-}
     {{#isPostgres}}
       DB_CONNECTION_STR: postgresql://{{user}}:{{password}}@postgres:{{port}}/{{db}}
     {{/isPostgres}}
@@ -44,35 +48,40 @@ const indexerService = `{{projectName}}:
     volumes:
       - pipe-data:/app/data
     {{/hasDataDir}}
-    command: ["sh", "-lc", "{{#isPostgres}}{{packageManager}} run db:generate && {{packageManager}} run db:migrate && {{/isPostgres}}exec node dist/index.js"]
     depends_on:
       {{#isPostgres}}postgres{{/isPostgres}}{{^isPostgres}}clickhouse{{/isPostgres}}:
         condition: service_healthy
-    restart: unless-stopped
+    restart: on-failure:5
+    stop_grace_period: 40s
     profiles: ["with-pipeline"]`
 
 const clickhouseService = `clickhouse:
     image: clickhouse/clickhouse-server:26.8
     ports:
-      - "{{port}}:{{port}}"
+      - "127.0.0.1:{{port}}:{{port}}"
     environment:
       CLICKHOUSE_DB: {{db}}
       CLICKHOUSE_USER: {{user}}
       CLICKHOUSE_PASSWORD: {{password}}
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
     healthcheck:
       test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
       interval: 3s
       timeout: 5s
       retries: 5`
 
+// Postgres 18 keeps its data under a versioned folder in /var/lib/postgresql.
 const postgresService = `postgres:
-    image: postgres:latest
+    image: postgres:18
     environment:
       POSTGRES_USER: {{user}}
       POSTGRES_PASSWORD: {{password}}
       POSTGRES_DB: {{db}}
     ports:
-      - "{{port}}:{{port}}"
+      - "127.0.0.1:{{port}}:{{port}}"
+    volumes:
+      - postgres-data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 3s
@@ -84,15 +93,14 @@ const dockerComposeTemplate = `services:
   {{{.}}}
 
 {{/services}}
-{{#hasDataDir}}
 volumes:
-  pipe-data:
-{{/hasDataDir}}`
+{{#volumes}}
+  {{.}}:
+{{/volumes}}
+`
 
 interface DockerComposeTemplateValues {
-  projectName: string
   target: Target
-  packageManager: PackageManager
   hasRpcFallback: boolean
   /** A named volume keeps `./data/` when the container is recreated. */
   hasDataDir: boolean
@@ -101,9 +109,9 @@ interface DockerComposeTemplateValues {
 export function renderDockerCompose(values: DockerComposeTemplateValues): string {
   const isPostgres = values.target === 'postgresql'
 
-  const indexer = Mustache.render(indexerService, {
+  const pipe = Mustache.render(pipeService, {
     ...values,
-    ...(values.target === 'postgresql' ? postgresDefaults : clickhouseDefaults),
+    ...(isPostgres ? postgresDefaults : clickhouseDefaults),
     isPostgres,
   })
 
@@ -111,5 +119,8 @@ export function renderDockerCompose(values: DockerComposeTemplateValues): string
     ? Mustache.render(postgresService, postgresDefaults)
     : Mustache.render(clickhouseService, clickhouseDefaults)
 
-  return Mustache.render(dockerComposeTemplate, { services: [indexer, db], hasDataDir: values.hasDataDir })
+  const dbVolume = isPostgres ? 'postgres-data' : 'clickhouse-data'
+  const volumes = values.hasDataDir ? [dbVolume, 'pipe-data'] : [dbVolume]
+
+  return Mustache.render(dockerComposeTemplate, { services: [pipe, db], volumes })
 }

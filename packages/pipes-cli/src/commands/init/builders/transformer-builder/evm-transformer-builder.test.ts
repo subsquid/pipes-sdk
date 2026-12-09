@@ -47,6 +47,7 @@ describe('EVM Template Builder', () => {
         CLICKHOUSE_PASSWORD: z.string(),
         CLICKHOUSE_URL: z.string(),
         CLICKHOUSE_DATABASE: z.string(),
+        PORTAL_API_KEY: z.string().optional(),
       }).parse(process.env)
 
       const erc20Transfers = evmEventDecoder({
@@ -74,7 +75,7 @@ describe('EVM Template Builder', () => {
       export async function main() {
         await evmPortalStream({
           id: 'a1b2c3d4',
-          portal: 'https://portal.sqd.dev/datasets/ethereum-mainnet',
+          portal: { url: 'https://portal.sqd.dev/datasets/ethereum-mainnet', apiKey: env.PORTAL_API_KEY },
           outputs: {
             erc20Transfers,
           },
@@ -159,6 +160,7 @@ describe('EVM Template Builder', () => {
         CLICKHOUSE_PASSWORD: z.string(),
         CLICKHOUSE_URL: z.string(),
         CLICKHOUSE_DATABASE: z.string(),
+        PORTAL_API_KEY: z.string().optional(),
       }).parse(process.env)
 
       const erc20Transfers = evmEventDecoder({
@@ -214,7 +216,7 @@ describe('EVM Template Builder', () => {
       export async function main() {
         await evmPortalStream({
           id: 'a1b2c3d4',
-          portal: 'https://portal.sqd.dev/datasets/ethereum-mainnet',
+          portal: { url: 'https://portal.sqd.dev/datasets/ethereum-mainnet', apiKey: env.PORTAL_API_KEY },
           outputs: {
             erc20Transfers,
             uniswapV3Swaps,
@@ -292,7 +294,7 @@ describe('EVM Template Builder', () => {
 
     expect(indexerContent).toContain('import { commonAbis, evmEventDecoder, evmStream } from "@subsquid/pipes/evm"')
     expect(indexerContent).toContain(`source: [
-      'https://portal.sqd.dev/datasets/ethereum-mainnet',
+      { url: 'https://portal.sqd.dev/datasets/ethereum-mainnet', apiKey: env.PORTAL_API_KEY },
       { type: 'rpc', url: env.RPC_URL, name: 'rpc-fallback' },
     ],`)
     expect(indexerContent).not.toContain("source: 'https://portal.sqd.dev")
@@ -344,6 +346,7 @@ describe('EVM Template Builder', () => {
 
       const env = z.object({
         DB_CONNECTION_STR: z.string(),
+        PORTAL_API_KEY: z.string().optional(),
       }).parse(process.env)
 
       const custom = evmEventDecoder({
@@ -366,7 +369,7 @@ describe('EVM Template Builder', () => {
       export async function main() {
         await evmPortalStream({
           id: 'a1b2c3d4',
-          portal: 'https://portal.sqd.dev/datasets/ethereum-mainnet',
+          portal: { url: 'https://portal.sqd.dev/datasets/ethereum-mainnet', apiKey: env.PORTAL_API_KEY },
           outputs: {
             custom,
           },

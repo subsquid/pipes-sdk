@@ -115,4 +115,21 @@ describe('runTypegen', () => {
       ].join('\n'),
     )
   })
+
+  it('gives the command for a local IDL file when the run has one', () => {
+    const runs = [
+      {
+        address: 'a',
+        command: failing('boom\n'),
+        idlFileCommand: 'npx --yes @subsquid/solana-typegen@latest src/contracts/ path/to/idl.json#a',
+      },
+    ]
+
+    const error = thrownBy(() => runTypegen(tmpdir(), runs))
+
+    expect(error.message.split('\n').slice(-2)).toEqual([
+      'If a program has no IDL on chain, get its IDL JSON file and give the file to typegen:',
+      '  npx --yes @subsquid/solana-typegen@latest src/contracts/ path/to/idl.json#a',
+    ])
+  })
 })

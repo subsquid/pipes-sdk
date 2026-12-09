@@ -252,10 +252,12 @@
                                     "type": "object",
                                     "properties": {
                                       "from": {
-                                        "type": "string"
+                                        "type": "string",
+                                        "pattern": "^[\\w ,.:+-]+$"
                                       },
                                       "to": {
-                                        "type": "string"
+                                        "type": "string",
+                                        "pattern": "^[\\w ,.:+-]+$"
                                       }
                                     },
                                     "required": [
@@ -303,6 +305,16 @@
                     "const": "erc20Transfers"
                   },
                   "params": {
+                    "default": {
+                      "deployments": [
+                        {
+                          "address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+                          "range": {
+                            "from": "12,369,621"
+                          }
+                        }
+                      ]
+                    },
                     "type": "object",
                     "properties": {
                       "deployments": {
@@ -332,10 +344,12 @@
                               "type": "object",
                               "properties": {
                                 "from": {
-                                  "type": "string"
+                                  "type": "string",
+                                  "pattern": "^[\\w ,.:+-]+$"
                                 },
                                 "to": {
-                                  "type": "string"
+                                  "type": "string",
+                                  "pattern": "^[\\w ,.:+-]+$"
                                 }
                               },
                               "required": [
@@ -372,6 +386,12 @@
                     "const": "uniswapV3Swaps"
                   },
                   "params": {
+                    "default": {
+                      "factoryAddress": "0x1f98431c8ad98523631ae4a59f267346ea31f984",
+                      "range": {
+                        "from": "12,369,621"
+                      }
+                    },
                     "type": "object",
                     "properties": {
                       "factoryAddress": {
@@ -548,10 +568,12 @@
                                     "type": "object",
                                     "properties": {
                                       "from": {
-                                        "type": "string"
+                                        "type": "string",
+                                        "pattern": "^[\\w ,.:+-]+$"
                                       },
                                       "to": {
-                                        "type": "string"
+                                        "type": "string",
+                                        "pattern": "^[\\w ,.:+-]+$"
                                       }
                                     },
                                     "required": [
@@ -597,10 +619,46 @@
                   "templateId": {
                     "type": "string",
                     "const": "tokenBalances"
+                  },
+                  "params": {
+                    "default": {
+                      "range": {
+                        "from": "372,195,730"
+                      }
+                    },
+                    "type": "object",
+                    "properties": {
+                      "range": {
+                        "default": {
+                          "from": "372,195,730"
+                        },
+                        "description": "Slot range to index",
+                        "type": "object",
+                        "properties": {
+                          "from": {
+                            "type": "string",
+                            "pattern": "^[\\w ,.:+-]+$"
+                          },
+                          "to": {
+                            "type": "string",
+                            "pattern": "^[\\w ,.:+-]+$"
+                          }
+                        },
+                        "required": [
+                          "from"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "range"
+                    ],
+                    "additionalProperties": false
                   }
                 },
                 "required": [
-                  "templateId"
+                  "templateId",
+                  "params"
                 ],
                 "additionalProperties": false
               }

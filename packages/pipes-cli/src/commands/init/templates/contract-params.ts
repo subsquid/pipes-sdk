@@ -1,3 +1,4 @@
+import { parsePortalRange } from '@subsquid/pipes'
 import z from 'zod'
 
 import type { ContractMetadata, RawAbiEvent } from '~/services/sqd-abi.js'
@@ -23,10 +24,34 @@ const RawInputSchema: z.ZodType<{ name: string; type: string; components?: unkno
 
 export const RawAbiEventSchema = z.object({ name: z.string(), type: z.string(), inputs: z.array(RawInputSchema) })
 
-export const BlockRangeSchema = z.object({
-  from: z.string(),
-  to: z.string().optional(),
-})
+// The bound goes into a quoted string of the generated code: allow only the characters of a number, `latest` or a date.
+// Do not trim the bound: the SDK reads " +100" as block 100, and "+100" as 100 blocks after `from`.
+const boundPattern = /^[\w ,.:+-]+$/
+
+const BlockBoundSchema = z
+  .string()
+  .regex(boundPattern, 'Expected a block number, `latest` or a date, such as 1,000,000 or 2024-01-01')
+
+/** The generated pipe gives the range to the SDK, so the SDK parser decides which ranges are valid. */
+export const BlockRangeSchema = z
+  .object({
+    from: BlockBoundSchema,
+    to: BlockBoundSchema.optional(),
+  })
+  .superRefine((range, ctx) => {
+    // A bound with a wrong character already has an issue at its own path
+    const boundsValid = [range.from, range.to].every((bound) => bound === undefined || boundPattern.test(bound))
+
+    if (!boundsValid) {
+      return
+    }
+
+    try {
+      parsePortalRange(range)
+    } catch (error) {
+      ctx.addIssue({ code: 'custom', message: (error as Error).message })
+    }
+  })
 
 export const DeploymentSchema = z
   .object({

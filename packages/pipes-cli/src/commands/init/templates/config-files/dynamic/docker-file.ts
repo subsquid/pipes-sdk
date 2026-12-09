@@ -3,23 +3,23 @@ import Mustache from 'mustache'
 import { PackageManager, packageManagerTypes } from '~/types/init.js'
 
 export const dockerfileTemplate = `
-# Multi-stage Dockerfile for pipes-sdk-deploy-test
+# Multi-stage Dockerfile for {{projectName}}
 FROM {{{image}}} AS builder
 
 WORKDIR /app
 
 {{^isBun}}
-# Enable corepack (pnpm comes with Node 22)
+# Corepack ships with Node 22. It installs the package manager version that package.json pins.
 RUN corepack enable
 
 {{/isBun}}
 # System deps to build native modules (e.g., keccak)
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends python3 make g++ \
+RUN apt-get update \\
+  && apt-get install -y --no-install-recommends python3 make g++ \\
   && rm -rf /var/lib/apt/lists/*
 
 # Install dependencies
-COPY package.json {{lockFile}} ./
+COPY {{{installFiles}}} ./
 RUN {{{installCommand}}}
 
 # Build sources
@@ -27,57 +27,82 @@ COPY tsconfig.json ./
 COPY src ./src
 RUN {{packageManager}} run build
 
+# Keep only the production dependencies for the runner
+RUN {{{productionInstallCommand}}}
+
 FROM {{{image}}} AS runner
 
 WORKDIR /app
 
-{{^isBun}}
-# Enable corepack for completeness (not strictly required at runtime)
-RUN corepack enable
+ENV NODE_ENV=production
 
-{{/isBun}}
-# Copy production deps and built files from builder
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/dist ./dist
 COPY migrations ./migrations
-
 {{#isPostgres}}
+
 # Files needed for Postgres migrations
-COPY migrations ./migrations
 COPY drizzle.config.ts ./drizzle.config.ts
 COPY src/schemas.ts ./src/schemas.ts
 {{/isPostgres}}
 
-{{^isPostgres}}
-COPY migrations ./dist/migrations
-{{/isPostgres}}
-# Default command
-CMD ["sh", "-lc", "{{#isPostgres}}{{packageManager}} run db:generate && {{packageManager}} run db:migrate && {{/isPostgres}}exec node dist/index.js"]
+CMD ["sh", "-lc", "{{{startCommand}}}"]
 `
 
 interface DockerfileTemplateValues {
+  projectName: string
   isPostgres: boolean
   packageManager: PackageManager
 }
 
 const installCommands: Record<PackageManager, string> = {
-  pnpm: 'pnpm install --frozen-lockfile --dangerously-allow-all-builds',
+  pnpm: 'pnpm install --frozen-lockfile',
   bun: 'bun install --frozen-lockfile',
   npm: 'npm ci',
   yarn: 'yarn config set nodeLinker node-modules && yarn install --immutable',
-} as const
+}
+
+// pnpm keeps the dev packages in node_modules/.pnpm when it installs over an existing node_modules
+const productionInstallCommands: Record<PackageManager, string> = {
+  pnpm: 'rm -rf node_modules && pnpm install --frozen-lockfile --prod',
+  bun: 'rm -rf node_modules && bun install --frozen-lockfile --production',
+  npm: 'npm prune --omit=dev',
+  // Yarn 1 has no `workspaces focus`. Yarn 2 and 3 have it only in the workspace-tools plugin.
+  yarn: [
+    'case "$(yarn --version)" in',
+    '1.*) yarn install --frozen-lockfile --production ;;',
+    '2.*|3.*) yarn plugin import workspace-tools && yarn workspaces focus --all --production ;;',
+    '*) yarn workspaces focus --all --production ;;',
+    'esac',
+  ].join(' '),
+}
+
+/** The runner has no package manager, so the command calls the binaries directly. */
+function containerStartCommand(isPostgres: boolean): string {
+  const migrate = 'node_modules/.bin/drizzle-kit generate && node_modules/.bin/drizzle-kit migrate && '
+
+  return `${isPostgres ? migrate : ''}exec node dist/index.js`
+}
 
 export function renderDockerfile(values: DockerfileTemplateValues): string {
   const packageManager = packageManagerTypes.find((p) => p.name === values.packageManager)
 
-  if (!packageManager) throw new Error(`Invalid package manager: ${packageManager}`)
+  if (!packageManager) {
+    throw new Error(`Invalid package manager: ${values.packageManager}`)
+  }
+
+  // pnpm-workspace.yaml holds the build policy and the release-age exceptions that the lockfile needs
+  const workspaceFiles = values.packageManager === 'pnpm' ? ['pnpm-workspace.yaml'] : []
+  const installFiles = ['package.json', packageManager.lockFile, ...workspaceFiles]
 
   return Mustache.render(dockerfileTemplate, {
     ...values,
-    lockFile: packageManager.lockFile,
+    installFiles: installFiles.join(' '),
     isBun: values.packageManager === 'bun',
     installCommand: installCommands[values.packageManager],
+    productionInstallCommand: productionInstallCommands[values.packageManager],
+    startCommand: containerStartCommand(values.isPostgres),
     image: values.packageManager === 'bun' ? 'oven/bun:1' : 'node:22-slim',
   })
 }

@@ -292,6 +292,7 @@ describe('buildPostgresTarget artifacts', () => {
 
       const env = z.object({
         DB_CONNECTION_STR: z.string(),
+        PORTAL_API_KEY: z.string().optional(),
       }).parse(process.env)
       "
     `)
@@ -350,6 +351,7 @@ describe('buildClickhouseTarget artifacts', () => {
         CLICKHOUSE_PASSWORD: z.string(),
         CLICKHOUSE_URL: z.string(),
         CLICKHOUSE_DATABASE: z.string(),
+        PORTAL_API_KEY: z.string().optional(),
       }).parse(process.env)
       "
     `)

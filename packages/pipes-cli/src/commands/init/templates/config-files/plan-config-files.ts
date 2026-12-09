@@ -1,13 +1,14 @@
 import type { Config, NetworkType } from '~/types/init.js'
 
+import { renderAgents } from './dynamic/agents.js'
 import { renderDependencies } from './dynamic/dependencies.js'
 import { renderDockerCompose } from './dynamic/docker-compose.js'
 import { renderDockerfile } from './dynamic/docker-file.js'
 import { renderPackageJson } from './dynamic/package-json.js'
 import { renderReadme } from './dynamic/readme.js'
 import { renderUtilsTemplate } from './dynamic/utils.js'
-import { agentsTemplate } from './static/agents.js'
 import { biomeConfigTemplate } from './static/biome.js'
+import { dockerignoreTemplate } from './static/dockerignore.js'
 import { gitignoreTemplate } from './static/gitignore.js'
 import { pnpmWorkspaceTemplate } from './static/pnpm-workspace.js'
 import { tsconfigConfigTemplate } from './static/tsconfig.js'
@@ -31,7 +32,14 @@ export function planConfigFiles(config: Config<NetworkType>, projectName: string
     { path: 'biome.json', contents: biomeConfigTemplate },
     { path: 'tsconfig.json', contents: tsconfigConfigTemplate },
     { path: '.gitignore', contents: gitignoreTemplate },
-    { path: 'AGENTS.md', contents: agentsTemplate },
+    {
+      path: 'AGENTS.md',
+      contents: renderAgents({
+        networkType: config.networkType,
+        target: config.target,
+        packageManager: config.packageManager,
+      }),
+    },
   ]
 
   if (config.packageManager === 'pnpm') {
@@ -52,16 +60,16 @@ export function planConfigFiles(config: Config<NetworkType>, projectName: string
     {
       path: 'Dockerfile',
       contents: renderDockerfile({
+        projectName,
         isPostgres,
         packageManager: config.packageManager,
       }),
     },
+    { path: '.dockerignore', contents: dockerignoreTemplate },
     {
       path: 'docker-compose.yml',
       contents: renderDockerCompose({
-        projectName,
         target: config.target,
-        packageManager: config.packageManager,
         hasRpcFallback,
         hasDataDir,
       }),
@@ -71,6 +79,7 @@ export function planConfigFiles(config: Config<NetworkType>, projectName: string
       contents: renderReadme({
         packageManager: config.packageManager,
         projectName,
+        networkType: config.networkType,
         hasPostgresScripts: isPostgres,
         hasRpcFallback,
       }),
