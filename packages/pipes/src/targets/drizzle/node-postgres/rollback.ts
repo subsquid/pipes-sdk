@@ -142,9 +142,11 @@ const IDENTITY_PREFIX = 'sqd:attnum='
  *   - A new column. Each before-image gets the value of the tracked row: that is the value that the
  *     migration gave the row. The before-image of a deleted row keeps `NULL`.
  *   - A column that the tracked table lost. A restore does not write it, so the script drops it.
- * - It refuses all other changes: a different key; a snapshot column that the tracked table keeps
- *   but the plan does not, from an older build; a new and a removed column together, which can be a
- *   rename; a column that is a different tracked column now.
+ * - It refuses all other changes: a different key; a new and a removed column together, which can be
+ *   a rename; a column that is a different tracked column now.
+ *
+ * With or without undo data, it refuses a snapshot column that the tracked table keeps but the plan
+ * does not, from an older build: a trigger from that plan writes no value for the column.
  *
  * On each start, it also refuses a before-image with `NULL` in a column that is `NOT NULL` in the
  * database, because a rollback cannot restore that row. And it refuses a table with the snapshot
@@ -255,8 +257,15 @@ BEGIN
       AND starts_with(col_description(snapshot, a.attnum), identity_prefix)
       AND col_description(snapshot, a.attnum) <> identity_prefix || t.attnum;
 
+    -- A start with this schema writes no value for these columns, also with no undo data now.
+    IF stale_columns IS NOT NULL THEN
+      RAISE EXCEPTION 'Snapshot table % has the columns %, which the tracked table has but the Drizzle schema does not. An older build of the pipe gives this. A start with this schema cannot undo a change of these columns. Start the pipe with a Drizzle schema that has these columns. If you removed them from the Drizzle schema on purpose, drop them from the snapshot table.',
+        snapshot, stale_columns
+        USING ERRCODE = ${literal(POSTGRES_ERROR_CODES.SNAPSHOT_SCHEMA_STALE)};
+    END IF;
+
     IF key_matches IS NOT TRUE OR missing_columns IS NOT NULL OR removed_columns IS NOT NULL
-      OR stale_columns IS NOT NULL OR replaced_columns IS NOT NULL
+      OR replaced_columns IS NOT NULL
     THEN
       EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', snapshot);
       EXECUTE format('SELECT max(%I) FROM %s WHERE %s', ${literal(SNAPSHOT_BLOCK_COLUMN)}, snapshot, live_rows) INTO undo_block;
@@ -271,14 +280,8 @@ BEGIN
             USING ERRCODE = ${literal(POSTGRES_ERROR_CODES.SNAPSHOT_KEY_MISMATCH)};
         END IF;
 
-        IF stale_columns IS NOT NULL THEN
-          RAISE EXCEPTION 'Snapshot table % holds undo data up to block %, and has the columns %, which the tracked table has but the Drizzle schema does not. An older build of the pipe gives this. Start the pipe with a Drizzle schema that has these columns. As an alternative, delete all rows of the snapshot table: a fork then cannot undo the writes of these blocks.',
-            snapshot, undo_block, stale_columns
-            USING ERRCODE = ${literal(POSTGRES_ERROR_CODES.SNAPSHOT_SCHEMA_STALE)};
-        END IF;
-
         IF (missing_columns IS NOT NULL AND removed_columns IS NOT NULL) OR replaced_columns IS NOT NULL THEN
-          RAISE EXCEPTION 'Snapshot table % holds undo data up to block %, and the tracked table has a column change that the target cannot follow. Columns that the tracked table lost: %. New columns: %. New columns with the name of an old column: %. A rename gives this, or a removal and an addition before one start. If you renamed a column, rename it in the snapshot table too. Otherwise, drop the lost and the replaced columns from the snapshot table. As an alternative, delete all rows of the snapshot table: a fork then cannot undo the writes of these blocks.',
+          RAISE EXCEPTION 'Snapshot table % holds undo data up to block %, and the tracked table has a column change that the target cannot follow. Columns that the tracked table lost: %. New columns: %. New columns with the name of an old column: %. A rename gives this, or a removal and an addition before one start. If you renamed a column, rename it in the snapshot table too. Otherwise, drop the lost and the replaced columns from the snapshot table. A logical restore of the database (pg_dump) changes the attnum of a column but replaces no column: then clear the comment of each of these snapshot columns. As an alternative, delete all rows of the snapshot table: a fork then cannot undo the writes of these blocks.',
             snapshot, undo_block, coalesce(removed_columns, '{}'), coalesce(missing_columns, '{}'), coalesce(replaced_columns, '{}')
             USING ERRCODE = ${literal(POSTGRES_ERROR_CODES.SNAPSHOT_COLUMN_AMBIGUOUS)};
         END IF;
@@ -318,7 +321,12 @@ BEGIN
     WHERE a.attrelid = snapshot AND a.attnum > 0 AND NOT a.attisdropped AND a.attname = ANY (snapshot_columns)
       AND col_description(snapshot, a.attnum) IS DISTINCT FROM identity_prefix || t.attnum
   LOOP
-    EXECUTE identity;
+    -- COMMENT needs the owner of the snapshot table. Without it, the column stays matched by its name.
+    BEGIN
+      EXECUTE identity;
+    EXCEPTION WHEN insufficient_privilege THEN
+      NULL;
+    END;
   END LOOP;
 
   -- A column can get NOT NULL long after the snapshot table got the column, so each start checks it.

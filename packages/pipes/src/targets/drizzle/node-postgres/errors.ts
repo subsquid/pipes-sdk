@@ -41,6 +41,6 @@ export const POSTGRES_ERROR_CODES = {
   SNAPSHOT_COLUMN_AMBIGUOUS: 'E2111',
   /** The snapshot table name finds a table that is not a snapshot table, for example the tracked table. */
   SNAPSHOT_TABLE_CONFLICT: 'E2112',
-  /** The snapshot table holds undo data in a column that the tracked table keeps but the Drizzle schema lacks. */
+  /** The snapshot table has a column that the tracked table keeps but the Drizzle schema lacks. */
   SNAPSHOT_SCHEMA_STALE: 'E2113',
 } as const

@@ -1,5 +1,5 @@
 import { eq, sql } from 'drizzle-orm'
-import { drizzle } from 'drizzle-orm/node-postgres'
+import { NodePgDatabase, drizzle } from 'drizzle-orm/node-postgres'
 import {
   type AnyPgColumn,
   type PgTableWithColumns,
@@ -1560,12 +1560,27 @@ describe('Drizzle target', () => {
     const keyRefusal = { code: 'E2109' }
     const missingValueRefusal = { code: 'E2110' }
 
-    const test = withPortal.extend<{ snapshotWriter: PoolClient }>({
+    const test = withPortal.extend<{ snapshotWriter: PoolClient; pipeRoleDb: NodePgDatabase }>({
       snapshotWriter: async ({}, use) => {
         const client = await pool.connect()
         await use(client)
         await client.query('ROLLBACK')
         client.release()
+      },
+      // A role that owns the tracked table, but not the snapshot table.
+      pipeRoleDb: async ({}, use) => {
+        const role = 'sqd_test_pipe'
+        const url = new URL(dsnUrl)
+        url.username = role
+        url.password = role
+
+        await execute(`DROP ROLE IF EXISTS ${role}; CREATE ROLE ${role} LOGIN PASSWORD '${role}';`)
+        const rolePool = new Pool({ connectionString: url.toString() })
+
+        await use(drizzle(rolePool))
+
+        await rolePool.end()
+        await execute(`DROP OWNED BY ${role}; DROP ROLE ${role};`)
       },
     })
 
@@ -1881,7 +1896,7 @@ describe('Drizzle target', () => {
       await execute(`ALTER TABLE items RENAME COLUMN a TO amount`)
 
       await expect(startTarget(chain.url, [itemsRenamed])).rejects.toThrowErrorMatchingInlineSnapshot(`
-        [TargetConfiguration: Snapshot table items__snapshots holds undo data up to block 2, and the tracked table has a column change that the target cannot follow. Columns that the tracked table lost: {a}. New columns: {amount}. New columns with the name of an old column: {}. A rename gives this, or a removal and an addition before one start. If you renamed a column, rename it in the snapshot table too. Otherwise, drop the lost and the replaced columns from the snapshot table. As an alternative, delete all rows of the snapshot table: a fork then cannot undo the writes of these blocks.
+        [TargetConfiguration: Snapshot table items__snapshots holds undo data up to block 2, and the tracked table has a column change that the target cannot follow. Columns that the tracked table lost: {a}. New columns: {amount}. New columns with the name of an old column: {}. A rename gives this, or a removal and an addition before one start. If you renamed a column, rename it in the snapshot table too. Otherwise, drop the lost and the replaced columns from the snapshot table. A logical restore of the database (pg_dump) changes the attnum of a column but replaces no column: then clear the comment of each of these snapshot columns. As an alternative, delete all rows of the snapshot table: a fork then cannot undo the writes of these blocks.
 
         See: https://docs.sqd.dev/en/sdk/pipes-sdk/errors/E2111]
       `)
@@ -1913,13 +1928,72 @@ describe('Drizzle target', () => {
       await writeBeforeFork(chain.url, itemsAfter)
 
       await expect(startTarget(chain.url, [itemsBefore])).rejects.toThrowErrorMatchingInlineSnapshot(`
-        [TargetConfiguration: Snapshot table items__snapshots holds undo data up to block 2, and has the columns {b}, which the tracked table has but the Drizzle schema does not. An older build of the pipe gives this. Start the pipe with a Drizzle schema that has these columns. As an alternative, delete all rows of the snapshot table: a fork then cannot undo the writes of these blocks.
+        [TargetConfiguration: Snapshot table items__snapshots has the columns {b}, which the tracked table has but the Drizzle schema does not. An older build of the pipe gives this. A start with this schema cannot undo a change of these columns. Start the pipe with a Drizzle schema that has these columns. If you removed them from the Drizzle schema on purpose, drop them from the snapshot table.
 
         See: https://docs.sqd.dev/en/sdk/pipes-sdk/errors/E2113]
       `)
 
       expect(await snapshotColumns()).toContain('b')
       expect(await itemAfterRollback(chain, itemsAfter)).toEqual({ itemId: 1, a: 10, b: 7 })
+    })
+
+    // A trigger from the older schema writes no value for "b", so a deleted row would lose it.
+    withPortal(
+      'refuses a Drizzle schema that lacks a column of the snapshot table with no undo data',
+      async ({ portal: serve }) => {
+        const chain = await serve({ latest: 2, finalized: 2, blocksPerResponse: 1 })
+
+        await execute(`ALTER TABLE items ADD COLUMN b integer`)
+        await startTarget(chain.url, [itemsAfter])
+
+        await expect(startTarget(chain.url, [itemsBefore])).rejects.toMatchObject({ code: 'E2113' })
+
+        await execute(`ALTER TABLE items__snapshots DROP COLUMN b`)
+        await startTarget(chain.url, [itemsBefore])
+      },
+    )
+
+    // A logical restore gives the tracked column a new attnum, so the comment no longer matches.
+    withPortal(
+      'takes a column by its name again when its comment is cleared after a restore',
+      async ({ portal: serve }) => {
+        const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
+
+        await writeBeforeFork(chain.url)
+        await execute(`COMMENT ON COLUMN items__snapshots.a IS 'sqd:attnum=9'`)
+
+        await expect(startTarget(chain.url, [itemsBefore])).rejects.toMatchObject({ code: 'E2111' })
+
+        await execute(`COMMENT ON COLUMN items__snapshots.a IS NULL`)
+
+        expect(await itemAfterRollback(chain, itemsBefore)).toEqual({ itemId: 1, a: 10 })
+      },
+    )
+
+    test('starts when the pipe role cannot comment on the snapshot table', async ({ portal: serve, pipeRoleDb }) => {
+      const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
+
+      await startTarget(chain.url, [itemsBefore])
+      await execute(`
+        COMMENT ON COLUMN items__snapshots.item_id IS NULL;
+        COMMENT ON COLUMN items__snapshots.a IS NULL;
+        GRANT USAGE, CREATE ON SCHEMA public TO sqd_test_pipe;
+        ALTER TABLE items OWNER TO sqd_test_pipe;
+        ALTER TABLE sync OWNER TO sqd_test_pipe;
+        ALTER FUNCTION maybe_snapshot_items() OWNER TO sqd_test_pipe;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON items__snapshots TO sqd_test_pipe;
+      `)
+
+      await evmPortalStream({
+        id: 'test',
+        portal: chain.url,
+        outputs: blockDecoder({ from: 0, to: 2 }),
+      }).pipeTo(drizzleTarget({ db: pipeRoleDb, tables: [itemsBefore], onData: async () => {} }))
+
+      const identities = await execute(
+        `SELECT count(*)::int AS commented FROM pg_attribute a WHERE a.attrelid = 'items__snapshots'::regclass AND col_description(a.attrelid, a.attnum) IS NOT NULL`,
+      )
+      expect(identities.rows).toEqual([{ commented: 0 }])
     })
 
     withPortal('gives each snapshot column the attnum of its tracked column', async ({ portal: serve }) => {

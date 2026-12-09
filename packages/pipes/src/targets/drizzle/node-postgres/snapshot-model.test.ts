@@ -91,23 +91,6 @@ class Model {
   /** Names that a drop or a rename freed. A new column can take one again. */
   freedNames: string[] = []
 
-  clone(): Model {
-    const copy = new Model()
-
-    copy.columns = this.columns.map((column) => ({ ...column }))
-    copy.table = cloneRows(this.table)
-    copy.history = new Map([...this.history].map(([block, rows]) => [block, cloneRows(rows)]))
-    copy.changed = new Map([...this.changed].map(([block, keys]) => [block, new Set(keys)]))
-    copy.snapshot = new Map(this.snapshot)
-    copy.finalized = this.finalized
-    copy.head = this.head
-    copy.nextId = this.nextId
-    copy.nextName = this.nextName
-    copy.freedNames = [...this.freedNames]
-
-    return copy
-  }
-
   /** Applies random writes of one block to the model, and returns them as SQL. */
   write(block: number, rng: Random): string[] {
     const statements: string[] = []
@@ -256,17 +239,16 @@ class Model {
   /** The refusal that the contract gives for a start with the Drizzle schema `plan`, or undefined. */
   expectedRefusal(plan: Column[]): string | undefined {
     const undo = this.undoBlocks()
+    const tracked = new Set(this.columns.map((column) => column.name))
+    const planned = new Set(plan.map((column) => column.name))
+    const snapshotNames = [...this.snapshot.keys()]
+
+    const stale = snapshotNames.some((name) => !planned.has(name) && tracked.has(name))
+    if (stale) {
+      return 'E2113'
+    }
 
     if (undo.length > 0) {
-      const tracked = new Set(this.columns.map((column) => column.name))
-      const planned = new Set(plan.map((column) => column.name))
-      const snapshotNames = [...this.snapshot.keys()]
-
-      const stale = snapshotNames.some((name) => !planned.has(name) && tracked.has(name))
-      if (stale) {
-        return 'E2113'
-      }
-
       const removed = snapshotNames.some((name) => !planned.has(name) && !tracked.has(name))
       const added = plan.some((column) => !this.snapshot.has(column.name))
       const replaced = plan.some(
@@ -385,7 +367,7 @@ async function scenario({ seed, db, pool, chain }: Scenario) {
 
 async function steps({ seed, db, pool, chain }: Scenario, log: string[]) {
   const rng = random(seed)
-  let model = new Model()
+  const model = new Model()
 
   // A refused start reads no block, so the chain can be ahead of the model. A chain never moves back.
   let chainHead = 2
@@ -501,32 +483,23 @@ async function steps({ seed, db, pool, chain }: Scenario, log: string[]) {
 
     if (choice < 0.3) {
       // One restart can follow one schema change or two.
-      const changed = model.clone()
-      const statements: string[] = []
-
       for (let count = rng.next() < 0.4 ? 2 : 1; count > 0; count--) {
-        const ddl = randomDdl(changed, rng)
+        const ddl = randomDdl(model, rng)
         if (!ddl) {
           continue
         }
 
-        changed.apply(ddl)
-        statements.push(ddlSql(ddl))
         log.push(`ddl ${JSON.stringify(ddl)}`)
+        model.apply(ddl)
+        await pool.query(ddlSql(ddl))
       }
-
-      for (const statement of statements) {
-        await pool.query(statement)
-      }
-
-      model = changed
 
       const result = await advance()
       if (result.refusal) {
         await deleteUndoData()
       }
     } else if (choice < 0.4 && model.columns.length > 0) {
-      // An older build of the pipe, without one column of the current schema, starts and writes nothing.
+      // An older build of the pipe, without one column of the current schema, starts and must be refused.
       const omitted = rng.pick(model.columns).name
       const plan = model.columns.filter((column) => column.name !== omitted)
 
