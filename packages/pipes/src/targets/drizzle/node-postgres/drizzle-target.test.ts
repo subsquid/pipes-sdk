@@ -1881,7 +1881,7 @@ describe('Drizzle target', () => {
       await execute(`ALTER TABLE items RENAME COLUMN a TO amount`)
 
       await expect(startTarget(chain.url, [itemsRenamed])).rejects.toThrowErrorMatchingInlineSnapshot(`
-        [TargetConfiguration: Snapshot table items__snapshots holds undo data and has the columns {a}, which the tracked table no longer has, and the tracked table has the new columns {amount}. The target cannot tell a renamed column from a removed column. If you renamed a column, rename it in the snapshot table too. If you removed a column, drop it from the snapshot table.
+        [TargetConfiguration: Snapshot table items__snapshots holds undo data up to block 2, and the tracked table has a column change that the target cannot follow. Columns that the tracked table lost: {a}. New columns: {amount}. New columns with the name of an old column: {}. A rename gives this, or a removal and an addition before one start. If you renamed a column, rename it in the snapshot table too. Otherwise, drop the lost and the replaced columns from the snapshot table. As an alternative, delete all rows of the snapshot table: a fork then cannot undo the writes of these blocks.
 
         See: https://docs.sqd.dev/en/sdk/pipes-sdk/errors/E2111]
       `)
@@ -1889,6 +1889,59 @@ describe('Drizzle target', () => {
       await execute(`ALTER TABLE items__snapshots RENAME COLUMN a TO amount`)
 
       expect(await itemAfterRollback(chain, itemsRenamed)).toEqual({ itemId: 1, amount: 10 })
+    })
+
+    // The name is the same, but the column is new, so a fork must not restore the old values.
+    withPortal('refuses a column that is removed and added again before one start', async ({ portal: serve }) => {
+      const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
+
+      await writeBeforeFork(chain.url)
+      await execute(`ALTER TABLE items DROP COLUMN a; ALTER TABLE items ADD COLUMN a integer NOT NULL DEFAULT 100;`)
+
+      await expect(startTarget(chain.url, [itemsBefore])).rejects.toMatchObject({ code: 'E2111' })
+
+      await execute(`ALTER TABLE items__snapshots DROP COLUMN a`)
+
+      expect(await itemAfterRollback(chain, itemsBefore)).toEqual({ itemId: 1, a: 100 })
+    })
+
+    // An older build of the pipe has no column "b", so its start must not drop the undo data of "b".
+    withPortal('refuses a Drizzle schema that lacks a column of the undo data', async ({ portal: serve }) => {
+      const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
+
+      await execute(`ALTER TABLE items ADD COLUMN b integer DEFAULT 7`)
+      await writeBeforeFork(chain.url, itemsAfter)
+
+      await expect(startTarget(chain.url, [itemsBefore])).rejects.toThrowErrorMatchingInlineSnapshot(`
+        [TargetConfiguration: Snapshot table items__snapshots holds undo data up to block 2, and has the columns {b}, which the tracked table has but the Drizzle schema does not. An older build of the pipe gives this. Start the pipe with a Drizzle schema that has these columns. As an alternative, delete all rows of the snapshot table: a fork then cannot undo the writes of these blocks.
+
+        See: https://docs.sqd.dev/en/sdk/pipes-sdk/errors/E2113]
+      `)
+
+      expect(await snapshotColumns()).toContain('b')
+      expect(await itemAfterRollback(chain, itemsAfter)).toEqual({ itemId: 1, a: 10, b: 7 })
+    })
+
+    withPortal('gives each snapshot column the attnum of its tracked column', async ({ portal: serve }) => {
+      const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
+
+      await execute(`ALTER TABLE items DROP COLUMN a; ALTER TABLE items ADD COLUMN a integer NOT NULL DEFAULT 0;`)
+      await startTarget(chain.url, [itemsBefore])
+
+      const identities = await execute(`
+        SELECT a.attname AS name, col_description(a.attrelid, a.attnum) AS identity
+        FROM pg_attribute a
+        WHERE a.attrelid = 'items__snapshots'::regclass AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY a.attnum
+      `)
+
+      // Column "a" of the tracked table has attnum 3: the dropped column keeps attnum 2.
+      expect(identities.rows).toEqual([
+        { name: 'item_id', identity: 'sqd:attnum=1' },
+        { name: 'a', identity: 'sqd:attnum=3' },
+        { name: '___sqd__operation', identity: null },
+        { name: '___sqd__block_number', identity: null },
+      ])
     })
 
     withPortal('makes the snapshot table again when it holds no undo data', async ({ portal: serve }) => {
@@ -2055,8 +2108,8 @@ describe('Drizzle target', () => {
       await refused
     })
 
-    // A lock on the snapshot table waits for the writer, and the test times out.
-    test('takes no lock on the snapshot table on a restart with no schema change', async ({
+    // A lock that conflicts with a writer waits for this writer, and the test times out.
+    test('does not wait for a writer of the snapshot table on a restart with no schema change', async ({
       portal: serve,
       snapshotWriter,
     }) => {

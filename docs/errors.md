@@ -492,16 +492,17 @@ final.
 
 ### E2111 · Column change is ambiguous
 
-The tracked table has a new column and lost a column, and the `<table>__snapshots` table holds undo
-data for unfinalized blocks. The target cannot tell a renamed column from a removed column and a new
-column, and each needs a different change of the snapshot table. The pipe stops at its start and
-changes nothing.
+The `<table>__snapshots` table holds undo data for unfinalized blocks, and the tracked table has a
+column change that the target cannot follow: a new column together with a lost column, or a column that
+was removed and added again with the same name before one start. Each snapshot column records the
+`attnum` of its tracked column, so the target sees a column that came back under an old name. The pipe
+stops at its start and changes nothing.
 
 **Fix** — if you renamed the column, rename it in the snapshot table too:
-`ALTER TABLE "<table>__snapshots" RENAME COLUMN "<old>" TO "<new>"`. If you removed the column, drop
-it from the snapshot table: `ALTER TABLE "<table>__snapshots" DROP COLUMN "<old>"`. Then start the pipe
-again. As an alternative, start the pipe when the blocks of the undo data are final: the target then
-makes the snapshot table again.
+`ALTER TABLE "<table>__snapshots" RENAME COLUMN "<old>" TO "<new>"`. Otherwise, drop each lost and each
+replaced column from the snapshot table: `ALTER TABLE "<table>__snapshots" DROP COLUMN "<old>"`. Then
+start the pipe again. As an alternative, delete all rows of the snapshot table. After the delete, a fork
+cannot undo the writes of the unfinalized blocks.
 
 ### E2112 · Snapshot table name finds a different table
 
@@ -511,6 +512,17 @@ of the tracked table. The pipe stops at its start and changes nothing.
 
 **Fix** — give the tracked table a shorter name. If a table of your own has the snapshot table name,
 rename that table.
+
+### E2113 · Drizzle schema lacks a column of the undo data
+
+The `<table>__snapshots` table holds undo data for unfinalized blocks in a column that the tracked table
+has, but the Drizzle schema of the pipe does not. An older build of the pipe gives this, for example
+after a deploy is rolled back. A start with this schema would drop the column from the snapshot table,
+and a fork would then restore wrong values. The pipe stops at its start and changes nothing.
+
+**Fix** — start the pipe with a Drizzle schema that has the columns that the message names. If you
+removed them from the schema on purpose, delete all rows of the snapshot table and start the pipe. After
+the delete, a fork cannot undo the writes of the unfinalized blocks.
 
 ## BigQuery target
 

@@ -2,6 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 import type { EvmFallbackOptions, EvmSourceSpec } from '~/evm/evm-fallback.js'
 import type { MockChainPortal, MockPortalRequest } from '~/testing/index.js'
+import { seededRandom } from '~/testing/seeded-random.js'
 
 import { type S1Simulator, s1Portal } from './backfill.js'
 import { numbers } from './erc20.js'
@@ -35,20 +36,6 @@ export type RandomFaults = {
   injected: InjectedFault[]
   /** What portal `index` runs on each stream request: a short random delay, and maybe a fault. */
   onRequest(index: number, portal: MockChainPortal, query: { fromBlock: number }): Promise<void>
-}
-
-/** mulberry32: a small seeded generator, enough to replay a run's draws. */
-function seededRandom(seed: number): () => number {
-  let state = seed >>> 0
-
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0
-    let t = state
-    t = Math.imul(t ^ (t >>> 15), t | 1)
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
-
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-  }
 }
 
 /**

@@ -157,6 +157,14 @@ describe('generateTriggerSQL', () => {
         system_columns name[] := ARRAY['___sqd__operation', '___sqd__block_number']::name[];
         restored_columns name[] := ARRAY['item_id', 'item_value']::name[];
         add_columns text[] := ARRAY['ADD COLUMN "item_id" integer', 'ADD COLUMN "item_value" integer']::text[];
+        create_table text := 'CREATE TABLE "items__snapshots" (
+        "item_id" integer,
+        "item_value" integer,
+        "___sqd__operation" TEXT NOT NULL,
+        "___sqd__block_number" BIGINT NOT NULL,
+        PRIMARY KEY ("___sqd__block_number","item_id")
+      )';
+        identity_prefix text := 'sqd:attnum=';
         live_rows text := 'true';
         before_images text := 'true AND "___sqd__operation" <> ''INSERT''';
         key_match text := 't."item_id" = s."item_id"';
@@ -164,87 +172,121 @@ describe('generateTriggerSQL', () => {
         missing_columns name[];
         missing_add text[];
         removed_columns name[];
+        stale_columns name[];
+        replaced_columns name[];
         fill text;
+        identity text;
         null_cases text;
         null_filter text;
         null_columns text[];
         null_block bigint;
         key_matches boolean;
-        has_undo boolean;
+        undo_block bigint;
       BEGIN
-        IF snapshot IS NULL THEN
-          RETURN;
-        END IF;
-
-        IF snapshot = tracked OR (SELECT count(*) FROM pg_attribute a
-          WHERE a.attrelid = snapshot AND a.attname = ANY (system_columns) AND NOT a.attisdropped) < 2
-        THEN
-          RAISE EXCEPTION 'The snapshot table name of % finds the table %, which is not a snapshot table. Postgres cuts a name at 63 bytes, so the snapshot table name of a long table name can find the tracked table. Give the tracked table a shorter name, or rename the other table.',
-            tracked, snapshot
-            USING ERRCODE = 'E2112';
-        END IF;
-
-        SELECT array_agg(a.attname) INTO key_columns
-        FROM pg_constraint c
-        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
-        WHERE c.conrelid = snapshot AND c.contype = 'p';
-
-        SELECT array_agg(c.name), array_agg(c.add_column) INTO missing_columns, missing_add
-        FROM unnest(snapshot_columns, add_columns) AS c(name, add_column)
-        WHERE NOT EXISTS (
-          SELECT 1 FROM pg_attribute a WHERE a.attrelid = snapshot AND a.attname = c.name AND NOT a.attisdropped
-        );
-
-        SELECT array_agg(a.attname) INTO removed_columns
-        FROM pg_attribute a
-        WHERE a.attrelid = snapshot AND a.attnum > 0 AND NOT a.attisdropped
-          AND a.attname <> ALL (snapshot_columns || system_columns);
-
-        -- ON CONFLICT accepts the key columns in any order.
-        key_matches := cardinality(key_columns) = cardinality(expected_key)
-          AND key_columns @> expected_key AND key_columns <@ expected_key;
-
-        IF key_matches IS NOT TRUE OR missing_columns IS NOT NULL OR removed_columns IS NOT NULL THEN
-          EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', snapshot);
-          EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s WHERE %s)', snapshot, live_rows) INTO has_undo;
-
-          IF NOT has_undo THEN
-            EXECUTE format('DROP TABLE %s', snapshot);
-
-            RETURN;
+        IF snapshot IS NOT NULL THEN
+          IF snapshot = tracked OR (SELECT count(*) FROM pg_attribute a
+            WHERE a.attrelid = snapshot AND a.attname = ANY (system_columns) AND NOT a.attisdropped) < 2
+          THEN
+            RAISE EXCEPTION 'The snapshot table name of % finds the table %, which is not a snapshot table. Postgres cuts a name at 63 bytes, so the snapshot table name of a long table name can find the tracked table. Give the tracked table a shorter name, or rename the other table.',
+              tracked, snapshot
+              USING ERRCODE = 'E2112';
           END IF;
 
-          IF key_matches IS NOT TRUE THEN
-            RAISE EXCEPTION 'Snapshot table % has the primary key %, but the tracked table needs %. The snapshot table holds undo data for unfinalized blocks, and a rebuild deletes this data. Restore the previous primary key of the tracked table. As an alternative, delete all rows of the snapshot table: a fork then cannot undo the writes of these blocks.',
-              snapshot, key_columns, expected_key
-              USING ERRCODE = 'E2109';
-          END IF;
+          SELECT array_agg(a.attname) INTO key_columns
+          FROM pg_constraint c
+          JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+          WHERE c.conrelid = snapshot AND c.contype = 'p';
 
-          IF missing_columns IS NOT NULL AND removed_columns IS NOT NULL THEN
-            RAISE EXCEPTION 'Snapshot table % holds undo data and has the columns %, which the tracked table no longer has, and the tracked table has the new columns %. The target cannot tell a renamed column from a removed column. If you renamed a column, rename it in the snapshot table too. If you removed a column, drop it from the snapshot table.',
-              snapshot, removed_columns, missing_columns
-              USING ERRCODE = 'E2111';
-          END IF;
+          -- ON CONFLICT accepts the key columns in any order.
+          key_matches := cardinality(key_columns) = cardinality(expected_key)
+            AND key_columns @> expected_key AND key_columns <@ expected_key;
 
-          IF removed_columns IS NOT NULL THEN
-            EXECUTE format('ALTER TABLE %s %s', snapshot,
-              (SELECT string_agg(format('DROP COLUMN %I', c.name), ', ') FROM unnest(removed_columns) AS c(name)));
-          END IF;
+          SELECT array_agg(c.name), array_agg(c.add_column) INTO missing_columns, missing_add
+          FROM unnest(snapshot_columns, add_columns) AS c(name, add_column)
+          WHERE NOT EXISTS (
+            SELECT 1 FROM pg_attribute a WHERE a.attrelid = snapshot AND a.attname = c.name AND NOT a.attisdropped
+          );
 
-          IF missing_columns IS NOT NULL THEN
-            EXECUTE format('ALTER TABLE %s %s', snapshot, array_to_string(missing_add, ', '));
+          SELECT array_agg(a.attname) FILTER (WHERE t.attname IS NULL), array_agg(a.attname) FILTER (WHERE t.attname IS NOT NULL)
+          INTO removed_columns, stale_columns
+          FROM pg_attribute a
+          LEFT JOIN pg_attribute t ON t.attrelid = tracked AND t.attname = a.attname AND NOT t.attisdropped
+          WHERE a.attrelid = snapshot AND a.attnum > 0 AND NOT a.attisdropped
+            AND a.attname <> ALL (snapshot_columns || system_columns);
 
-            SELECT string_agg(format('%1$I = t.%1$I', c.name), ', ') INTO fill
-            FROM unnest(missing_columns) AS c(name)
-            WHERE EXISTS (
-              SELECT 1 FROM pg_attribute t WHERE t.attrelid = tracked AND t.attname = c.name AND NOT t.attisdropped
-            );
+          -- A column without an identity comes from an older version: the script takes it by its name.
+          SELECT array_agg(a.attname) INTO replaced_columns
+          FROM pg_attribute a
+          JOIN pg_attribute t ON t.attrelid = tracked AND t.attname = a.attname AND NOT t.attisdropped
+          WHERE a.attrelid = snapshot AND a.attnum > 0 AND NOT a.attisdropped AND a.attname = ANY (snapshot_columns)
+            AND starts_with(col_description(snapshot, a.attnum), identity_prefix)
+            AND col_description(snapshot, a.attnum) <> identity_prefix || t.attnum;
 
-            IF fill IS NOT NULL THEN
-              EXECUTE format('UPDATE %s s SET %s FROM %s t WHERE %s AND %s', snapshot, fill, tracked, key_match, before_images);
+          IF key_matches IS NOT TRUE OR missing_columns IS NOT NULL OR removed_columns IS NOT NULL
+            OR stale_columns IS NOT NULL OR replaced_columns IS NOT NULL
+          THEN
+            EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', snapshot);
+            EXECUTE format('SELECT max(%I) FROM %s WHERE %s', '___sqd__block_number', snapshot, live_rows) INTO undo_block;
+
+            IF undo_block IS NULL THEN
+              EXECUTE format('DROP TABLE %s', snapshot);
+              snapshot := NULL;
+            ELSE
+              IF key_matches IS NOT TRUE THEN
+                RAISE EXCEPTION 'Snapshot table % has the primary key %, but the tracked table needs %. The snapshot table holds undo data for unfinalized blocks, and a rebuild deletes this data. Restore the previous primary key of the tracked table. As an alternative, delete all rows of the snapshot table: a fork then cannot undo the writes of these blocks.',
+                  snapshot, key_columns, expected_key
+                  USING ERRCODE = 'E2109';
+              END IF;
+
+              IF stale_columns IS NOT NULL THEN
+                RAISE EXCEPTION 'Snapshot table % holds undo data up to block %, and has the columns %, which the tracked table has but the Drizzle schema does not. An older build of the pipe gives this. Start the pipe with a Drizzle schema that has these columns. As an alternative, delete all rows of the snapshot table: a fork then cannot undo the writes of these blocks.',
+                  snapshot, undo_block, stale_columns
+                  USING ERRCODE = 'E2113';
+              END IF;
+
+              IF (missing_columns IS NOT NULL AND removed_columns IS NOT NULL) OR replaced_columns IS NOT NULL THEN
+                RAISE EXCEPTION 'Snapshot table % holds undo data up to block %, and the tracked table has a column change that the target cannot follow. Columns that the tracked table lost: %. New columns: %. New columns with the name of an old column: %. A rename gives this, or a removal and an addition before one start. If you renamed a column, rename it in the snapshot table too. Otherwise, drop the lost and the replaced columns from the snapshot table. As an alternative, delete all rows of the snapshot table: a fork then cannot undo the writes of these blocks.',
+                  snapshot, undo_block, coalesce(removed_columns, '{}'), coalesce(missing_columns, '{}'), coalesce(replaced_columns, '{}')
+                  USING ERRCODE = 'E2111';
+              END IF;
+
+              IF removed_columns IS NOT NULL THEN
+                EXECUTE format('ALTER TABLE %s %s', snapshot,
+                  (SELECT string_agg(format('DROP COLUMN %I', c.name), ', ') FROM unnest(removed_columns) AS c(name)));
+              END IF;
+
+              IF missing_columns IS NOT NULL THEN
+                EXECUTE format('ALTER TABLE %s %s', snapshot, array_to_string(missing_add, ', '));
+
+                SELECT string_agg(format('%1$I = t.%1$I', c.name), ', ') INTO fill
+                FROM unnest(missing_columns) AS c(name)
+                WHERE EXISTS (
+                  SELECT 1 FROM pg_attribute t WHERE t.attrelid = tracked AND t.attname = c.name AND NOT t.attisdropped
+                );
+
+                IF fill IS NOT NULL THEN
+                  EXECUTE format('UPDATE %s s SET %s FROM %s t WHERE %s AND %s', snapshot, fill, tracked, key_match, before_images);
+                END IF;
+              END IF;
             END IF;
           END IF;
         END IF;
+
+        IF snapshot IS NULL THEN
+          EXECUTE create_table;
+          snapshot := to_regclass('"items__snapshots"');
+        END IF;
+
+        -- Only a new column, or a column from an older version, gets its identity here.
+        FOR identity IN
+          SELECT format('COMMENT ON COLUMN %s.%I IS %L', snapshot, a.attname, identity_prefix || t.attnum)
+          FROM pg_attribute a
+          JOIN pg_attribute t ON t.attrelid = tracked AND t.attname = a.attname AND NOT t.attisdropped
+          WHERE a.attrelid = snapshot AND a.attnum > 0 AND NOT a.attisdropped AND a.attname = ANY (snapshot_columns)
+            AND col_description(snapshot, a.attnum) IS DISTINCT FROM identity_prefix || t.attnum
+        LOOP
+          EXECUTE identity;
+        END LOOP;
 
         -- A column can get NOT NULL long after the snapshot table got the column, so each start checks it.
         SELECT string_agg(format('CASE WHEN bool_or(%1$I IS NULL) THEN %1$L END', t.attname), ', '),
@@ -269,14 +311,6 @@ describe('generateTriggerSQL', () => {
         END IF;
       END
       $sqd$;
-
-      CREATE TABLE IF NOT EXISTS "items__snapshots" (
-        "item_id" integer,
-        "item_value" integer,
-        "___sqd__operation" TEXT NOT NULL,
-        "___sqd__block_number" BIGINT NOT NULL,
-        PRIMARY KEY ("___sqd__block_number","item_id")
-      );
 
 
       CREATE OR REPLACE FUNCTION maybe_snapshot_items() RETURNS trigger AS $sqd$
@@ -353,6 +387,7 @@ describe('asSetupRefusal', () => {
     POSTGRES_ERROR_CODES.SNAPSHOT_VALUE_MISSING,
     POSTGRES_ERROR_CODES.SNAPSHOT_COLUMN_AMBIGUOUS,
     POSTGRES_ERROR_CODES.SNAPSHOT_TABLE_CONFLICT,
+    POSTGRES_ERROR_CODES.SNAPSHOT_SCHEMA_STALE,
   ])('gives SQLSTATE %s its code and the raised text', (code) => {
     const error = failedQuery(code)
     const refusal = asSetupRefusal(error)

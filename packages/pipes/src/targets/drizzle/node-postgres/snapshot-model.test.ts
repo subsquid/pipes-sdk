@@ -7,16 +7,18 @@ import { describe, expect } from 'vitest'
 import { evmPortalStream } from '~/evm/index.js'
 import { MockChainPortal, blockDecoder } from '~/testing/index.js'
 import { withPortal } from '~/testing/portal-fixture.js'
+import { seededRandom } from '~/testing/seeded-random.js'
 
 import { drizzleTarget } from './index.js'
 
 /*
- * A model test of the snapshot table: random schema changes, writes and forks, against a plain
- * reference. The reference keeps the state of the tracked table after each block. A schema change
- * applies to each kept state as follows: a new column gets the value that the migration gave the
- * row, or NULL when the row no longer exists. A start must either succeed, or refuse with the code
- * that the contract gives for that state. After each fork the table must equal the kept state at
- * the fork block.
+ * A model test of the snapshot table: random schema changes, writes, forks and starts with an older
+ * Drizzle schema, against a plain reference. The reference keeps the state of the tracked table
+ * after each block. A schema change applies to each kept state as follows: a new column gets the
+ * value that the migration gave the row, or NULL when the row no longer exists. A start must either
+ * succeed, or refuse with the code that the contract gives for that state. After a refusal the test
+ * takes the documented way out: it deletes the undo data, and the chain makes those blocks final.
+ * After each fork the table must equal the kept state at the fork block.
  *
  * SNAPSHOT_MODEL_SEEDS sets the number of seeds, SNAPSHOT_MODEL_SEED the first seed.
  */
@@ -33,7 +35,8 @@ const MAX_FORK_DEPTH = 8
 type Value = number | null
 type Row = Record<string, Value>
 type Rows = Map<number, Row>
-type Column = { name: string; notNull: boolean }
+/** `id` is the identity of the column: a rename keeps it, and a column that is added again gets a new one. */
+type Column = { name: string; notNull: boolean; id: number }
 
 type Ddl =
   | { kind: 'add'; name: string; notNull: boolean; defaultValue: number | null }
@@ -57,16 +60,7 @@ const test = withPortal.extend<{ db: NodePgDatabase; pool: Pool }>({
 })
 
 function random(seed: number) {
-  let state = seed >>> 0
-
-  const next = () => {
-    state = (state + 0x6d2b79f5) >>> 0
-    let t = state
-    t = Math.imul(t ^ (t >>> 15), t | 1)
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
-
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-  }
+  const next = seededRandom(seed)
 
   return {
     next,
@@ -81,16 +75,19 @@ const cloneRows = (rows: Rows): Rows => new Map([...rows].map(([key, row]) => [k
 const sqlValue = (value: Value) => (value === null ? 'NULL' : String(value))
 
 class Model {
-  columns: Column[] = [{ name: 'c0', notNull: false }]
+  columns: Column[] = [{ name: 'c0', notNull: false, id: 0 }]
   table: Rows = new Map()
   /** The state of the table after each block of the canonical chain. */
   history = new Map<number, Rows>()
   /** The keys that each block changed. */
   changed = new Map<number, Set<number>>()
+  /** The columns of the snapshot table, by name: the Drizzle schema of the last start that succeeded. */
+  snapshot = new Map<string, number>()
   /** The finalized block that the target stored with its last batch. */
   finalized = 0
   head = -1
-  nextColumn = 1
+  nextId = 1
+  nextName = 1
   /** Names that a drop or a rename freed. A new column can take one again. */
   freedNames: string[] = []
 
@@ -101,9 +98,11 @@ class Model {
     copy.table = cloneRows(this.table)
     copy.history = new Map([...this.history].map(([block, rows]) => [block, cloneRows(rows)]))
     copy.changed = new Map([...this.changed].map(([block, keys]) => [block, new Set(keys)]))
+    copy.snapshot = new Map(this.snapshot)
     copy.finalized = this.finalized
     copy.head = this.head
-    copy.nextColumn = this.nextColumn
+    copy.nextId = this.nextId
+    copy.nextName = this.nextName
     copy.freedNames = [...this.freedNames]
 
     return copy
@@ -123,10 +122,11 @@ class Model {
       if (!row) {
         const values = this.randomRow(rng)
         const names = ['item_id', ...this.columns.map((column) => column.name)]
+        const literals = [key, ...this.columns.map((column) => values[column.name])].map(sqlValue)
 
         this.table.set(key, values)
         statements.push(
-          `INSERT INTO items (${names.map((name) => `"${name}"`).join(', ')}) VALUES (${[key, ...this.columns.map((column) => values[column.name])].map(sqlValue).join(', ')})`,
+          `INSERT INTO items (${names.map((name) => `"${name}"`).join(', ')}) VALUES (${literals.join(', ')})`,
         )
       } else if (rng.next() < 0.3) {
         this.table.delete(key)
@@ -140,11 +140,20 @@ class Model {
       }
     }
 
+    this.record(block, keys)
+
+    return statements
+  }
+
+  /** A block with no writes: an older build of the pipe that writes nothing. */
+  idle(block: number) {
+    this.record(block, new Set())
+  }
+
+  record(block: number, keys: Set<number>) {
     this.history.set(block, cloneRows(this.table))
     this.changed.set(block, keys)
     this.head = block
-
-    return statements
   }
 
   randomRow(rng: Random): Row {
@@ -180,7 +189,7 @@ class Model {
       return name
     }
 
-    return `c${this.nextColumn++}`
+    return `c${this.nextName++}`
   }
 
   apply(ddl: Ddl) {
@@ -188,7 +197,7 @@ class Model {
 
     switch (ddl.kind) {
       case 'add': {
-        this.columns.push({ name: ddl.name, notNull: ddl.notNull })
+        this.columns.push({ name: ddl.name, notNull: ddl.notNull, id: this.nextId++ })
 
         for (const row of this.table.values()) {
           row[ddl.name] = ddl.defaultValue
@@ -219,6 +228,7 @@ class Model {
         const column = this.columns.find((candidate) => candidate.name === ddl.from)!
         column.name = ddl.to
         this.freedNames.push(ddl.from)
+        this.freedNames = this.freedNames.filter((freed) => freed !== ddl.to)
 
         for (const rows of everyRowSet()) {
           for (const row of rows.values()) {
@@ -243,12 +253,29 @@ class Model {
     return [...this.changed].filter(([block, keys]) => block > this.finalized && keys.size > 0).map(([block]) => block)
   }
 
-  /** The refusal that the contract gives for this state at a start, or undefined for a start that succeeds. */
-  expectedRefusal(ddl: Ddl): string | undefined {
+  /** The refusal that the contract gives for a start with the Drizzle schema `plan`, or undefined. */
+  expectedRefusal(plan: Column[]): string | undefined {
     const undo = this.undoBlocks()
 
-    if (ddl.kind === 'rename' && undo.length > 0) {
-      return 'E2111'
+    if (undo.length > 0) {
+      const tracked = new Set(this.columns.map((column) => column.name))
+      const planned = new Set(plan.map((column) => column.name))
+      const snapshotNames = [...this.snapshot.keys()]
+
+      const stale = snapshotNames.some((name) => !planned.has(name) && tracked.has(name))
+      if (stale) {
+        return 'E2113'
+      }
+
+      const removed = snapshotNames.some((name) => !planned.has(name) && !tracked.has(name))
+      const added = plan.some((column) => !this.snapshot.has(column.name))
+      const replaced = plan.some(
+        (column) => this.snapshot.has(column.name) && this.snapshot.get(column.name) !== column.id,
+      )
+
+      if ((added && removed) || replaced) {
+        return 'E2111'
+      }
     }
 
     for (const block of undo) {
@@ -260,7 +287,7 @@ class Model {
           continue
         }
 
-        const missingValue = this.columns.some((column) => column.notNull && beforeImage[column.name] === null)
+        const missingValue = plan.some((column) => column.notNull && beforeImage[column.name] === null)
         if (missingValue) {
           return 'E2110'
         }
@@ -315,31 +342,22 @@ function randomDdl(model: Model, rng: Random): Ddl | undefined {
   return rng.pick(options)()
 }
 
-function ddlSql(ddl: Ddl): { apply: string; revert: string } {
+function ddlSql(ddl: Ddl): string {
   switch (ddl.kind) {
     case 'add': {
       const defaultClause = ddl.defaultValue === null ? '' : ` DEFAULT ${ddl.defaultValue}`
       const notNullClause = ddl.notNull ? ' NOT NULL' : ''
 
-      return {
-        apply: `ALTER TABLE items ADD COLUMN "${ddl.name}" integer${notNullClause}${defaultClause}`,
-        revert: `ALTER TABLE items DROP COLUMN "${ddl.name}"`,
-      }
+      return `ALTER TABLE items ADD COLUMN "${ddl.name}" integer${notNullClause}${defaultClause}`
     }
     case 'drop':
-      return { apply: `ALTER TABLE items DROP COLUMN "${ddl.name}"`, revert: '' }
+      return `ALTER TABLE items DROP COLUMN "${ddl.name}"`
     case 'rename':
-      return {
-        apply: `ALTER TABLE items RENAME COLUMN "${ddl.from}" TO "${ddl.to}"`,
-        revert: `ALTER TABLE items RENAME COLUMN "${ddl.to}" TO "${ddl.from}"`,
-      }
+      return `ALTER TABLE items RENAME COLUMN "${ddl.from}" TO "${ddl.to}"`
     case 'setNotNull':
-      return {
-        apply: `ALTER TABLE items ALTER COLUMN "${ddl.name}" SET NOT NULL`,
-        revert: `ALTER TABLE items ALTER COLUMN "${ddl.name}" DROP NOT NULL`,
-      }
+      return `ALTER TABLE items ALTER COLUMN "${ddl.name}" SET NOT NULL`
     case 'dropNotNull':
-      return { apply: `ALTER TABLE items ALTER COLUMN "${ddl.name}" DROP NOT NULL`, revert: '' }
+      return `ALTER TABLE items ALTER COLUMN "${ddl.name}" DROP NOT NULL`
   }
 }
 
@@ -369,10 +387,20 @@ async function steps({ seed, db, pool, chain }: Scenario, log: string[]) {
   const rng = random(seed)
   let model = new Model()
 
+  // A refused start reads no block, so the chain can be ahead of the model. A chain never moves back.
+  let chainHead = 2
+  let chainFinalized = 0
+
+  const moveHead = (latest: number, finalized = chainFinalized) => {
+    chainHead = latest
+    chainFinalized = finalized
+    chain.setHead({ latest, finalized })
+  }
+
   const readTable = async () => (await pool.query('SELECT * FROM items ORDER BY item_id')).rows
 
-  /** Runs the pipe to `to` with the Drizzle schema of `columns`, and returns the fork blocks of its rollbacks. */
-  const run = async (to: number, columns = model.columns) => {
+  /** Runs the pipe to `to` with the Drizzle schema `plan`, and returns the fork blocks of its rollbacks. */
+  const run = async (to: number, plan: Column[], idle: boolean) => {
     const rollbacks: number[] = []
 
     await evmPortalStream({
@@ -382,10 +410,15 @@ async function steps({ seed, db, pool, chain }: Scenario, log: string[]) {
     }).pipeTo(
       drizzleTarget({
         db,
-        tables: [drizzleTable(columns)],
+        tables: [drizzleTable(plan)],
         settings: { state: { schema: SCHEMA } },
         onData: async ({ tx, data }) => {
           for (const block of data) {
+            if (idle) {
+              model.idle(block.number)
+              continue
+            }
+
             for (const statement of model.write(block.number, rng)) {
               await tx.execute(sql.raw(statement))
             }
@@ -395,7 +428,7 @@ async function steps({ seed, db, pool, chain }: Scenario, log: string[]) {
           const rows = (await tx.execute(sql.raw('SELECT * FROM items ORDER BY item_id'))).rows
           const expected = model.sortedTable(model.history.get(cursor.number) ?? new Map())
 
-          expect(rows, `seed ${seed}, rollback to ${cursor.number}\n${log.join('\n')}`).toEqual(expected)
+          expect(rows, `rollback to ${cursor.number}`).toEqual(expected)
 
           model.rollbackTo(cursor.number)
           rollbacks.push(cursor.number)
@@ -403,74 +436,121 @@ async function steps({ seed, db, pool, chain }: Scenario, log: string[]) {
       }),
     )
 
-    expect(await readTable(), `seed ${seed}, after run to ${to}\n${log.join('\n')}`).toEqual(model.sortedTable())
+    expect(await readTable(), `after run to ${to}`).toEqual(model.sortedTable())
 
     return rollbacks
   }
 
-  /** Moves the head and the finalized block, then runs the pipe over the new blocks. */
-  const advance = async () => {
-    const to = model.head + 1 + rng.int(2)
-    const finalized = Math.min(model.head, model.finalized + rng.int(3))
+  /**
+   * Starts the pipe and runs it to `to`. The start must give the refusal that the contract gives, or
+   * succeed. Returns the refusal, or the fork blocks of the rollbacks.
+   */
+  const start = async (to: number, plan = model.columns, idle = false) => {
+    const refusal = model.expectedRefusal(plan)
+    log.push(`start to ${to}, schema ${plan.map((column) => column.name).join(',')}, expect ${refusal ?? 'success'}`)
 
-    chain.setHead({ latest: to, finalized })
-    log.push(`advance to ${to}, finalized ${finalized}`)
+    if (refusal) {
+      await expect(run(to, plan, idle)).rejects.toMatchObject({ code: refusal })
 
-    await run(to)
+      return { refusal, rollbacks: [] }
+    }
+
+    const rollbacks = await run(to, plan, idle)
+    model.snapshot = new Map(plan.map((column) => [column.name, column.id]))
+
+    return { refusal: undefined, rollbacks }
+  }
+
+  /** Moves the head and the finalized block, then starts the pipe over the new blocks. */
+  const advance = async (plan = model.columns, idle = false) => {
+    const to = Math.max(chainHead, model.head + 1) + rng.int(2)
+    const finalized = Math.max(chainFinalized, Math.min(model.head, model.finalized + rng.int(3)))
+
+    moveHead(to, finalized)
+    log.push(`head ${to}, finalized ${finalized}`)
+
+    const result = await start(to, plan, idle)
+    if (!result.refusal) {
+      model.finalized = finalized
+    }
+
+    return result
+  }
+
+  /** The way out of a refusal that each message gives: delete the undo data. A fork then cannot reach those blocks. */
+  const deleteUndoData = async () => {
+    const to = Math.max(chainHead, model.head + 1)
+    const finalized = model.head
+
+    log.push('delete the undo data, and make the head final')
+    await pool.query('DELETE FROM items__snapshots')
+    model.changed = new Map()
+    moveHead(to, finalized)
+
+    const result = await start(to)
+    expect(result.refusal).toBeUndefined()
     model.finalized = finalized
   }
 
   await pool.query('CREATE TABLE items (item_id integer PRIMARY KEY, c0 integer)')
-  await run(2)
+  await start(2)
 
   for (let step = 0; step < STEPS; step++) {
     const choice = rng.next()
-    const canFork = model.head > model.finalized
+    const canFork = model.head > Math.max(model.finalized, chainFinalized)
 
     if (choice < 0.3) {
-      const ddl = randomDdl(model, rng)
-      if (!ddl) {
-        continue
+      // One restart can follow one schema change or two.
+      const changed = model.clone()
+      const statements: string[] = []
+
+      for (let count = rng.next() < 0.4 ? 2 : 1; count > 0; count--) {
+        const ddl = randomDdl(changed, rng)
+        if (!ddl) {
+          continue
+        }
+
+        changed.apply(ddl)
+        statements.push(ddlSql(ddl))
+        log.push(`ddl ${JSON.stringify(ddl)}`)
       }
 
-      const statements = ddlSql(ddl)
-      const changed = model.clone()
-      changed.apply(ddl)
-
-      const refusal = changed.expectedRefusal(ddl)
-      log.push(`ddl ${JSON.stringify(ddl)}, expect ${refusal ?? 'success'}`)
-
-      await pool.query(statements.apply)
-
-      if (refusal) {
-        const to = model.head + 1
-
-        chain.setHead({ latest: to })
-        await expect(run(to, changed.columns), `seed ${seed}\n${log.join('\n')}`).rejects.toMatchObject({
-          code: refusal,
-        })
-        await pool.query(statements.revert)
-
-        continue
+      for (const statement of statements) {
+        await pool.query(statement)
       }
 
       model = changed
-      await advance()
-    } else if (choice < 0.55 && canFork) {
+
+      const result = await advance()
+      if (result.refusal) {
+        await deleteUndoData()
+      }
+    } else if (choice < 0.4 && model.columns.length > 0) {
+      // An older build of the pipe, without one column of the current schema, starts and writes nothing.
+      const omitted = rng.pick(model.columns).name
+      const plan = model.columns.filter((column) => column.name !== omitted)
+
+      log.push(`older schema without ${omitted}`)
+      await advance(plan, true)
+    } else if (choice < 0.6 && canFork) {
       // The mock portal sends the 10 blocks before the request with a fork, so a deeper fork is out of scope.
-      const lowest = Math.max(model.finalized, model.head - MAX_FORK_DEPTH)
+      const lowest = Math.max(model.finalized, chainFinalized, model.head - MAX_FORK_DEPTH)
       const forkAt = lowest + rng.int(model.head - lowest)
-      const to = model.head + 1 + rng.int(2)
+      const to = Math.max(chainHead, model.head) + 1 + rng.int(2)
 
       log.push(`fork at ${forkAt}, head ${to}`)
       chain.fork(forkAt)
-      chain.setHead({ latest: to })
+      moveHead(to)
 
       // The target can reach the fork block in more than one rollback. The check of each state is in the rollback hook.
-      const rollbacks = await run(to)
-      expect(rollbacks.at(-1), `seed ${seed}\n${log.join('\n')}`).toBeLessThanOrEqual(forkAt)
+      const result = await start(to)
+      expect(result.refusal).toBeUndefined()
+      expect(result.rollbacks.at(-1)).toBeLessThanOrEqual(forkAt)
     } else {
-      await advance()
+      const result = await advance()
+      if (result.refusal) {
+        await deleteUndoData()
+      }
     }
   }
 }
