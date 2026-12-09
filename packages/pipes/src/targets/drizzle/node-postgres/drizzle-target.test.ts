@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+
 import { eq, sql } from 'drizzle-orm'
 import { NodePgDatabase, drizzle } from 'drizzle-orm/node-postgres'
 import {
@@ -1560,7 +1562,7 @@ describe('Drizzle target', () => {
     const keyRefusal = { code: 'E2109' }
     const missingValueRefusal = { code: 'E2110' }
 
-    const test = withPortal.extend<{ snapshotWriter: PoolClient; pipeRoleDb: NodePgDatabase }>({
+    const test = withPortal.extend<{ snapshotWriter: PoolClient; pipeRole: { name: string; db: NodePgDatabase } }>({
       snapshotWriter: async ({}, use) => {
         const client = await pool.connect()
         await use(client)
@@ -1568,16 +1570,17 @@ describe('Drizzle target', () => {
         client.release()
       },
       // A role that owns the tracked table, but not the snapshot table.
-      pipeRoleDb: async ({}, use) => {
-        const role = 'sqd_test_pipe'
+      pipeRole: async ({}, use) => {
+        // A role belongs to the cluster, so each run gets its own name.
+        const role = `sqd_test_pipe_${randomUUID().replaceAll('-', '')}`
         const url = new URL(dsnUrl)
         url.username = role
         url.password = role
 
-        await execute(`DROP ROLE IF EXISTS ${role}; CREATE ROLE ${role} LOGIN PASSWORD '${role}';`)
+        await execute(`CREATE ROLE ${role} LOGIN PASSWORD '${role}'`)
         const rolePool = new Pool({ connectionString: url.toString() })
 
-        await use(drizzle(rolePool))
+        await use({ name: role, db: drizzle(rolePool) })
 
         await rolePool.end()
         await execute(`DROP OWNED BY ${role}; DROP ROLE ${role};`)
@@ -1928,7 +1931,7 @@ describe('Drizzle target', () => {
       await writeBeforeFork(chain.url, itemsAfter)
 
       await expect(startTarget(chain.url, [itemsBefore])).rejects.toThrowErrorMatchingInlineSnapshot(`
-        [TargetConfiguration: Snapshot table items__snapshots has the columns {b}, which the tracked table has but the Drizzle schema does not. An older build of the pipe gives this. A start with this schema cannot undo a change of these columns. Start the pipe with a Drizzle schema that has these columns. If you removed them from the Drizzle schema on purpose, drop them from the snapshot table.
+        [TargetConfiguration: Snapshot table items__snapshots has the columns {b}, which the tracked table has but the Drizzle schema does not. An older build of the pipe gives this. A start with this schema cannot undo a change of these columns. Start the pipe with a Drizzle schema that has these columns. If you removed them from the Drizzle schema on purpose, drop them from the snapshot table: a fork then does not restore them.
 
         See: https://docs.sqd.dev/en/sdk/pipes-sdk/errors/E2113]
       `)
@@ -1970,25 +1973,25 @@ describe('Drizzle target', () => {
       },
     )
 
-    test('starts when the pipe role cannot comment on the snapshot table', async ({ portal: serve, pipeRoleDb }) => {
+    test('starts when the pipe role cannot comment on the snapshot table', async ({ portal: serve, pipeRole }) => {
       const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
 
       await startTarget(chain.url, [itemsBefore])
       await execute(`
         COMMENT ON COLUMN items__snapshots.item_id IS NULL;
         COMMENT ON COLUMN items__snapshots.a IS NULL;
-        GRANT USAGE, CREATE ON SCHEMA public TO sqd_test_pipe;
-        ALTER TABLE items OWNER TO sqd_test_pipe;
-        ALTER TABLE sync OWNER TO sqd_test_pipe;
-        ALTER FUNCTION maybe_snapshot_items() OWNER TO sqd_test_pipe;
-        GRANT SELECT, INSERT, UPDATE, DELETE ON items__snapshots TO sqd_test_pipe;
+        GRANT USAGE, CREATE ON SCHEMA public TO ${pipeRole.name};
+        ALTER TABLE items OWNER TO ${pipeRole.name};
+        ALTER TABLE sync OWNER TO ${pipeRole.name};
+        ALTER FUNCTION maybe_snapshot_items() OWNER TO ${pipeRole.name};
+        GRANT SELECT, INSERT, UPDATE, DELETE ON items__snapshots TO ${pipeRole.name};
       `)
 
       await evmPortalStream({
         id: 'test',
         portal: chain.url,
         outputs: blockDecoder({ from: 0, to: 2 }),
-      }).pipeTo(drizzleTarget({ db: pipeRoleDb, tables: [itemsBefore], onData: async () => {} }))
+      }).pipeTo(drizzleTarget({ db: pipeRole.db, tables: [itemsBefore], onData: async () => {} }))
 
       const identities = await execute(
         `SELECT count(*)::int AS commented FROM pg_attribute a WHERE a.attrelid = 'items__snapshots'::regclass AND col_description(a.attrelid, a.attnum) IS NOT NULL`,

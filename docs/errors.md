@@ -513,6 +513,11 @@ A snapshot table that an older SDK version made has no comments, so the target t
 columns by its name. If a migration removed a column and added it again with the same name before the
 first start after the SDK upgrade, drop that column from the snapshot table before that start.
 
+The comment needs the owner of the snapshot table. When the pipe role only has `INSERT`, `UPDATE`,
+`DELETE` and `SELECT` on it, the target cannot write the comments and also takes each column by its
+name. With such a role, drop a column that a migration removed and added again from the snapshot
+table before the next start.
+
 ### E2112 · Snapshot table name finds a different table
 
 The name `<table>__snapshots` finds a table that is not a snapshot table. Postgres cuts a name at

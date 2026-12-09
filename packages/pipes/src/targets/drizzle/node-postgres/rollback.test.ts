@@ -224,7 +224,7 @@ describe('generateTriggerSQL', () => {
 
           -- A start with this schema writes no value for these columns, also with no undo data now.
           IF stale_columns IS NOT NULL THEN
-            RAISE EXCEPTION 'Snapshot table % has the columns %, which the tracked table has but the Drizzle schema does not. An older build of the pipe gives this. A start with this schema cannot undo a change of these columns. Start the pipe with a Drizzle schema that has these columns. If you removed them from the Drizzle schema on purpose, drop them from the snapshot table.',
+            RAISE EXCEPTION 'Snapshot table % has the columns %, which the tracked table has but the Drizzle schema does not. An older build of the pipe gives this. A start with this schema cannot undo a change of these columns. Start the pipe with a Drizzle schema that has these columns. If you removed them from the Drizzle schema on purpose, drop them from the snapshot table: a fork then does not restore them.',
               snapshot, stale_columns
               USING ERRCODE = 'E2113';
           END IF;
@@ -279,20 +279,20 @@ describe('generateTriggerSQL', () => {
         END IF;
 
         -- Only a new column, or a column from an older version, gets its identity here.
-        FOR identity IN
-          SELECT format('COMMENT ON COLUMN %s.%I IS %L', snapshot, a.attname, identity_prefix || t.attnum)
-          FROM pg_attribute a
-          JOIN pg_attribute t ON t.attrelid = tracked AND t.attname = a.attname AND NOT t.attisdropped
-          WHERE a.attrelid = snapshot AND a.attnum > 0 AND NOT a.attisdropped AND a.attname = ANY (snapshot_columns)
-            AND col_description(snapshot, a.attnum) IS DISTINCT FROM identity_prefix || t.attnum
-        LOOP
-          -- COMMENT needs the owner of the snapshot table. Without it, the column stays matched by its name.
-          BEGIN
+        -- COMMENT needs the owner of the snapshot table. Without it, the columns stay matched by their names.
+        BEGIN
+          FOR identity IN
+            SELECT format('COMMENT ON COLUMN %s.%I IS %L', snapshot, a.attname, identity_prefix || t.attnum)
+            FROM pg_attribute a
+            JOIN pg_attribute t ON t.attrelid = tracked AND t.attname = a.attname AND NOT t.attisdropped
+            WHERE a.attrelid = snapshot AND a.attnum > 0 AND NOT a.attisdropped AND a.attname = ANY (snapshot_columns)
+              AND col_description(snapshot, a.attnum) IS DISTINCT FROM identity_prefix || t.attnum
+          LOOP
             EXECUTE identity;
-          EXCEPTION WHEN insufficient_privilege THEN
-            NULL;
-          END;
-        END LOOP;
+          END LOOP;
+        EXCEPTION WHEN insufficient_privilege THEN
+          NULL;
+        END;
 
         -- A column can get NOT NULL long after the snapshot table got the column, so each start checks it.
         SELECT string_agg(format('CASE WHEN bool_or(%1$I IS NULL) THEN %1$L END', t.attname), ', '),
