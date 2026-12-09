@@ -1633,7 +1633,7 @@ describe('Drizzle target', () => {
     async function writeBeforeFork(
       url: string,
       table: ItemsTable = itemsBefore,
-      change: 'update' | 'delete' = 'update',
+      { change = 'update', database = db }: { change?: 'update' | 'delete'; database?: NodePgDatabase } = {},
     ) {
       await evmPortalStream({
         id: 'test',
@@ -1641,7 +1641,7 @@ describe('Drizzle target', () => {
         outputs: blockDecoder({ from: 0, to: 2 }),
       }).pipeTo(
         drizzleTarget({
-          db,
+          db: database,
           tables: [table],
           onData: async ({ tx, data }) => {
             for (const b of data) {
@@ -1659,7 +1659,7 @@ describe('Drizzle target', () => {
     }
 
     /** Forks block 2 off, runs the target to block 3, and returns the item as the rollback left it. */
-    async function itemAfterRollback(chain: MockChainPortal, table: ItemsTable) {
+    async function itemAfterRollback(chain: MockChainPortal, table: ItemsTable, database: NodePgDatabase = db) {
       chain.fork(1)
       chain.setHead({ latest: 3 })
 
@@ -1671,7 +1671,7 @@ describe('Drizzle target', () => {
         outputs: blockDecoder({ from: 0, to: 3 }),
       }).pipeTo(
         drizzleTarget({
-          db,
+          db: database,
           tables: [table],
           onData: async () => {},
           onAfterRollback: async ({ tx }) => {
@@ -1841,7 +1841,7 @@ describe('Drizzle target', () => {
     withPortal('refuses a new NOT NULL column when a deleted row has no value for it', async ({ portal: serve }) => {
       const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
 
-      await writeBeforeFork(chain.url, itemsBefore, 'delete')
+      await writeBeforeFork(chain.url, itemsBefore, { change: 'delete' })
       await execute(`ALTER TABLE items ADD COLUMN b integer NOT NULL DEFAULT 0`)
 
       await expect(startTarget(chain.url, [itemsWithRequired])).rejects.toThrowErrorMatchingInlineSnapshot(`
@@ -1973,10 +1973,21 @@ describe('Drizzle target', () => {
       },
     )
 
-    test('starts when the pipe role cannot comment on the snapshot table', async ({ portal: serve, pipeRole }) => {
+    // Without the comments, the column is taken by its name, so a replaced column needs the documented procedure.
+    test('follows a replaced column after the pipe role gets the snapshot table', async ({
+      portal: serve,
+      pipeRole,
+    }) => {
       const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
+      const commented = async () => {
+        const res = await execute(
+          `SELECT count(*)::int AS commented FROM pg_attribute a WHERE a.attrelid = 'items__snapshots'::regclass AND col_description(a.attrelid, a.attnum) IS NOT NULL`,
+        )
 
-      await startTarget(chain.url, [itemsBefore])
+        return res.rows[0]?.['commented']
+      }
+
+      await writeBeforeFork(chain.url)
       await execute(`
         COMMENT ON COLUMN items__snapshots.item_id IS NULL;
         COMMENT ON COLUMN items__snapshots.a IS NULL;
@@ -1987,16 +1998,18 @@ describe('Drizzle target', () => {
         GRANT SELECT, INSERT, UPDATE, DELETE ON items__snapshots TO ${pipeRole.name};
       `)
 
-      await evmPortalStream({
-        id: 'test',
-        portal: chain.url,
-        outputs: blockDecoder({ from: 0, to: 2 }),
-      }).pipeTo(drizzleTarget({ db: pipeRole.db, tables: [itemsBefore], onData: async () => {} }))
+      await writeBeforeFork(chain.url, itemsBefore, { database: pipeRole.db })
+      expect(await commented()).toBe(0)
 
-      const identities = await execute(
-        `SELECT count(*)::int AS commented FROM pg_attribute a WHERE a.attrelid = 'items__snapshots'::regclass AND col_description(a.attrelid, a.attnum) IS NOT NULL`,
-      )
-      expect(identities.rows).toEqual([{ commented: 0 }])
+      await execute(`
+        ALTER TABLE items DROP COLUMN a;
+        ALTER TABLE items ADD COLUMN a integer NOT NULL DEFAULT 100;
+        ALTER TABLE items__snapshots OWNER TO ${pipeRole.name};
+        ALTER TABLE items__snapshots DROP COLUMN a;
+      `)
+
+      expect(await itemAfterRollback(chain, itemsBefore, pipeRole.db)).toEqual({ itemId: 1, a: 100 })
+      expect(await commented()).toBe(2)
     })
 
     withPortal('gives each snapshot column the attnum of its tracked column', async ({ portal: serve }) => {

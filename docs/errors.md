@@ -515,8 +515,14 @@ first start after the SDK upgrade, drop that column from the snapshot table befo
 
 The comment needs the owner of the snapshot table. When the pipe role only has `INSERT`, `UPDATE`,
 `DELETE` and `SELECT` on it, the target cannot write the comments and also takes each column by its
-name. With such a role, drop a column that a migration removed and added again from the snapshot
-table before the next start.
+name. Such a role also cannot change the snapshot table after a schema change. Before the next start
+after a schema change:
+
+1. Make the pipe role the owner of the snapshot table:
+   `ALTER TABLE "<table>__snapshots" OWNER TO "<pipe role>"`.
+2. If the migration removed a column and added it again with the same name, drop that column from
+   the snapshot table.
+3. Start the pipe. The target adds the column again, fills it, and writes the comments.
 
 ### E2112 · Snapshot table name finds a different table
 
