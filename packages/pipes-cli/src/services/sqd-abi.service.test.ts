@@ -4,7 +4,7 @@ import path from 'node:path'
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { SqdAbiService, parseEvents } from './sqd-abi.js'
+import { SqdAbiService, parseEvents, svmContractData } from './sqd-abi.js'
 
 describe('SQD Typegen Service', () => {
   const PROJECT_NAME = 'my-project'
@@ -175,5 +175,14 @@ describe('parseEvents', () => {
     const names = parseEvents(abi)[0]!.inputs.map(({ name }) => name)
 
     expect(names).toEqual(['_0', 'amount', '_2'])
+  })
+})
+
+describe('svmContractData', () => {
+  // fetchIdl gives no IDL for a program such as Raydium AMM v4. The message must say that, not the internal TypeError.
+  it.each([null, undefined])('says that the program has no IDL on chain when the IDL is %s', (idl) => {
+    expect(() => svmContractData('675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8', idl)).toThrow(
+      'The program 675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8 has no Anchor IDL on chain.',
+    )
   })
 })

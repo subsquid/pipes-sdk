@@ -6,7 +6,8 @@ CREATE TABLE IF NOT EXISTS token_balances (
     account String,
     token_address String,
     owner String,
-    amount Float64,
+    amount Decimal(38, 18),
+    sign Int8 DEFAULT 1,
     INDEX _sqd_rollback_idx block_number TYPE minmax GRANULARITY 1
-) ENGINE = ReplacingMergeTree()
+) ENGINE = CollapsingMergeTree(sign)
 ORDER BY (block_number, transaction_index, account);

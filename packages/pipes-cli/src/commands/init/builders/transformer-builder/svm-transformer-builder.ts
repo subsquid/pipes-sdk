@@ -13,7 +13,7 @@ export const template = `{{#deduplicatedImports}}
 export async function main() {
   await solanaPortalStream({
     id: '{{pipeId}}',
-    portal: 'https://portal.sqd.dev/datasets/{{network}}',
+    portal: { url: 'https://portal.sqd.dev/datasets/{{network}}', apiKey: env.PORTAL_API_KEY },
     outputs: {
 {{#transformerTemplates}}
       {{{templateId}}},

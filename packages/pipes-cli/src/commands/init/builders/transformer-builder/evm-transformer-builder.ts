@@ -14,13 +14,13 @@ export async function main() {
 {{^rpcFallback}}
   await evmPortalStream({
     id: '{{pipeId}}',
-    portal: 'https://portal.sqd.dev/datasets/{{network}}',
+    portal: { url: 'https://portal.sqd.dev/datasets/{{network}}', apiKey: env.PORTAL_API_KEY },
 {{/rpcFallback}}
 {{#rpcFallback}}
   await evmStream({
     id: '{{pipeId}}',
     source: [
-      'https://portal.sqd.dev/datasets/{{network}}',
+      { url: 'https://portal.sqd.dev/datasets/{{network}}', apiKey: env.PORTAL_API_KEY },
       { type: 'rpc', url: env.RPC_URL, name: 'rpc-fallback' },
     ],
 {{/rpcFallback}}

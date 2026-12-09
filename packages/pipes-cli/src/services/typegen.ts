@@ -2,8 +2,11 @@ import { execSync } from 'node:child_process'
 
 import { COMMAND_MAX_BUFFER, commandOutput } from '~/utils/command-output.js'
 
-/** One typegen run: the contract, and the command that generates its types from the project folder. */
-export type TypegenRun = { address: string; command: string }
+/**
+ * One typegen run: the contract, and the command that generates its types from the project folder.
+ * `idlFileCommand` generates the same types from a local IDL file, for a program with no IDL on chain.
+ */
+export type TypegenRun = { address: string; command: string; idlFileCommand?: string }
 
 export type TypegenFailure = TypegenRun & { cause: string }
 
@@ -11,6 +14,11 @@ export type TypegenFailure = TypegenRun & { cause: string }
 export class TypegenError extends Error {
   constructor(readonly failures: TypegenFailure[]) {
     const lines = failures.map(({ address, cause }) => `  - ${address}: ${cause}`)
+    const idlFileCommands = failures.flatMap(({ idlFileCommand }) => (idlFileCommand ? [`  ${idlFileCommand}`] : []))
+    const idlFileHint =
+      idlFileCommands.length > 0
+        ? ['If a program has no IDL on chain, get its IDL JSON file and give the file to typegen:', ...idlFileCommands]
+        : []
 
     super(
       [
@@ -18,6 +26,7 @@ export class TypegenError extends Error {
         ...lines,
         'Fix the cause, then run these commands in the project folder:',
         ...failures.map(({ command }) => `  ${command}`),
+        ...idlFileHint,
       ].join('\n'),
     )
     this.name = 'TypegenError'

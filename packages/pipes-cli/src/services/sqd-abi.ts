@@ -259,9 +259,11 @@ class SvmAbiService extends AbiService {
   private static SERVICE_URL = 'https://api.mainnet-beta.solana.com'
 
   override generateTypes(projectPath: string, contractAddresses: string[]): void {
+    // The `#<address>` fragment names the output folder, which the generated imports use.
     const runs = contractAddresses.map((address) => ({
       address,
       command: `npx --yes @subsquid/solana-typegen@latest ${CONTRACTS_DIR} ${address}`,
+      idlFileCommand: `npx --yes @subsquid/solana-typegen@latest ${CONTRACTS_DIR} path/to/idl.json#${address}`,
     }))
 
     runTypegen(projectPath, runs)
@@ -273,34 +275,42 @@ class SvmAbiService extends AbiService {
 
   private async fetchSvmContractData(address: string) {
     const checksumAddress = toSvmAddress(address)
-    const idl = await this.fetchContractIdl(checksumAddress)
 
-    return {
-      contractName: toCamelCase(idl?.name || idl.metadata?.name || `contract_${idl.address}`),
-      contractAddress: checksumAddress,
-
-      contractEvents: idl.instructions.map((i: SvmInstruction) => ({
-        name: toCamelCase(i.name),
-        type: 'event',
-        inputs: [
-          ...i.args
-            .map<RawAbiItem>(({ name, type }) => ({
-              name: toCamelCase(name),
-              type,
-            }))
-            .filter((a) => typeof a.type !== 'object'),
-          ...i.accounts.map<RawAbiItem>(({ name }) => ({
-            name: toCamelCase(name),
-            type: 'publicKey',
-          })),
-        ],
-      })),
-    }
+    return svmContractData(checksumAddress, await this.fetchContractIdl(checksumAddress))
   }
 
   private async fetchContractIdl(address: Address): Promise<any> {
     const client = new RpcClient({ url: SvmAbiService.SERVICE_URL })
     return await fetchIdl(client, address)
+  }
+}
+
+/** The instructions of a program, from its Anchor IDL. `idl` is empty when the program has no IDL on chain. */
+export function svmContractData(address: string, idl: any): ContractMetadata {
+  if (!idl) {
+    throw new Error(`The program ${address} has no Anchor IDL on chain.`)
+  }
+
+  return {
+    contractName: toCamelCase(idl.name || idl.metadata?.name || `contract_${idl.address}`),
+    contractAddress: address,
+
+    contractEvents: idl.instructions.map((i: SvmInstruction) => ({
+      name: toCamelCase(i.name),
+      type: 'event',
+      inputs: [
+        ...i.args
+          .map<RawAbiItem>(({ name, type }) => ({
+            name: toCamelCase(name),
+            type,
+          }))
+          .filter((a) => typeof a.type !== 'object'),
+        ...i.accounts.map<RawAbiItem>(({ name }) => ({
+          name: toCamelCase(name),
+          type: 'publicKey',
+        })),
+      ],
+    })),
   }
 }
 

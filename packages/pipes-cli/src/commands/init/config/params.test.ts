@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import { Config } from '~/types/init.js'
 
+import { BlockRangeSchema } from '../templates/contract-params.js'
 import { getTemplate } from '../templates/registry.js'
 import { configJsonSchema, configJsonSchemaRaw } from './params.js'
 
@@ -288,6 +289,84 @@ describe('--config params schema', () => {
         // A deployment without an explicit range gets the schema default.
         deployments: [{ address: '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', range: { from: 'latest' } }],
       },
+    })
+  })
+
+  describe('tokenBalances', () => {
+    const svmConfig = {
+      projectFolder: './balances',
+      networkType: 'svm',
+      defaultNetwork: 'solana-mainnet',
+      packageManager: 'pnpm',
+      target: 'clickhouse',
+    }
+
+    it('takes a slot range', () => {
+      const range = { from: '400,000,000', to: '400,000,199' }
+      const parsed = configJsonSchema.parse({
+        ...svmConfig,
+        templates: [{ templateId: 'tokenBalances', params: { range } }],
+      })
+
+      expect(parsed.templates[0]!.params).toEqual({ range })
+    })
+
+    // A pipes.config.json written before the template had params has none.
+    it('gives the default range to a config without params', () => {
+      const parsed = configJsonSchema.parse({ ...svmConfig, templates: [{ templateId: 'tokenBalances' }] })
+
+      expect(parsed.templates[0]!.params).toEqual({ range: { from: '372,195,730' } })
+    })
+
+    it('accepts a block number, `latest` and a date as a bound', () => {
+      for (const from of ['400_000_000', ' 400_000_000 ', 'latest', '2024-01-01T00:00:00Z']) {
+        const range = { from, to: '+1,000' }
+        const parsed = configJsonSchema.parse({
+          ...svmConfig,
+          templates: [{ templateId: 'tokenBalances', params: { range } }],
+        })
+
+        expect(parsed.templates[0]!.params).toEqual({ range })
+      }
+    })
+
+    // The SDK reads " +100" as block 100. Without the space, "+100" is 100 blocks after `from`.
+    it('keeps the spaces of a bound', () => {
+      const range = { from: '50', to: ' +100' }
+      const parsed = configJsonSchema.parse({
+        ...svmConfig,
+        templates: [{ templateId: 'tokenBalances', params: { range } }],
+      })
+
+      expect(parsed.templates[0]!.params).toEqual({ range })
+    })
+
+    it('rejects a range that the SDK rejects', () => {
+      const range = { from: 'latest', to: '2024-01-01' }
+      const templates = [{ templateId: 'tokenBalances', params: { range } }]
+
+      expect(() => configJsonSchema.parse({ ...svmConfig, templates })).toThrow(/Cannot use a Date for 'to'/)
+    })
+
+    it('rejects a bound that is not a block number for the SDK', () => {
+      const templates = [{ templateId: 'tokenBalances', params: { range: { from: '1 000' } } }]
+
+      expect(() => configJsonSchema.parse({ ...svmConfig, templates })).toThrow(/Can't parse a block number from/)
+    })
+
+    // The renderer puts the bound into a quoted string of the generated code
+    it('rejects a bound that would break the quoted string', () => {
+      for (const from of ['100\n0', "100'", '100\\']) {
+        const templates = [{ templateId: 'tokenBalances', params: { range: { from } } }]
+
+        expect(() => configJsonSchema.parse({ ...svmConfig, templates })).toThrow(/Expected a block number/)
+      }
+    })
+
+    it('gives one issue, at the path of the bound, for a bound with a wrong character', () => {
+      const issuePaths = BlockRangeSchema.safeParse({ from: '100\n0' }).error?.issues.map((issue) => issue.path)
+
+      expect(issuePaths).toEqual([['from']])
     })
   })
 

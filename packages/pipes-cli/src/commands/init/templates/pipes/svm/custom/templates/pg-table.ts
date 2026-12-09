@@ -25,6 +25,8 @@ export const {{schemaName}} = pgTable(
   {
     blockNumber: integer().notNull(),
     transactionIndex: integer().notNull(),
+    // The default lets a migration add the column to a table that has rows
+    signature: varchar({ length: 88 }).notNull().default(''),
     instructionAddress: varchar().notNull(),
     programId: varchar({ length: 44 }).notNull(),
     timestamp: bigint({ mode: 'number' }).notNull(),

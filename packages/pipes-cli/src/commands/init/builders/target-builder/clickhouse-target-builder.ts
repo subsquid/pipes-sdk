@@ -4,7 +4,7 @@ import type { Config, NetworkType } from '~/types/init.js'
 
 import { clickhouseDefaults } from '../../templates/config-files/dynamic/docker-compose.js'
 import { type RenderedTemplate, renderTemplates } from '../render-templates.js'
-import { rpcEnvFileLine, rpcEnvSchemaField } from './rpc-env.js'
+import { portalEnvFileLines, rpcEnvFileLine, rpcEnvSchemaField } from './rpc-env.js'
 import type { TargetArtifacts, TargetBuildOptions, TargetFile } from './target-artifacts.js'
 import { insertEntries, uniqueTables } from './target-tables.js'
 
@@ -65,6 +65,7 @@ const env = z.object({
   CLICKHOUSE_PASSWORD: z.string(),
   CLICKHOUSE_URL: z.string(),
   CLICKHOUSE_DATABASE: z.string(),
+  PORTAL_API_KEY: z.string().optional(),
 ${rpcEnvSchemaField(config)}}).parse(process.env)
 `
 }
@@ -74,7 +75,7 @@ function renderEnvFile(config: Config<NetworkType>, options?: TargetBuildOptions
 CLICKHOUSE_DATABASE=${clickhouseDefaults.db}
 CLICKHOUSE_USER=${clickhouseDefaults.user}
 CLICKHOUSE_PASSWORD=${clickhouseDefaults.password}
-${rpcEnvFileLine(config, options?.rpcUrl)}`
+${portalEnvFileLines}${rpcEnvFileLine(config, options?.rpcUrl)}`
 }
 
 function renderTargetCode(rendered: RenderedTemplate[]): string {

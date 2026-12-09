@@ -35,6 +35,13 @@ describe('svm customTemplate', () => {
     expect(artifacts.decoderIds).toContain('custom')
   })
 
+  // Without a default, drizzle-kit cannot add the column to a table that has rows
+  it('render() gives the Postgres signature column a default', () => {
+    const artifacts = customTemplate.render({ contracts: [whirlpool] }, ctx)
+
+    expect(artifacts.postgresSchema).toContain(`signature: varchar({ length: 88 }).notNull().default('')`)
+  })
+
   it('render() imports typegen output from the reference deployment for every decoder group', () => {
     const twoDeployments = {
       ...whirlpool,

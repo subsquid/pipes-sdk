@@ -6,7 +6,7 @@ import { postgresDefaults } from '../../templates/config-files/dynamic/docker-co
 import { drizzleConfigTemplate } from '../../templates/config-files/static/drizzle-config.js'
 import { type RenderedTemplate, renderTemplates } from '../render-templates.js'
 import { renderSchemasTemplate } from '../schema-builder/index.js'
-import { rpcEnvFileLine, rpcEnvSchemaField } from './rpc-env.js'
+import { portalEnvFileLines, rpcEnvFileLine, rpcEnvSchemaField } from './rpc-env.js'
 import type { TargetArtifacts, TargetBuildOptions } from './target-artifacts.js'
 import { insertEntries, uniqueSchemaNames } from './target-tables.js'
 
@@ -41,6 +41,7 @@ import { z } from 'zod'
 
 const env = z.object({
   DB_CONNECTION_STR: z.string(),
+  PORTAL_API_KEY: z.string().optional(),
 ${rpcEnvSchemaField(config)}}).parse(process.env)
 `
 }
@@ -53,7 +54,7 @@ function renderTargetCode(rendered: RenderedTemplate[]): string {
 }
 
 function renderEnvFile(config: Config<NetworkType>, options?: TargetBuildOptions): string {
-  return `DB_CONNECTION_STR=postgresql://${postgresDefaults.user}:${postgresDefaults.password}@localhost:${postgresDefaults.port}/${postgresDefaults.db}\n${rpcEnvFileLine(config, options?.rpcUrl)}`
+  return `DB_CONNECTION_STR=postgresql://${postgresDefaults.user}:${postgresDefaults.password}@localhost:${postgresDefaults.port}/${postgresDefaults.db}\n${portalEnvFileLines}${rpcEnvFileLine(config, options?.rpcUrl)}`
 }
 
 function renderSchemasFile(rendered: RenderedTemplate[]): string {

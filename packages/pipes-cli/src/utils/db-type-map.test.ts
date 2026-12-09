@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { DbMappingError, evmToClickhouseType, evmToPostgresType } from './db-type-map.js'
+import { DbMappingError, evmToClickhouseType, evmToPostgresType, svmToClickhouseType } from './db-type-map.js'
 
 describe('evmToPostgresType', () => {
   it('maps well-known scalar types', () => {
@@ -39,5 +39,13 @@ describe('evmToClickhouseType', () => {
 
   it('throws DbMappingError for unknown non-array types', () => {
     expect(() => evmToClickhouseType('nope')).toThrow(DbMappingError)
+  })
+})
+
+describe('svmToClickhouseType', () => {
+  // A FixedString pads a base58 key that is shorter than the column with NUL bytes.
+  it('maps a public key to String', () => {
+    expect(svmToClickhouseType('publicKey')).toBe('String')
+    expect(svmToClickhouseType('pubkey')).toBe('String')
   })
 })

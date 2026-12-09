@@ -2,13 +2,21 @@ import { describe, expect, it } from 'vitest'
 
 import type { PackageManager } from '~/types/init.js'
 
+import { FakeProjectWriter } from '../testing/fake-project-writer.js'
 import { makeTestContext } from '../testing/make-context.js'
 import { installDependenciesStage } from './install-dependencies.js'
 
+const packageJson = '{\n  "name": "proj",\n  "private": true\n}'
+
+function pinnedContext(version: string, packageManager: PackageManager = 'pnpm') {
+  const writer = new FakeProjectWriter('/tmp/proj', { 'package.json': packageJson })
+  writer.commandStdout[`${packageManager} --version`] = version
+
+  return makeTestContext({ packageManager, writer })
+}
+
 describe('installDependenciesStage', () => {
   it.each<[PackageManager, string]>([
-    ['pnpm', 'pnpm install'],
-    ['yarn', 'yarn install'],
     ['npm', 'npm install'],
     ['bun', 'bun install'],
   ])('runs `%s install` for %s package manager', async (pm, expectedCommand) => {
@@ -17,5 +25,61 @@ describe('installDependenciesStage', () => {
     await installDependenciesStage.run(ctx)
 
     expect(writer.executeCommandCalls).toEqual([expectedCommand])
+  })
+
+  // Without the pin, corepack in the Docker image takes the newest pnpm.
+  it('pins the local pnpm version in package.json, then installs', async () => {
+    const { ctx, writer } = pinnedContext('12.26.0\n')
+
+    await installDependenciesStage.run(ctx)
+
+    const written = writer.createFileCalls.find((c) => c.relativePath === 'package.json')!
+    expect(writer.executeCommandCalls).toEqual(['pnpm --version', 'pnpm install'])
+    expect(JSON.parse(written.content)).toEqual({ name: 'proj', private: true, packageManager: 'pnpm@12.26.0' })
+  })
+
+  // Without the pin, corepack in the Docker image takes Yarn 1, which has no `workspaces focus`.
+  it('pins the local Yarn version in package.json, then installs', async () => {
+    const { ctx, writer } = pinnedContext('4.19.0\n', 'yarn')
+
+    await installDependenciesStage.run(ctx)
+
+    const written = writer.createFileCalls.find((c) => c.relativePath === 'package.json')!
+    expect(writer.executeCommandCalls).toEqual(['yarn --version', 'yarn install'])
+    expect(JSON.parse(written.content)).toEqual({ name: 'proj', private: true, packageManager: 'yarn@4.19.0' })
+  })
+
+  it('does not pin a pnpm version that it cannot read', async () => {
+    const { ctx, writer } = pinnedContext('not a version\n')
+
+    await installDependenciesStage.run(ctx)
+
+    expect(writer.createFileCalls).toEqual([])
+    expect(writer.executeCommandCalls).toEqual(['pnpm --version', 'pnpm install'])
+  })
+
+  it('does not pin pnpm when the project has no package.json', async () => {
+    const { ctx, writer } = makeTestContext({ packageManager: 'pnpm' })
+    writer.commandStdout['pnpm --version'] = '12.26.0\n'
+
+    await installDependenciesStage.run(ctx)
+
+    expect(writer.createFileCalls).toEqual([])
+  })
+
+  it('keeps the warnings of the install to show them after the spinner', async () => {
+    const { ctx, writer } = makeTestContext({ packageManager: 'npm' })
+    writer.commandStdout['npm install'] = [
+      'npm warn deprecated inflight@1.0.6: This module is not supported',
+      'added 120 packages in 3s',
+      ' WARN  1 deprecated subdependencies found: glob@7.2.3',
+    ].join('\n')
+
+    await installDependenciesStage.run(ctx)
+
+    expect(ctx.installWarnings).toEqual([
+      'npm warn deprecated inflight@1.0.6: This module is not supported',
+      'WARN  1 deprecated subdependencies found: glob@7.2.3',
+    ])
   })
 })

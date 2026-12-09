@@ -10,12 +10,12 @@ export type SnakeTopKeys<T> =
     ? { [K in keyof T as K extends string ? SnakeCase<K> : K]: T[K] }
     : T
 
-export const toSnakeCaseKeys = <T extends Record<string, any>>(obj: T): SnakeTopKeys<T> => {
+export const toSnakeCaseKeys = <T extends object>(obj: T): SnakeTopKeys<T> => {
   const toSnake = (k: string) => k.replace(/[A-Z]/g, (m) => \`_\${m.toLowerCase()}\`)
   return Object.fromEntries(Object.entries(obj).map(([k, v]) => [toSnake(k), v])) as SnakeTopKeys<T>
 }
 
-export const toSnakeCaseKeysArray = <T extends Record<string, any>>(
+export const toSnakeCaseKeysArray = <T extends object>(
   obj: T[],
 ): SnakeTopKeys<T>[] => {
   return obj.map((o) => toSnakeCaseKeys(o))
@@ -29,7 +29,7 @@ export function serializeJsonWithBigInt(obj: unknown): string {
 `
 
 export const evmEventEnricherUtilsTemplate = `
-import { type EventResponse, Events } from '@subsquid/pipes/evm'
+import type { DecodedEvent, EventResponse, Events } from '@subsquid/pipes/evm'
 
 export type ExtendEventResponse<ER extends EventResponse<Events, string[]>, Extra extends object> = {
   [K in keyof ER]: ER[K] extends Array<infer E> ? Array<E & Extra> : never
@@ -48,7 +48,7 @@ export function enrichEvents<T extends EventResponse<Events, string[]>>(obj: T):
 
   for (const key in obj) {
     const value = obj[key]
-    result[key] = (value as any[]).map((v) => ({
+    result[key] = (value as DecodedEvent[]).map((v) => ({
       ...v.event,
       blockNumber: v.block.number,
       txHash: v.rawEvent.transactionHash,
@@ -72,6 +72,8 @@ export type ExtendEventResponse<ER extends EventResponse<Instructions>, Extra ex
 export interface EnrichedSvmEventMeta {
   blockNumber: number
   transactionIndex: number
+  /** The first signature of the transaction, which identifies it */
+  signature: string
   instructionAddress: string
   programId: string
   timestamp: number // unix seconds
@@ -90,9 +92,10 @@ export function enrichEvents<T extends EventResponse<Instructions>>(
       blockNumber: v.block.number,
       programId: v.rawInstruction.programId,
       transactionIndex: v.transaction.transactionIndex,
+      signature: v.transaction.signatures[0] ?? '',
       instructionAddress: v.rawInstruction.instructionAddress.join('.'),
       timestamp: new Date(v.timestamp).getTime() / 1000,
-    })) as any
+    })) as ExtendEventResponse<T, EnrichedSvmEventMeta>[typeof key]
   }
 
   return result

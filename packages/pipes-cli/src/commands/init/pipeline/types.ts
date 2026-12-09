@@ -19,6 +19,8 @@ export type InitContext = {
    * gets a blank RPC_URL= placeholder when config.rpcFallback is on.
    */
   rpcUrl?: string
+  /** Warnings of the package manager install, to show after the spinner stops. */
+  installWarnings?: string[]
 }
 
 export type InitStage = {

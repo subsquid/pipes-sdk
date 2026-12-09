@@ -193,7 +193,7 @@ const solidityToPostgresTypes = {
 
 // Solana program (Anchor/IDL-ish) -> ClickHouse types
 // Notes:
-// - pubkey = 32 bytes. If you store base58 strings instead, use LowCardinality(String).
+// - pubkey is stored as its base58 string.
 // - i128/u128 aren’t native in JS but are common in Anchor types; ClickHouse supports Int128/UInt128.
 // - "string"/"bytes"/Vec<u8> are best as String (for raw bytes you may want base64).
 export const svmToClickhouseTypes = {
@@ -217,10 +217,10 @@ export const svmToClickhouseTypes = {
   // Boolean
   bool: 'Bool',
 
-  // Pubkey / Address (raw 32 bytes). `pubkey` is accepted as an alias because
-  // some IDL dumps lowercase it.
-  publicKey: 'FixedString(86)',
-  pubkey: 'FixedString(86)',
+  // Pubkey / Address as a base58 string (32 to 44 characters). A FixedString pads a shorter value with NUL bytes.
+  // `pubkey` is accepted as an alias because some IDL dumps lowercase it.
+  publicKey: 'String',
+  pubkey: 'String',
 
   // Common Solana primitives
   // unix timestamp in seconds (i64)

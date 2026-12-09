@@ -61,6 +61,8 @@ export class InitHandler {
       spinner.succeed(`${this.config.projectFolder} project initialized successfully`)
     }
 
+    this.reportInstallWarnings(ctx.installWarnings ?? [])
+
     console.log(this.nextStepsMessage(failures))
 
     return failures
@@ -80,6 +82,22 @@ export class InitHandler {
     }
   }
 
+  private reportInstallWarnings(warnings: string[]): void {
+    if (warnings.length === 0) {
+      return
+    }
+
+    console.log('')
+    console.log(this.installWarningsMessage(warnings))
+  }
+
+  installWarningsMessage(warnings: string[]): string {
+    const title = `  ${chalk.yellow('⚠')} ${chalk.bold(`${this.config.packageManager} install`)} printed warnings:`
+    const lines = warnings.map((warning) => chalk.gray(`    ${warning}`))
+
+    return [title, ...lines].join('\n')
+  }
+
   nextStepsMessage(failures: StageFailure[] = []): string {
     const sep = `${chalk.green('─'.repeat(64))}`
     const installFailed = failures.some((failure) => failure.stageId === 'install-dependencies')
@@ -95,10 +113,16 @@ export class InitHandler {
       : ''
 
     const typegenCommands = typegen?.failures.map(({ command }) => `    ${chalk.gray.italic(command)}`).join('\n')
+    const idlFileCommands = typegen?.failures.flatMap(({ idlFileCommand }) =>
+      idlFileCommand ? [`    ${chalk.gray.italic(idlFileCommand)}`] : [],
+    )
+    const idlFileHint = idlFileCommands?.length
+      ? `\n  If a program has no IDL on chain, get its IDL JSON file and give the file to typegen:\n${idlFileCommands.join('\n')}`
+      : ''
     const typegenFirst = typegen
       ? `  ${chalk.bold.yellow('⚠ FIRST — GENERATE CONTRACT TYPES')}
   The project does not compile without them (see the error above). Once you've fixed the cause, run in the project folder:
-${typegenCommands}
+${typegenCommands}${idlFileHint}
 
 `
       : ''

@@ -35,7 +35,8 @@ export const fixtures = {
 
   svmCustom: (contracts: any[]) => configured('svm', 'custom', { contracts }),
 
-  tokenBalances: () => configured('svm', 'tokenBalances', undefined),
+  tokenBalances: (overrides: Partial<{ range: { from: string; to?: string } }> = {}) =>
+    configured('svm', 'tokenBalances', { range: overrides.range ?? { from: '372,195,730' } }),
 }
 
 export const wethContract = {

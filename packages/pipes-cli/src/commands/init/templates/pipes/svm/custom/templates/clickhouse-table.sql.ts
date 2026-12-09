@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS {{tableName}} (
   -- Event metadata
   block_number UInt64,
   transaction_index UInt32,
+  signature String,
   instruction_address String,
   program_id String,
   timestamp DateTime CODEC (DoubleDelta, ZSTD),

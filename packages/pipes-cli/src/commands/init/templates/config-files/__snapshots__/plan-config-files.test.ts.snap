@@ -16,12 +16,12 @@ exports[`planConfigFiles > package.json snapshots per (packageManager, target) >
     "@clickhouse/client": "^1.25.0",
     "@subsquid/evm-abi": "0.3.1",
     "@subsquid/evm-codec": "0.3.0",
-    "@subsquid/pipes": "^1.0.0-beta.14",
+    "@subsquid/pipes": "1.0.0-beta.14",
     "dotenv": "^18.0.10",
     "zod": "^4.3.4"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.3.4",
+    "@biomejs/biome": "2.6.10",
     "@types/node": "^22.14.1",
     "tsup": "^8.5.0",
     "tsx": "^4.20.6",
@@ -46,12 +46,12 @@ exports[`planConfigFiles > package.json snapshots per (packageManager, target) >
     "@clickhouse/client": "^1.25.0",
     "@subsquid/evm-abi": "0.3.1",
     "@subsquid/evm-codec": "0.3.0",
-    "@subsquid/pipes": "^1.0.0-beta.14",
+    "@subsquid/pipes": "1.0.0-beta.14",
     "dotenv": "^18.0.10",
     "zod": "^4.3.4"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.3.4",
+    "@biomejs/biome": "2.6.10",
     "@types/node": "^22.14.1",
     "tsup": "^8.5.0",
     "tsx": "^4.20.6",
@@ -78,7 +78,7 @@ exports[`planConfigFiles > package.json snapshots per (packageManager, target) >
   "dependencies": {
     "@subsquid/evm-abi": "0.3.1",
     "@subsquid/evm-codec": "0.3.0",
-    "@subsquid/pipes": "^1.0.0-beta.14",
+    "@subsquid/pipes": "1.0.0-beta.14",
     "dotenv": "^18.0.10",
     "drizzle-kit": "^0.31.11",
     "drizzle-orm": "^0.45.4",
@@ -86,7 +86,7 @@ exports[`planConfigFiles > package.json snapshots per (packageManager, target) >
     "zod": "^4.3.4"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.3.4",
+    "@biomejs/biome": "2.6.10",
     "@types/node": "^22.14.1",
     "tsup": "^8.5.0",
     "tsx": "^4.20.6",
@@ -106,12 +106,12 @@ export type SnakeTopKeys<T> =
     ? { [K in keyof T as K extends string ? SnakeCase<K> : K]: T[K] }
     : T
 
-export const toSnakeCaseKeys = <T extends Record<string, any>>(obj: T): SnakeTopKeys<T> => {
+export const toSnakeCaseKeys = <T extends object>(obj: T): SnakeTopKeys<T> => {
   const toSnake = (k: string) => k.replace(/[A-Z]/g, (m) => \`_\${m.toLowerCase()}\`)
   return Object.fromEntries(Object.entries(obj).map(([k, v]) => [toSnake(k), v])) as SnakeTopKeys<T>
 }
 
-export const toSnakeCaseKeysArray = <T extends Record<string, any>>(
+export const toSnakeCaseKeysArray = <T extends object>(
   obj: T[],
 ): SnakeTopKeys<T>[] => {
   return obj.map((o) => toSnakeCaseKeys(o))
@@ -124,7 +124,7 @@ export function serializeJsonWithBigInt(obj: unknown): string {
 }
 
 
-import { type EventResponse, Events } from '@subsquid/pipes/evm'
+import type { DecodedEvent, EventResponse, Events } from '@subsquid/pipes/evm'
 
 export type ExtendEventResponse<ER extends EventResponse<Events, string[]>, Extra extends object> = {
   [K in keyof ER]: ER[K] extends Array<infer E> ? Array<E & Extra> : never
@@ -143,7 +143,7 @@ export function enrichEvents<T extends EventResponse<Events, string[]>>(obj: T):
 
   for (const key in obj) {
     const value = obj[key]
-    result[key] = (value as any[]).map((v) => ({
+    result[key] = (value as DecodedEvent[]).map((v) => ({
       ...v.event,
       blockNumber: v.block.number,
       txHash: v.rawEvent.transactionHash,
@@ -160,7 +160,7 @@ export function enrichEvents<T extends EventResponse<Events, string[]>>(obj: T):
 
 exports[`planConfigFiles > src/utils/index.ts snapshots per (networkType, target) > matches snapshot for 'evm' + 'postgresql' 1`] = `
 "
-import { type EventResponse, Events } from '@subsquid/pipes/evm'
+import type { DecodedEvent, EventResponse, Events } from '@subsquid/pipes/evm'
 
 export type ExtendEventResponse<ER extends EventResponse<Events, string[]>, Extra extends object> = {
   [K in keyof ER]: ER[K] extends Array<infer E> ? Array<E & Extra> : never
@@ -179,7 +179,7 @@ export function enrichEvents<T extends EventResponse<Events, string[]>>(obj: T):
 
   for (const key in obj) {
     const value = obj[key]
-    result[key] = (value as any[]).map((v) => ({
+    result[key] = (value as DecodedEvent[]).map((v) => ({
       ...v.event,
       blockNumber: v.block.number,
       txHash: v.rawEvent.transactionHash,
@@ -205,12 +205,12 @@ export type SnakeTopKeys<T> =
     ? { [K in keyof T as K extends string ? SnakeCase<K> : K]: T[K] }
     : T
 
-export const toSnakeCaseKeys = <T extends Record<string, any>>(obj: T): SnakeTopKeys<T> => {
+export const toSnakeCaseKeys = <T extends object>(obj: T): SnakeTopKeys<T> => {
   const toSnake = (k: string) => k.replace(/[A-Z]/g, (m) => \`_\${m.toLowerCase()}\`)
   return Object.fromEntries(Object.entries(obj).map(([k, v]) => [toSnake(k), v])) as SnakeTopKeys<T>
 }
 
-export const toSnakeCaseKeysArray = <T extends Record<string, any>>(
+export const toSnakeCaseKeysArray = <T extends object>(
   obj: T[],
 ): SnakeTopKeys<T>[] => {
   return obj.map((o) => toSnakeCaseKeys(o))
@@ -232,6 +232,8 @@ export type ExtendEventResponse<ER extends EventResponse<Instructions>, Extra ex
 export interface EnrichedSvmEventMeta {
   blockNumber: number
   transactionIndex: number
+  /** The first signature of the transaction, which identifies it */
+  signature: string
   instructionAddress: string
   programId: string
   timestamp: number // unix seconds
@@ -250,9 +252,10 @@ export function enrichEvents<T extends EventResponse<Instructions>>(
       blockNumber: v.block.number,
       programId: v.rawInstruction.programId,
       transactionIndex: v.transaction.transactionIndex,
+      signature: v.transaction.signatures[0] ?? '',
       instructionAddress: v.rawInstruction.instructionAddress.join('.'),
       timestamp: new Date(v.timestamp).getTime() / 1000,
-    })) as any
+    })) as ExtendEventResponse<T, EnrichedSvmEventMeta>[typeof key]
   }
 
   return result

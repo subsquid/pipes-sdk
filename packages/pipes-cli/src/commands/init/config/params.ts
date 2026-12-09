@@ -4,7 +4,10 @@ import { NetworkType, packageManagerTypes, targetTypes } from '~/types/init.js'
 
 import { TemplateNotFoundError } from '../init.errors.js'
 import { getTemplate, getTemplates } from '../templates/registry.js'
+import type { Template } from '../templates/template.js'
 import { getPortalNetworkSlugs } from './networks.js'
+
+type AnyTemplate = Template<NetworkType, any>
 
 /** Canonical hosted location of the `--config` JSON schema (also its `$id`). */
 export const CONFIG_SCHEMA_URL = 'https://cdn.subsquid.io/schemas/pipes_cli_config.json'
@@ -15,7 +18,7 @@ function getTemplateSchemas<N extends NetworkType>(networkType: N) {
     z
       .object({
         templateId: z.literal(template.id),
-        ...(template.paramsSchema ? { params: template.paramsSchema } : {}),
+        ...(template.paramsSchema ? { params: paramsSchemaOf(template) } : {}),
       })
       .strict(),
   )
@@ -31,6 +34,13 @@ function getTemplateSchemas<N extends NetworkType>(networkType: N) {
 
   const [first, second, ...rest] = options
   return z.array(z.discriminatedUnion('templateId', [first!, second!, ...rest]))
+}
+
+// A config written before the template had params has none: the defaults apply.
+function paramsSchemaOf(template: AnyTemplate) {
+  const schema = template.paramsSchema!
+
+  return template.defaultParams === undefined ? schema : schema.default(template.defaultParams)
 }
 
 const baseSchemaRaw = z.object({

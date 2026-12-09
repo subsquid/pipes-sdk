@@ -1,7 +1,8 @@
 import type { NetworkType, Target } from '~/types/init.js'
 
 const baseDependencies: Record<string, string> = {
-  '@subsquid/pipes': '^1.0.0-beta.14',
+  // Exact: a later beta can break the generated code.
+  '@subsquid/pipes': '1.0.0-beta.14',
   dotenv: '^18.0.10',
   zod: '^4.3.4',
 }
@@ -27,7 +28,8 @@ const rpcFallbackDependencies: Record<string, string> = {
 
 const baseDevDependencies: Record<string, string> = {
   typescript: '^5.9.2',
-  '@biomejs/biome': '^2.3.4',
+  // Exact: biome.json follows the schema of this version.
+  '@biomejs/biome': '2.6.10',
   tsx: '^4.20.6',
   tsup: '^8.5.0',
   '@types/node': '^22.14.1',

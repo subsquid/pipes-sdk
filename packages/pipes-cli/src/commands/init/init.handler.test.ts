@@ -491,6 +491,27 @@ describe('InitHandler next steps', () => {
     expect(message).toContain('    npx --yes @subsquid/solana-typegen@latest src/contracts/ 675kPX')
   })
 
+  it('gives the command for a local IDL file, for a program with no IDL on chain', () => {
+    const [run] = typegenFailure.error.failures
+    const idlFileCommand = 'npx --yes @subsquid/solana-typegen@latest src/contracts/ path/to/idl.json#675kPX'
+    const failure = { ...typegenFailure, error: new TypegenError([{ ...run!, idlFileCommand }]) }
+
+    const message = handler().nextStepsMessage([failure])
+
+    expect(message).toContain('If a program has no IDL on chain, get its IDL JSON file and give the file to typegen:')
+    expect(message).toContain(`    ${idlFileCommand}`)
+  })
+
+  it('lists the warnings of the package manager install', () => {
+    const warnings = ['WARN  1 deprecated subdependencies found: glob@7.2.3']
+
+    const message = handler()
+      .installWarningsMessage(warnings)
+      .replace(/\u001b\[[0-9;]*m/g, '')
+
+    expect(message).toBe('  ⚠ pnpm install printed warnings:\n    WARN  1 deprecated subdependencies found: glob@7.2.3')
+  })
+
   it('does not say the project is ready when another step failed', () => {
     const lint = { stageId: 'lint-project', label: 'Linting project', error: new Error('lint failed') }
 
