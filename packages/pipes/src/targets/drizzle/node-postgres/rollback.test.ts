@@ -274,6 +274,17 @@ describe('generateTriggerSQL', () => {
         END IF;
 
         IF snapshot IS NULL THEN
+          SELECT array_agg(t.attname) INTO stale_columns
+          FROM pg_attribute t
+          WHERE t.attrelid = tracked AND t.attnum > 0 AND NOT t.attisdropped AND t.attgenerated = ''
+            AND t.attname <> ALL (snapshot_columns);
+
+          IF stale_columns IS NOT NULL THEN
+            RAISE EXCEPTION 'Tracked table % has the columns %, which the Drizzle schema does not. A start with this schema cannot undo a change of these columns. Start the pipe with a Drizzle schema that has these columns.',
+              tracked, stale_columns
+              USING ERRCODE = 'E2113';
+          END IF;
+
           EXECUTE create_table;
           snapshot := to_regclass('"items__snapshots"');
         END IF;
