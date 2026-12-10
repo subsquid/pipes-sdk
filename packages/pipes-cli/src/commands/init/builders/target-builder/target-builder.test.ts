@@ -38,7 +38,8 @@ describe('clickhouse target template builder', () => {
                   output_format_json_named_tuples_as_objects: 1,
                   output_format_json_quote_64bit_floats: 1,
                   output_format_json_quote_64bit_integers: 1,
-                  input_format_skip_unknown_fields: 1,
+                  // ClickHouse skips unknown fields by default. Then a table without a new column drops its values with no error.
+                  input_format_skip_unknown_fields: 0,
               },
           }),
           onStart: async ({ store }) => {
@@ -95,7 +96,8 @@ describe('clickhouse target template builder', () => {
                   output_format_json_named_tuples_as_objects: 1,
                   output_format_json_quote_64bit_floats: 1,
                   output_format_json_quote_64bit_integers: 1,
-                  input_format_skip_unknown_fields: 1,
+                  // ClickHouse skips unknown fields by default. Then a table without a new column drops its values with no error.
+                  input_format_skip_unknown_fields: 0,
               },
           }),
           onStart: async ({ store }) => {
