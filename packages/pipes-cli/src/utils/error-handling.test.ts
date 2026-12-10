@@ -1,16 +1,16 @@
+import { stripVTControlCharacters } from 'node:util'
+
 import { expect, it } from 'vitest'
 
 import { InitHandler } from '~/commands/init/init.handler.js'
 
 import { formatError } from './error-handling.js'
 
-const stripAnsi = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, '')
-
 function configError(config: object): string {
   try {
     InitHandler.parseConfig(JSON.stringify(config))
   } catch (error) {
-    return stripAnsi(formatError(error))
+    return stripVTControlCharacters(formatError(error))
   }
 
   throw new Error('The config is valid')
