@@ -8,7 +8,7 @@ interface TokenBalance {
   account: string
   tokenAddress: string
   owner: string
-  /** The balance in whole tokens, as an exact decimal string */
+  /** The balance in whole tokens, as an exact decimal string. The ClickHouse column keeps 18 decimals. */
   amount: string
 }
 
