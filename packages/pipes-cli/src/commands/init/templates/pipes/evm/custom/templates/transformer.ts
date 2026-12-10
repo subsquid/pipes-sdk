@@ -1,14 +1,18 @@
 import { toCamelCase } from 'drizzle-orm/casing'
 import Mustache from 'mustache'
 
+import type { Target } from '~/types/init.js'
+
 import { uniqueEventKey } from '../../../../../builders/target-builder/shared.js'
+import { storedInputs } from '../../../../../config/column-names.js'
+import { propertyAccess, propertyKey } from '../../../../property-access.js'
 import { type DecoderGrouping } from '../decoder-grouping.js'
 
 export const customContractTemplate = `import { evmEventDecoder } from '@subsquid/pipes/evm'
 {{#imports}}
 import { events as {{{alias}}} } from "./contracts/{{{address}}}.js"
 {{/imports}}
-import { enrichEvents } from './utils/index.js'
+import { eventMetadata } from './utils/index.js'
 
 {{#decoderGroups}}
 const {{{decoderId}}} = evmEventDecoder({
@@ -32,11 +36,24 @@ const {{{decoderId}}} = evmEventDecoder({
     {{uniqueKey}}: {{{eventsAlias}}}.{{name}},
     {{/events}}
   },
-}).pipe(enrichEvents)
+}).pipe((events) => ({
+  // Each row has the columns of its table. A new field needs a new column too.
+  {{#events}}
+  {{{key}}}: events{{{access}}}.map((e) => ({
+    {{#fields}}
+    {{{key}}}: e.event{{{access}}},
+    {{/fields}}
+    ...eventMetadata(e),
+    {{#shared}}
+    contractAddress: e.contract,
+    {{/shared}}
+  })),
+  {{/events}}
+}))
 {{/decoderGroups}}
 `
 
-export function renderTransformer(grouping: DecoderGrouping) {
+export function renderTransformer(grouping: DecoderGrouping, target: Target) {
   // One typegen import per contract, even when its deployments split into several
   // decoder groups — imports are keyed by alias and deduped across groups.
   const imports = new Map<string, string>()
@@ -56,8 +73,15 @@ export function renderTransformer(grouping: DecoderGrouping) {
         return {
           name: e.name,
           uniqueKey,
+          key: propertyKey(uniqueKey),
+          access: propertyAccess(uniqueKey),
           overloaded: uniqueKey !== e.name,
           eventsAlias: alias,
+          shared: grouping.shared,
+          fields: storedInputs(e.inputs, 'evm', target).map(({ name }) => ({
+            key: propertyKey(name),
+            access: propertyAccess(name),
+          })),
         }
       }),
     }

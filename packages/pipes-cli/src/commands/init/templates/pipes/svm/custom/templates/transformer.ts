@@ -1,17 +1,16 @@
 import Mustache from 'mustache'
 
-import { flattenContracts } from '../../../../contract-params.js'
+import type { RawAbiEvent } from '~/services/sqd-abi.js'
+import type { Target } from '~/types/init.js'
+
+import { storedInputs } from '../../../../../config/column-names.js'
+import { type ContractDeployment, flattenContracts } from '../../../../contract-params.js'
+import { propertyAccess, propertyKey } from '../../../../property-access.js'
 import { CustomTemplateParams } from '../template.config.js'
 import { programIdentifiers } from './naming.js'
 
-interface Program {
-  contractName: string
-  contractAddress: string
-  /** Reference-deployment address for the typegen import path. */
-  typegenAddress: string
-  contractEvents: Array<{ name: string }>
-  range: { from: string; to?: string }
-}
+/** A deployment with its range resolved */
+type Program = ContractDeployment & { range: NonNullable<ContractDeployment['range']> }
 
 interface DecoderGroup {
   decoderId: string
@@ -22,14 +21,19 @@ interface DecoderGroup {
   /** `program:` as rendered: the typegen import, with `programId` set to the configured address. */
   program: string
   programs: Program[]
-  instructions: Array<{ contractName: string; name: string; uniqueKey: string }>
+  instructions: Array<{
+    contractName: string
+    name: string
+    uniqueKey: string
+    inputs: RawAbiEvent['inputs']
+  }>
 }
 
 export const customContractTemplate = `import { solanaInstructionDecoder } from '@subsquid/pipes/solana'
 {{#imports}}
 import * as {{{alias}}}Program from "./contracts/{{{address}}}/index.js"
 {{/imports}}
-import { enrichEvents } from './utils/index.js'
+import { instructionMetadata } from './utils/index.js'
 
 {{#decoderGroups}}
 const {{{decoderId}}} = solanaInstructionDecoder({
@@ -46,7 +50,23 @@ const {{{decoderId}}} = solanaInstructionDecoder({
     {{uniqueKey}}: {{contractName}}Program.instructions.{{name}},
     {{/instructions}}
   },
-}).pipe(enrichEvents)
+}).pipe((instructions) => ({
+  // Each row has the columns of its table. A new field needs a new column too.
+  {{#rows}}
+  {{{key}}}: instructions{{{access}}}.map((i) => {
+    {{#hasFields}}
+    const fields = { ...i.instruction.data, ...i.instruction.accounts }
+
+    {{/hasFields}}
+    return {
+      {{#fields}}
+      {{{key}}}: fields{{{access}}},
+      {{/fields}}
+      ...instructionMetadata(i),
+    }
+  }),
+  {{/rows}}
+}))
 {{/decoderGroups}}
 `
 
@@ -109,12 +129,17 @@ function makeGroup(decoderId: string, deployment: Program): DecoderGroup {
     programAlias: alias,
     program,
     programs: [deployment],
-    instructions: deployment.contractEvents.map((e) => ({ contractName: alias, name: e.name, uniqueKey: e.name })),
+    instructions: deployment.contractEvents.map((e) => ({
+      contractName: alias,
+      name: e.name,
+      uniqueKey: e.name,
+      inputs: e.inputs,
+    })),
   }
 }
 
-export function renderTransformer(params: CustomTemplateParams): string {
-  const decoderGroups = buildDecoderGroups(params)
+export function renderTransformer(params: CustomTemplateParams, target: Target): string {
+  const decoderGroups = buildDecoderGroups(params).map((group) => ({ ...group, rows: rowsOf(group, target) }))
 
   // One typegen import per program, deduped across groups and deployments.
   const imports = new Map<string, string>()
@@ -127,5 +152,22 @@ export function renderTransformer(params: CustomTemplateParams): string {
   return Mustache.render(customContractTemplate, {
     decoderGroups,
     imports: [...imports].map(([alias, address]) => ({ alias, address })),
+  })
+}
+
+/** The row of each instruction: the arguments and accounts that its table stores. */
+function rowsOf(group: DecoderGroup, target: Target) {
+  return group.instructions.map((instruction) => {
+    const fields = storedInputs(instruction.inputs, 'svm', target).map(({ name }) => ({
+      key: propertyKey(name),
+      access: propertyAccess(name),
+    }))
+
+    return {
+      key: propertyKey(instruction.uniqueKey),
+      access: propertyAccess(instruction.uniqueKey),
+      hasFields: fields.length > 0,
+      fields,
+    }
   })
 }

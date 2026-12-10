@@ -32,6 +32,7 @@ Use the ${w.member} and ${w.argument} names of the ${w.interface}.`,
  * Compares the events (EVM) or instructions (Solana) of a config with the ABI or IDL of the contract.
  * The table columns and types come from the config, and the rows come from the decoder, so a config
  * that does not agree with the ABI or IDL gives a column that stays empty.
+ * The transformer reads each decoded field by its config name, so a name must be the ABI or IDL name.
  */
 export async function checkContractInputs(config: Config<NetworkType>, source: ContractDataSource): Promise<void> {
   const rules = { w: wording[config.networkType], key: columnKey(config.target), target: config.target }
@@ -56,7 +57,7 @@ export async function checkContractInputs(config: Config<NetworkType>, source: C
   }
 }
 
-// The lookup can fail for a reason that does not make the config wrong, such as a network error. Typegen reports such a failure later.
+// An unchecked config can give a field name that the decoder does not have, and so an empty column
 async function contractData(
   config: Config<NetworkType>,
   contract: ContractParams,
@@ -70,11 +71,10 @@ async function contractData(
     return known
   } catch (error) {
     const cause = error instanceof Error ? error.message : String(error)
-    console.warn(
-      `Could not read the ${wording[config.networkType].interface} of ${contract.contractName}, so the config was not checked against it: ${cause}`,
-    )
 
-    return undefined
+    throw new Error(
+      `Could not read the ${wording[config.networkType].interface} of ${contract.contractName} to check the config: ${cause}\nRun the same command again.`,
+    )
   }
 }
 
@@ -125,12 +125,12 @@ function compareInputs(member: RawAbiEvent, known: RawAbiEvent, { w, key, target
     ]
   }
 
-  const knownByKey = new Map(known.inputs.map((input) => [key(input.name), input]))
+  const knownByName = new Map(known.inputs.map((input) => [input.name, input]))
   const unknown: string[] = []
   const problems: string[] = []
 
   for (const input of member.inputs) {
-    const match = knownByKey.get(key(input.name))
+    const match = knownByName.get(input.name)
     if (!match) {
       unknown.push(`"${input.name}"`)
       continue

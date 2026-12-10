@@ -11,7 +11,7 @@ export function columnKey(target: Target): (name: string) => string {
   return target === 'clickhouse' ? clickhouseColumn : (name) => name
 }
 
-/** The fields that `enrichEvents` writes into each row after the decoded fields. */
+/** The metadata fields that the transformer of a custom template writes into each row, next to the decoded fields. */
 const metadataFields: Record<NetworkType, string[]> = {
   evm: ['blockNumber', 'txHash', 'logIndex', 'timestamp', 'contractAddress'],
   svm: ['blockNumber', 'transactionIndex', 'signature', 'instructionAddress', 'programId', 'timestamp'],

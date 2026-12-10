@@ -13,7 +13,10 @@ import { EvmTransformerBuilder } from './evm-transformer-builder.js'
 import { SvmTransformerBuilder } from './svm-transformer-builder.js'
 
 export class TransformerBuilder<N extends NetworkType> {
-  protected static readonly BASE_IMPORTS = ['import "dotenv/config"', 'import { PipelineStoppedError } from "@subsquid/pipes"']
+  protected static readonly BASE_IMPORTS = [
+    'import "dotenv/config"',
+    'import { PipelineStoppedError } from "@subsquid/pipes"',
+  ]
   private transformerBuilder: BaseTransformerBuilder<NetworkType>
 
   constructor(
@@ -45,6 +48,7 @@ export class TransformerBuilder<N extends NetworkType> {
             network: this.config.defaultNetwork,
             projectPath: this.projectWriter.getAbsolutePath(),
             networkType: this.config.networkType,
+            target: this.config.target,
             abiService,
           })
         }

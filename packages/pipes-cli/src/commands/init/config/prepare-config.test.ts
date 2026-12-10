@@ -85,6 +85,7 @@ describe('prepareConfig — columns', () => {
       network: 'ethereum-mainnet',
       projectPath: '/tmp/proj',
       networkType: 'evm',
+      target: 'clickhouse',
     })
 
     expect(artifacts.decoderIds).toHaveLength(2)

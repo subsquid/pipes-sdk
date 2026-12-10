@@ -33,10 +33,10 @@ export const customTemplate = defineTemplate({
     rangeKnowsAddresses: true,
   }),
   postSetup: customTypegenPostSetup('evm'),
-  render(params) {
+  render(params, ctx) {
     const grouping = getGrouping(params)
     return {
-      transformer: renderTransformer(grouping),
+      transformer: renderTransformer(grouping, ctx.target),
       postgresSchema: renderSchema(grouping),
       clickhouseTable: renderClickhouse(grouping),
       decoderIds: grouping.groups.map((g) => g.decoderId),

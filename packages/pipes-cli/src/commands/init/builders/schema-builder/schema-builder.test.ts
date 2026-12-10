@@ -7,6 +7,7 @@ const ctx = {
   network: 'ethereum-mainnet',
   projectPath: '',
   networkType: 'evm' as const,
+  target: 'clickhouse' as const,
 }
 
 function renderAll(tuples: Array<{ template: any; params: any }>) {

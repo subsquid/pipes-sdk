@@ -40,7 +40,7 @@ describe('SVM Template Builder', () => {
       import path from "node:path";
       import { clickhouseTarget } from "@subsquid/pipes/targets/clickhouse";
       import { createClient } from "@clickhouse/client";
-      import { enrichEvents, serializeJsonWithBigInt, toSnakeCaseKeysArray } from "./utils/index.js";
+      import { instructionMetadata, serializeJsonWithBigInt, toSnakeCaseKeysArray } from "./utils/index.js";
       import * as whirpoolProgram from "./contracts/0x0000000000000000000000000000000000000000/index.js";
 
       const env = z.object({
@@ -63,7 +63,19 @@ describe('SVM Template Builder', () => {
         instructions: {
           Swap: whirpoolProgram.instructions.Swap,
         },
-      }).pipe(enrichEvents)
+      }).pipe((instructions) => ({
+        // Each row has the columns of its table. A new field needs a new column too.
+        Swap: instructions.Swap.map((i) => {
+          const fields = { ...i.instruction.data, ...i.instruction.accounts }
+
+          return {
+            amount0: fields.amount0,
+            amount1: fields.amount1,
+            sqrt_price_x96: fields.sqrt_price_x96,
+            ...instructionMetadata(i),
+          }
+        }),
+      }))
 
       export async function main() {
         await solanaPortalStream({
@@ -88,7 +100,8 @@ describe('SVM Template Builder', () => {
                   output_format_json_named_tuples_as_objects: 1,
                   output_format_json_quote_64bit_floats: 1,
                   output_format_json_quote_64bit_integers: 1,
-                  input_format_skip_unknown_fields: 1,
+                  // ClickHouse skips unknown fields by default. Then a table without a new column drops its values with no error.
+                  input_format_skip_unknown_fields: 0,
               },
           }),
           onStart: async ({ store }) => {
@@ -158,7 +171,7 @@ describe('SVM Template Builder', () => {
         account: string
         tokenAddress: string
         owner: string
-        /** The balance in whole tokens, as an exact decimal string */
+        /** The balance in whole tokens, as an exact decimal string. The ClickHouse column keeps 18 decimals. */
         amount: string
       }
 

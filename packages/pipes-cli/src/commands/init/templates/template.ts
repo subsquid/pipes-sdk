@@ -1,7 +1,7 @@
 import type { z } from 'zod'
 
 import type { SqdAbiService } from '~/services/sqd-abi.js'
-import type { NetworkType } from '~/types/init.js'
+import type { NetworkType, Target } from '~/types/init.js'
 
 /**
  * One insert target of a template: which stream output feeds which SQL table.
@@ -28,6 +28,7 @@ export interface TemplateContext<N extends NetworkType> {
   network: string
   projectPath: string
   networkType: N
+  target: Target
   abiService?: SqdAbiService
 }
 

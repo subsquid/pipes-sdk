@@ -46,18 +46,11 @@ describe('checkContractInputs for Solana', () => {
     expect(idl.getContractData).toHaveBeenCalledWith('svm', 'solana-mainnet', [programAddress])
   })
 
-  it('accepts a name with the same ClickHouse column as the IDL name', async () => {
+  // The transformer reads the decoded field by the config name, also when both names give one ClickHouse column
+  it('refuses a name that is not the IDL name', async () => {
     const snakeCase = { ...swap, inputs: [{ name: 'other_amount_threshold', type: 'u64' }] }
 
-    await expect(checkContractInputs(config('svm', programAddress, [snakeCase]), idl)).resolves.toBeUndefined()
-  })
-
-  it('refuses a name that is not the IDL name for Postgres, because the rows keep the decoded names', async () => {
-    const snakeCase = { ...swap, inputs: [{ name: 'other_amount_threshold', type: 'u64' }] }
-
-    const postgres = { ...config('svm', programAddress, [snakeCase]), target: 'postgresql' as const }
-
-    await expect(checkContractInputs(postgres, idl)).rejects.toThrow(
+    await expect(checkContractInputs(config('svm', programAddress, [snakeCase]), idl)).rejects.toThrow(
       'tracked.swap: no argument "other_amount_threshold". The IDL has: amount, otherAmountThreshold, tokenAuthority',
     )
   })
@@ -203,15 +196,11 @@ describe('checkContractInputs for EVM', () => {
     )
   })
 
-  it('warns and goes on when the ABI lookup fails', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    onTestFinished(() => warn.mockRestore())
+  it('stops when the ABI lookup fails', async () => {
     const offline = { getContractData: vi.fn(async () => Promise.reject(new Error('fetch failed'))) }
 
-    await expect(checkContractInputs(config('evm', tokenAddress, [swap]), offline)).resolves.toBeUndefined()
-
-    expect(warn).toHaveBeenCalledWith(
-      'Could not read the ABI of tracked, so the config was not checked against it: fetch failed',
+    await expect(checkContractInputs(config('evm', tokenAddress, [swap]), offline)).rejects.toThrow(
+      'Could not read the ABI of tracked to check the config: fetch failed\nRun the same command again.',
     )
   })
 

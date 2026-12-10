@@ -95,7 +95,8 @@ describe('EVM Template Builder', () => {
                   output_format_json_named_tuples_as_objects: 1,
                   output_format_json_quote_64bit_floats: 1,
                   output_format_json_quote_64bit_integers: 1,
-                  input_format_skip_unknown_fields: 1,
+                  // ClickHouse skips unknown fields by default. Then a table without a new column drops its values with no error.
+                  input_format_skip_unknown_fields: 0,
               },
           }),
           onStart: async ({ store }) => {
@@ -237,7 +238,8 @@ describe('EVM Template Builder', () => {
                   output_format_json_named_tuples_as_objects: 1,
                   output_format_json_quote_64bit_floats: 1,
                   output_format_json_quote_64bit_integers: 1,
-                  input_format_skip_unknown_fields: 1,
+                  // ClickHouse skips unknown fields by default. Then a table without a new column drops its values with no error.
+                  input_format_skip_unknown_fields: 0,
               },
           }),
           onStart: async ({ store }) => {
@@ -342,7 +344,7 @@ describe('EVM Template Builder', () => {
       import { drizzle } from "drizzle-orm/node-postgres";
       import { weth9ApprovalTable, weth9TransferTable } from "./schemas.js";
       import { events as weth9Events } from "./contracts/0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2.js";
-      import { enrichEvents } from "./utils/index.js";
+      import { eventMetadata } from "./utils/index.js";
 
       const env = z.object({
         DB_CONNECTION_STR: z.string(),
@@ -364,7 +366,21 @@ describe('EVM Template Builder', () => {
           Approval: weth9Events.Approval,
           Transfer: weth9Events.Transfer,
         },
-      }).pipe(enrichEvents)
+      }).pipe((events) => ({
+        // Each row has the columns of its table. A new field needs a new column too.
+        Approval: events.Approval.map((e) => ({
+          src: e.event.src,
+          guy: e.event.guy,
+          wad: e.event.wad,
+          ...eventMetadata(e),
+        })),
+        Transfer: events.Transfer.map((e) => ({
+          src: e.event.src,
+          dst: e.event.dst,
+          wad: e.event.wad,
+          ...eventMetadata(e),
+        })),
+      }))
 
       export async function main() {
         await evmPortalStream({
