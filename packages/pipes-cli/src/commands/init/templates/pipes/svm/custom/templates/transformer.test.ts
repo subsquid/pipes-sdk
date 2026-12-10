@@ -58,7 +58,7 @@ describe('SVM custom transformer', () => {
   })
 
   it('preserves `latest` verbatim (no NaN coercion)', () => {
-    const code = renderTransformer(params([jupiter({ from: 'latest' }), raydium({ from: '200000000' })]))
+    const code = renderTransformer(params([jupiter({ from: 'latest' }), raydium({ from: '200000000' })]), 'clickhouse')
     expect(code).toContain("range: { from: 'latest' }")
     expect(code).toContain("range: { from: '200000000' }")
   })
@@ -72,7 +72,7 @@ describe('SVM custom transformer', () => {
         { address: raydiumAddress, range: { from: '200' } },
       ],
     }
-    const code = renderTransformer(params([twoDeployments]))
+    const code = renderTransformer(params([twoDeployments]), 'clickhouse')
 
     const importLines = code.split('\n').filter((l) => l.includes('from "./contracts/'))
     expect(importLines).toEqual([`import * as jupiterProgram from "./contracts/${jupiterAddress}/index.js"`])
@@ -113,7 +113,7 @@ describe('SVM custom transformer', () => {
     expect(groups.flatMap((g) => g.instructions.map((i) => i.name)).sort()).toEqual(['Claim', 'Swap'])
 
     // each program keeps its own typegen import, at its own address
-    const importLines = renderTransformer(params(contracts))
+    const importLines = renderTransformer(params(contracts), 'clickhouse')
       .split('\n')
       .filter((l) => l.includes('from "./contracts/'))
     expect(importLines).toHaveLength(2)
@@ -150,7 +150,7 @@ describe('multi-deployment programs (Copilot round-2 regression)', () => {
   })
 
   it('binds every deployment to its configured address, the reference one included', () => {
-    const programLines = renderTransformer(params)
+    const programLines = renderTransformer(params, 'clickhouse')
       .split('\n')
       .filter((l) => l.startsWith('  program:'))
 
@@ -158,5 +158,45 @@ describe('multi-deployment programs (Copilot round-2 regression)', () => {
       '  program: { ...jupiterProgram, programId: "Addr1111111111111111111111111111" },',
       '  program: { ...jupiterProgram, programId: "Addr2222222222222222222222222222" },',
     ])
+  })
+})
+
+describe('SVM custom transformer rows', () => {
+  // ClickHouse refuses a field that the table does not have, so a row has exactly the stored columns
+  it('maps each row to the stored arguments and accounts, then the metadata', () => {
+    const route = {
+      name: 'route',
+      type: 'instruction',
+      inputs: [
+        { name: 'inAmount', type: 'u64' },
+        { name: 'user-wallet', type: 'publicKey' },
+        { name: 'signature', type: 'string' },
+      ],
+    }
+
+    const code = renderTransformer(params([jupiter({ from: 'latest' }, [route])]), 'clickhouse')
+
+    expect(code).toContain(
+      [
+        '  route: instructions.route.map((i) => {',
+        '    const fields = { ...i.instruction.data, ...i.instruction.accounts }',
+        '',
+        '    return {',
+        '      inAmount: fields.inAmount,',
+        '      "user-wallet": fields["user-wallet"],',
+        '      ...instructionMetadata(i),',
+        '    }',
+        '  }),',
+      ].join('\n'),
+    )
+  })
+
+  it('declares no field object for an instruction that stores only metadata', () => {
+    const ping = { name: 'ping', type: 'instruction', inputs: [{ name: 'timestamp', type: 'i64' }] }
+
+    const code = renderTransformer(params([jupiter({ from: 'latest' }, [ping])]), 'clickhouse')
+
+    expect(code).not.toContain('const fields')
+    expect(code).toContain('    return {\n      ...instructionMetadata(i),\n    }')
   })
 })

@@ -6,6 +6,8 @@ CREATE TABLE IF NOT EXISTS uniswap_v3_swaps (
     pool String,
     token0 String,
     token1 String,
+    sender String,
+    recipient String,
     amount0 Int256,
     amount1 Int256,
     sqrt_price_x96 UInt256,

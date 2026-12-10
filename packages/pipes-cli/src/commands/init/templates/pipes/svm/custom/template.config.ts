@@ -28,7 +28,7 @@ export const customTemplate = defineTemplate({
     rangeKnowsAddresses: false,
   }),
   postSetup: customTypegenPostSetup('svm'),
-  render(params) {
+  render(params, ctx) {
     const groups = buildDecoderGroups(params)
 
     // Same derivation the schema and DDL use, keyed by program identity — a decoder's
@@ -38,7 +38,7 @@ export const customTemplate = defineTemplate({
     )
 
     return {
-      transformer: renderTransformer(params),
+      transformer: renderTransformer(params, ctx.target),
       postgresSchema: renderSchema(params),
       clickhouseTable: renderClickhouse(params),
       decoderIds: groups.map((g) => g.decoderId),

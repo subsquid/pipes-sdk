@@ -6,6 +6,7 @@ const ctx = {
   network: 'solana-mainnet',
   projectPath: '/tmp/project',
   networkType: 'svm' as const,
+  target: 'clickhouse' as const,
 }
 
 const whirlpool = {

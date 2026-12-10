@@ -6,6 +6,7 @@ const ctx = {
   network: 'ethereum-mainnet',
   projectPath: '/tmp/project',
   networkType: 'evm' as const,
+  target: 'clickhouse' as const,
 }
 
 describe('erc20TransfersTemplate.render', () => {

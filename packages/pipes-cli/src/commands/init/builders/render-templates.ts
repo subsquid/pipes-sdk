@@ -18,6 +18,7 @@ export function renderTemplates<N extends NetworkType>(config: Config<N>): Rende
     network: config.defaultNetwork,
     projectPath: '',
     networkType: config.networkType,
+    target: config.target,
   }
 
   return config.templates.map(({ template, params }) => ({

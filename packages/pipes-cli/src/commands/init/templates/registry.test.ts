@@ -30,6 +30,7 @@ describe('template registry', () => {
           network: 'ethereum-mainnet',
           projectPath: '/tmp',
           networkType: 'evm',
+          target: 'clickhouse',
         })
         expect(artifacts).toHaveProperty('transformer')
       } else if (template.defaultParams !== undefined) {
@@ -37,6 +38,7 @@ describe('template registry', () => {
           network: 'ethereum-mainnet',
           projectPath: '/tmp',
           networkType: 'evm',
+          target: 'clickhouse',
         })
         expect(artifacts).toHaveProperty('transformer')
       }
@@ -48,6 +50,7 @@ describe('template registry', () => {
           network: 'solana-mainnet',
           projectPath: '/tmp',
           networkType: 'svm',
+          target: 'clickhouse',
         })
         expect(artifacts).toHaveProperty('transformer')
       }

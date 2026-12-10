@@ -6,6 +6,7 @@ const ctx = {
   network: 'ethereum-mainnet',
   projectPath: '/tmp/project',
   networkType: 'evm' as const,
+  target: 'clickhouse' as const,
 }
 
 const weth = {
@@ -51,6 +52,46 @@ describe('evm customTemplate', () => {
     const artifacts = customTemplate.render({ contracts: [{ ...weth, contractEvents: [swap] }] }, ctx)
 
     expect(artifacts.clickhouseTable).toContain('  _from LowCardinality(FixedString(42)),\n  amount_u_s_d UInt256,\n')
+  })
+
+  // ClickHouse refuses a field that the table does not have, so a row has exactly the stored columns
+  it('render() maps each row to the stored parameters and the metadata', () => {
+    const transfer = {
+      name: 'Transfer',
+      type: 'event',
+      inputs: [
+        { name: 'from', type: 'address' },
+        { name: 'timestamp', type: 'uint256' },
+      ],
+    }
+
+    const artifacts = customTemplate.render({ contracts: [{ ...weth, contractEvents: [transfer] }] }, ctx)
+
+    expect(artifacts.transformer).toContain(
+      [
+        '  Transfer: events.Transfer.map((e) => ({',
+        '    from: e.event.from,',
+        '    ...eventMetadata(e),',
+        '  })),',
+      ].join('\n'),
+    )
+  })
+
+  it('render() adds the contract address to a row only for a table that several contracts share', () => {
+    const sameRange = { from: '4719568' }
+    const shared = {
+      ...weth,
+      deployments: [
+        { address: '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', range: sameRange },
+        { address: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', range: sameRange },
+      ],
+    }
+
+    const sharedTransformer = customTemplate.render({ contracts: [shared] }, ctx).transformer
+    const singleTransformer = customTemplate.render({ contracts: [weth] }, ctx).transformer
+
+    expect(sharedTransformer).toContain('    ...eventMetadata(e),\n    contractAddress: e.contract,\n')
+    expect(singleTransformer).not.toContain('contractAddress')
   })
 
   it('render() imports typegen output from the reference deployment even when ranges split decoders', () => {
