@@ -82,4 +82,38 @@ describe('installDependenciesStage', () => {
       'WARN  1 deprecated subdependencies found: glob@7.2.3',
     ])
   })
+
+  // Lines as pnpm 12.14 prints them
+  it('keeps the pnpm 12 warnings, which start with [WARN]', async () => {
+    const { ctx, writer } = makeTestContext({ packageManager: 'npm' })
+    writer.commandStdout['npm install'] = [
+      'Packages: +312',
+      '[WARN] 4 deprecated subdependencies found: node-domexception@1.0.0, yaeti@0.0.6',
+      'Done in 4.2s',
+      '[WARN] Issues with peer dependencies found. Run "pnpm peers check" to list them.',
+    ].join('\n')
+
+    await installDependenciesStage.run(ctx)
+
+    expect(ctx.installWarnings).toEqual([
+      '[WARN] 4 deprecated subdependencies found: node-domexception@1.0.0, yaeti@0.0.6',
+      '[WARN] Issues with peer dependencies found. Run "pnpm peers check" to list them.',
+    ])
+  })
+
+  it('keeps Yarn 1 warnings and warnings with a color code', async () => {
+    const { ctx, writer } = makeTestContext({ packageManager: 'npm' })
+    writer.commandStdout['npm install'] = [
+      'warning glob@7.2.3: Glob versions prior to v9 are no longer supported',
+      '\x1b[33mWARN\x1b[39m  Issues with peer dependencies found',
+      'success Saved lockfile.',
+    ].join('\n')
+
+    await installDependenciesStage.run(ctx)
+
+    expect(ctx.installWarnings).toEqual([
+      'warning glob@7.2.3: Glob versions prior to v9 are no longer supported',
+      'WARN  Issues with peer dependencies found',
+    ])
+  })
 })

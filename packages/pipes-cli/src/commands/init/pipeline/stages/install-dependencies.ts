@@ -1,3 +1,5 @@
+import { stripVTControlCharacters } from 'node:util'
+
 import type { PackageManager } from '~/types/init.js'
 
 import type { InitContext, InitStage } from '../types.js'
@@ -47,10 +49,14 @@ async function pinPackageManager(ctx: InitContext, packageManager: PackageManage
   ctx.projectWriter.createFile('package.json', `${JSON.stringify(pinned, null, 2)}\n`)
 }
 
-/** pnpm, npm and bun start a warning line with `WARN` or `warn`. */
+// pnpm 10 starts a warning line with `WARN`, pnpm 12 with `[WARN]`, npm with `npm warn`, bun with `warn:`,
+// Yarn 1 with `warning`.
+const warningLine = /^(npm )?(\[warn\]|warn(ing)?\b)/i
+
+// An ANSI color code in front of the word would hide the warning from the pattern
 function warningLines(output: string): string[] {
   return output
     .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => /^(npm )?warn\b/i.test(line))
+    .map((line) => stripVTControlCharacters(line).trim())
+    .filter((line) => warningLine.test(line))
 }
