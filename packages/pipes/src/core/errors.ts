@@ -85,6 +85,40 @@ export class ShutdownConfigurationError extends PipeError {
   }
 }
 
+/**
+ * E0006: Thrown when a factory decoder resumes from a saved cursor, but the factory store does not hold the
+ * factory events up to that cursor. The store was lost or replaced, and the pipe would drop the events of the
+ * child contracts created in the missing blocks.
+ */
+export class FactoryStoreBehindError extends PipeError {
+  constructor({
+    storeState,
+    neededBlocks,
+    pipeId,
+    location,
+  }: {
+    storeState: string
+    neededBlocks: string
+    pipeId: string
+    location?: string
+  }) {
+    const store = location === undefined ? 'the factory store' : `the factory store ${location}`
+
+    super('E0006', SdkErrorName.PipeConfiguration, [
+      `The factory store ${storeState}, but the pipe needs ${neededBlocks} to resume.`,
+      'The pipe would drop the events of the child contracts created in the missing blocks.',
+      '',
+      'Restore the factory store from a backup, or index again from the start of the range:',
+      `  1. Stop all processes of the pipe "${pipeId}".`,
+      "  2. Set each range of the pipe that starts at 'latest' to a fixed first block, such as the factory deployment block. From 'latest', a new run starts at the new head.",
+      '  3. Delete the rows that the pipe wrote to the target. A cursor reset alone writes these rows again as duplicates.',
+      `  4. Delete the saved cursor: by default, the row with the id "${pipeId}" in the sync table. If you set the cursor id or table (ClickHouse: \`settings\`, Postgres: \`settings.state\`), use these values.`,
+      `  5. Delete ${store}, if no other pipe uses it.`,
+      '  6. Start the pipe.',
+    ])
+  }
+}
+
 // ─── Fork handling errors (E1xxx) ─────────────────────────────────────────────
 
 /**

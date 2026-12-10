@@ -2,9 +2,11 @@ import { join } from 'node:path'
 
 import { event, indexed } from '@subsquid/evm-abi'
 import * as p from '@subsquid/evm-codec'
+import { pino } from 'pino'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest'
 
-import { PortalRange } from '~/core/index.js'
+import { FactoryStoreBehindError } from '~/core/errors.js'
+import { Logger, PortalRange } from '~/core/index.js'
 import { createTarget } from '~/core/target.js'
 import { loadSqlite } from '~/drivers/sqlite/sqlite.js'
 import { createMemoryTarget } from '~/targets/memory/memory-target.js'
@@ -585,13 +587,14 @@ describe('Factory store check on resume', () => {
     to?: number
     address?: string
     childAddressField?: 'pool' | 'token0'
+    logger?: Logger
   }
 
   /** Resumes a pipe after `resumeFrom`, as a target with a saved cursor does, and returns the swap block numbers. */
   async function resume(
     portalUrl: string,
     db: Store,
-    { resumeFrom, from = 1, to = 4, address = UNISWAP_FACTORY, childAddressField = 'pool' }: Resume = {},
+    { resumeFrom, from = 1, to = 4, address = UNISWAP_FACTORY, childAddressField = 'pool', logger }: Resume = {},
   ) {
     const swaps: number[] = []
     const state =
@@ -600,6 +603,7 @@ describe('Factory store check on resume', () => {
     await evmPortalStream({
       id: 'factory-store-check',
       portal: portalUrl,
+      ...(logger ? { logger } : {}),
       outputs: evmEventDecoder({
         range: { from, to } as PortalRange,
         contracts: contractFactory({
@@ -681,6 +685,61 @@ describe('Factory store check on resume', () => {
     await expect(resume(chainPortal.url, newStore, { resumeFrom: 2, from: 'latest' })).rejects.toThrow(
       'The factory store holds no events of this factory, but the pipe needs the blocks up to block 2 to resume.',
     )
+  })
+
+  withPortal('names the pipe and the store in the reset steps', async ({ portal }) => {
+    const chainPortal = await portal(chain())
+    const newStore = await contractFactorySqliteStore({ path: ':memory:' })
+
+    const error = await resume(chainPortal.url, newStore, { resumeFrom: 2 }).catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(FactoryStoreBehindError)
+    expect((error as FactoryStoreBehindError).code).toBe('E0006')
+    expect((error as Error).message).toContain(
+      [
+        '  1. Stop all processes of the pipe "factory-store-check".',
+        "  2. Set each range of the pipe that starts at 'latest' to a fixed first block, such as the factory deployment block. From 'latest', a new run starts at the new head.",
+        '  3. Delete the rows that the pipe wrote to the target. A cursor reset alone writes these rows again as duplicates.',
+        '  4. Delete the saved cursor: by default, the row with the id "factory-store-check" in the sync table. If you set the cursor id or table (ClickHouse: `settings`, Postgres: `settings.state`), use these values.',
+        '  5. Delete the factory store :memory:, if no other pipe uses it.',
+      ].join('\n'),
+    )
+  })
+
+  withPortal('warns that a first run from latest misses the earlier children', async ({ portal }) => {
+    const warnings: string[] = []
+    const logger = pino(
+      { level: 'warn', messageKey: 'message' },
+      {
+        write: (line: string) => warnings.push(JSON.parse(line).message),
+      },
+    ) as unknown as Logger
+    const first = await portal(chain())
+    const store = await contractFactorySqliteStore({ path: ':memory:' })
+
+    await resume(first.url, store, { from: 'latest', logger })
+
+    expect(warnings).toContain(
+      "The factory decoder starts from 'latest', at block 4. It does not decode the events of the child contracts that the factory created before block 4. To decode them, start the range at the block of the factory deployment.",
+    )
+  })
+
+  withPortal('does not warn when a run from latest resumes', async ({ portal }) => {
+    const warnings: string[] = []
+    const logger = pino(
+      { level: 'warn', messageKey: 'message' },
+      {
+        write: (line: string) => warnings.push(JSON.parse(line).message),
+      },
+    ) as unknown as Logger
+    const first = await portal(chain())
+    const store = await contractFactorySqliteStore({ path: ':memory:' })
+    await resume(first.url, store, { from: 'latest' })
+
+    const second = await portal(chain())
+    await resume(second.url, store, { resumeFrom: 4, from: 'latest', logger })
+
+    expect(warnings.filter((w) => w.includes("starts from 'latest'"))).toEqual([])
   })
 
   withPortal('resumes from latest when the store holds the cursor', async ({ portal }) => {
@@ -813,12 +872,12 @@ describe('Factory store check on resume', () => {
       })
     const firstRun = poolFactory()
     await firstRun.migrate()
-    await firstRun.resume(undefined, { from: 100 })
+    await firstRun.resume(undefined, { from: 100 }, 'factory-store-check')
 
     const secondRun = poolFactory()
     await secondRun.migrate()
 
-    await expect(secondRun.resume(cursorAt(50), {})).resolves.toBeUndefined()
+    await expect(secondRun.resume(cursorAt(50), {}, 'factory-store-check')).resolves.toBeUndefined()
   })
 
   it('joins the blocks that overlap or touch the stored blocks, and replaces them after a gap', async () => {

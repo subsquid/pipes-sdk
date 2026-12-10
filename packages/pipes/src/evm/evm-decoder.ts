@@ -434,7 +434,17 @@ export function evmEventDecoder<T extends Events, C extends Contracts>({
 
         // A range from `latest` starts at the head of the first run. A resumed run cannot resolve that block again.
         const startIsUnknown = decodedRange.from === 'latest' && cursor !== undefined
-        await contracts.resume(cursor, { from: startIsUnknown ? undefined : from, to })
+        await contracts.resume(cursor, { from: startIsUnknown ? undefined : from, to }, ctx.id)
+
+        if (decodedRange.from === 'latest' && cursor === undefined) {
+          ctx.logger.warn(
+            [
+              `The factory decoder starts from 'latest', at block ${from}.`,
+              `It does not decode the events of the child contracts that the factory created before block ${from}.`,
+              'To decode them, start the range at the block of the factory deployment.',
+            ].join(' '),
+          )
+        }
       },
       transform: async (data, ctx): Promise<EventResponse<T, C>> => {
         const result = {} as EventResponse<T, C>

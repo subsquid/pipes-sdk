@@ -33,6 +33,10 @@ class SqliteFactoryAdapter<T extends EventArgs> implements FactoryPersistentAdap
     this.#db = db
   }
 
+  get location(): string {
+    return this.options.path
+  }
+
   /**
    * Every write goes through here: a transaction left open by a failed statement makes the
    * next `BEGIN` fail with an error about the transaction rather than about what went wrong.
