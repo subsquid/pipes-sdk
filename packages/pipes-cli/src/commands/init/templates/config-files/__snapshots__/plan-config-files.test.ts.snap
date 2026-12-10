@@ -124,72 +124,46 @@ export function serializeJsonWithBigInt(obj: unknown): string {
 }
 
 
-import type { DecodedEvent, EventResponse, Events } from '@subsquid/pipes/evm'
+import type { DecodedEvent } from '@subsquid/pipes/evm'
 
-export type ExtendEventResponse<ER extends EventResponse<Events, string[]>, Extra extends object> = {
-  [K in keyof ER]: ER[K] extends Array<infer E> ? Array<E & Extra> : never
-}
-
-export interface EnrichedEventMeta {
+/** The columns that each table of a custom contract stores next to the event parameters */
+export interface EventMetadata {
   blockNumber: number
   txHash: string
   logIndex: number
   timestamp: number // unix seconds
-  contractAddress: string
 }
 
-export function enrichEvents<T extends EventResponse<Events, string[]>>(obj: T): ExtendEventResponse<T, EnrichedEventMeta> {
-  const result = {} as ExtendEventResponse<T, EnrichedEventMeta>
-
-  for (const key in obj) {
-    const value = obj[key]
-    result[key] = (value as DecodedEvent[]).map((v) => ({
-      ...v.event,
-      blockNumber: v.block.number,
-      txHash: v.rawEvent.transactionHash,
-      logIndex: v.rawEvent.logIndex,
-      timestamp: new Date(v.timestamp).getTime() / 1000,
-      contractAddress: v.contract,
-    })) as ExtendEventResponse<T, EnrichedEventMeta>[typeof key]
+export function eventMetadata(event: Pick<DecodedEvent, 'block' | 'rawEvent' | 'timestamp'>): EventMetadata {
+  return {
+    blockNumber: event.block.number,
+    txHash: event.rawEvent.transactionHash,
+    logIndex: event.rawEvent.logIndex,
+    timestamp: event.timestamp.getTime() / 1000,
   }
-
-  return result
 }
 "
 `;
 
 exports[`planConfigFiles > src/utils/index.ts snapshots per (networkType, target) > matches snapshot for 'evm' + 'postgresql' 1`] = `
 "
-import type { DecodedEvent, EventResponse, Events } from '@subsquid/pipes/evm'
+import type { DecodedEvent } from '@subsquid/pipes/evm'
 
-export type ExtendEventResponse<ER extends EventResponse<Events, string[]>, Extra extends object> = {
-  [K in keyof ER]: ER[K] extends Array<infer E> ? Array<E & Extra> : never
-}
-
-export interface EnrichedEventMeta {
+/** The columns that each table of a custom contract stores next to the event parameters */
+export interface EventMetadata {
   blockNumber: number
   txHash: string
   logIndex: number
   timestamp: number // unix seconds
-  contractAddress: string
 }
 
-export function enrichEvents<T extends EventResponse<Events, string[]>>(obj: T): ExtendEventResponse<T, EnrichedEventMeta> {
-  const result = {} as ExtendEventResponse<T, EnrichedEventMeta>
-
-  for (const key in obj) {
-    const value = obj[key]
-    result[key] = (value as DecodedEvent[]).map((v) => ({
-      ...v.event,
-      blockNumber: v.block.number,
-      txHash: v.rawEvent.transactionHash,
-      logIndex: v.rawEvent.logIndex,
-      timestamp: new Date(v.timestamp).getTime() / 1000,
-      contractAddress: v.contract,
-    })) as ExtendEventResponse<T, EnrichedEventMeta>[typeof key]
+export function eventMetadata(event: Pick<DecodedEvent, 'block' | 'rawEvent' | 'timestamp'>): EventMetadata {
+  return {
+    blockNumber: event.block.number,
+    txHash: event.rawEvent.transactionHash,
+    logIndex: event.rawEvent.logIndex,
+    timestamp: event.timestamp.getTime() / 1000,
   }
-
-  return result
 }
 "
 `;
@@ -223,13 +197,10 @@ export function serializeJsonWithBigInt(obj: unknown): string {
 }
 
 
-import type { DecodedInstruction, EventResponse, Instructions } from '@subsquid/pipes/solana'
+import type { DecodedInstruction } from '@subsquid/pipes/solana'
 
-export type ExtendEventResponse<ER extends EventResponse<Instructions>, Extra extends object> = {
-  [K in keyof ER]: ER[K] extends Array<infer E> ? Array<E & Extra> : never
-}
-
-export interface EnrichedSvmEventMeta {
+/** The columns that each table of a custom program stores next to the instruction arguments and accounts */
+export interface InstructionMetadata {
   blockNumber: number
   transactionIndex: number
   /** The first signature of the transaction, which identifies it */
@@ -239,26 +210,17 @@ export interface EnrichedSvmEventMeta {
   timestamp: number // unix seconds
 }
 
-export function enrichEvents<T extends EventResponse<Instructions>>(
-  obj: T,
-): ExtendEventResponse<T, EnrichedSvmEventMeta> {
-  const result = {} as ExtendEventResponse<T, EnrichedSvmEventMeta>
-
-  for (const key in obj) {
-    const value = obj[key]
-    result[key] = (value as DecodedInstruction<{ data: object; accounts: object }>[]).map((v) => ({
-      ...v.instruction.data,
-      ...v.instruction.accounts,
-      blockNumber: v.block.number,
-      programId: v.rawInstruction.programId,
-      transactionIndex: v.transaction.transactionIndex,
-      signature: v.transaction.signatures[0] ?? '',
-      instructionAddress: v.rawInstruction.instructionAddress.join('.'),
-      timestamp: new Date(v.timestamp).getTime() / 1000,
-    })) as ExtendEventResponse<T, EnrichedSvmEventMeta>[typeof key]
+export function instructionMetadata(
+  instruction: Pick<DecodedInstruction<unknown>, 'block' | 'transaction' | 'rawInstruction' | 'timestamp'>,
+): InstructionMetadata {
+  return {
+    blockNumber: instruction.block.number,
+    transactionIndex: instruction.transaction.transactionIndex,
+    signature: instruction.transaction.signatures[0] ?? '',
+    instructionAddress: instruction.rawInstruction.instructionAddress.join('.'),
+    programId: instruction.rawInstruction.programId,
+    timestamp: instruction.timestamp.getTime() / 1000,
   }
-
-  return result
 }
 "
 `;
