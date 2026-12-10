@@ -11,6 +11,7 @@ describe('tokenBalancesTemplate (defineTemplate)', () => {
     network: 'solana-mainnet',
     projectPath: '/tmp/project',
     networkType: 'svm' as const,
+    target: 'clickhouse' as const,
   }
   const reader = new TemplateReader(getTemplateDirname('svm'), 'token-balances')
 
