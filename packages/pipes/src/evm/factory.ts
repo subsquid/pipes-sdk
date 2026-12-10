@@ -1,6 +1,7 @@
 import { AbiEvent } from '@subsquid/evm-abi'
 import type { Codec } from '@subsquid/evm-codec'
 
+import { FactoryStoreBehindError } from '~/core/errors.js'
 import { BlockCursor, Logger, PortalRange, createTarget } from '~/core/index.js'
 import { arrayify } from '~/internal/array.js'
 import { BlockStreamClient } from '~/portal-client/client.js'
@@ -55,6 +56,8 @@ export interface FactoryPersistentAdapter<T extends InternalFactoryEvent<any>> {
    * this method.
    */
   progress?(factory: string): Promise<Omit<FactoryProgress, 'factory'> | null | undefined>
+  /** Where the store keeps its data, such as a file path. Error messages show it. */
+  readonly location?: string
 }
 
 export type DecodedAbiEvent<T extends EventArgs> = ReturnType<AbiEvent<T>['decode']>
@@ -273,7 +276,7 @@ export class Factory<T extends EventArgs> {
    *
    * @internal
    */
-  async resume(cursor: BlockCursor | undefined, range: { from?: number; to?: number }) {
+  async resume(cursor: BlockCursor | undefined, range: { from?: number; to?: number }, pipeId: string) {
     this.#from = range.from
     this.#to = range.to
 
@@ -317,13 +320,7 @@ export class Factory<T extends EventArgs> {
       : `holds the events of this factory for blocks ${progress.from}-${progress.to}`
     const neededBlocks = start === undefined ? `the blocks up to block ${end}` : `blocks ${start}-${end}`
 
-    throw new Error(
-      [
-        `The factory store ${storeState}, but the pipe needs ${neededBlocks} to resume.`,
-        'The pipe would drop the events of the child contracts created in the missing blocks.',
-        'Restore the factory store, or reset the state of the pipe to index again from the start.',
-      ].join('\n'),
-    )
+    throw new FactoryStoreBehindError({ storeState, neededBlocks, pipeId, location: db.location })
   }
 
   async getAllContracts() {

@@ -187,6 +187,43 @@ await stream.pipeTo(target, { shutdown: { timeout: '60s' } }) // also '1m', '2m 
 
 ---
 
+### E0006 · Factory store does not hold the needed events
+
+A pipe with a `contractFactory` resumes from a saved cursor, but the factory store does not hold the
+factory events up to that cursor. The store was lost, replaced or moved, while the target kept its
+cursor. For example, a Docker container and `pnpm dev` keep different store files but share one target.
+The pipe stops, because it would drop the events of the child contracts created in the missing blocks.
+The message names the blocks that the store holds and the blocks that the pipe needs.
+
+**Fix** — restore the factory store from a backup. If you have no backup, index again from the start of
+the range. A reset of the cursor alone is not sufficient: the pipe writes the old rows again, and the
+target then holds each row two times.
+
+1. Stop all processes of the pipe.
+2. If a range of the pipe starts at `'latest'`, set its `from` to a fixed first block, such as the block of
+   the factory deployment. From `'latest'`, a new run starts at the new head and skips the blocks before it.
+3. Delete the rows that the pipe wrote. If only this pipe writes to a table, empty the table:
+
+   ```sql
+   TRUNCATE TABLE my_table; -- ClickHouse and Postgres
+   ```
+
+4. Delete the saved cursor of the pipe. By default, it is the row of the pipe id (the message names it)
+   in the `sync` table. If you set the cursor id or table, use these values: `settings.id`,
+   `settings.table` and `settings.database` for ClickHouse, `settings.state.id`, `settings.state.table`
+   and `settings.state.schema` for Postgres.
+
+   ```sql
+   DELETE FROM sync WHERE id = 'my-pipe'; -- ClickHouse and Postgres
+   ```
+
+5. Delete the factory store. For `contractFactorySqliteStore`, delete the file at its `path`, and the
+   `-wal` and `-shm` files next to it. If other pipes use the same store, do not delete it: they lose
+   their child contracts too.
+6. Start the pipe.
+
+---
+
 ## Fork handling
 
 Raised while unwinding a chain reorganization (fork), or when the portal sends data the pipe cannot
