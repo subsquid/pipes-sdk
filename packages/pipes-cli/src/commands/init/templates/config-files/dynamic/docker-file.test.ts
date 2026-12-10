@@ -94,7 +94,7 @@ describe('Dockerfile generation', () => {
       COPY drizzle.config.ts ./drizzle.config.ts
       COPY src/schemas.ts ./src/schemas.ts
 
-      CMD ["sh", "-lc", "node_modules/.bin/drizzle-kit generate && node_modules/.bin/drizzle-kit migrate && exec node dist/index.js"]
+      CMD ["sh", "-lc", "node_modules/.bin/drizzle-kit migrate && exec node dist/index.js"]
       "
     `)
   })
@@ -144,7 +144,7 @@ describe('Dockerfile generation', () => {
       COPY drizzle.config.ts ./drizzle.config.ts
       COPY src/schemas.ts ./src/schemas.ts
 
-      CMD ["sh", "-lc", "node_modules/.bin/drizzle-kit generate && node_modules/.bin/drizzle-kit migrate && exec node dist/index.js"]
+      CMD ["sh", "-lc", "node_modules/.bin/drizzle-kit migrate && exec node dist/index.js"]
       "
     `)
   })
@@ -191,7 +191,7 @@ describe('Dockerfile generation', () => {
       COPY drizzle.config.ts ./drizzle.config.ts
       COPY src/schemas.ts ./src/schemas.ts
 
-      CMD ["sh", "-lc", "node_modules/.bin/drizzle-kit generate && node_modules/.bin/drizzle-kit migrate && exec node dist/index.js"]
+      CMD ["sh", "-lc", "node_modules/.bin/drizzle-kit migrate && exec node dist/index.js"]
       "
     `)
   })
@@ -241,7 +241,7 @@ describe('Dockerfile generation', () => {
       COPY drizzle.config.ts ./drizzle.config.ts
       COPY src/schemas.ts ./src/schemas.ts
 
-      CMD ["sh", "-lc", "node_modules/.bin/drizzle-kit generate && node_modules/.bin/drizzle-kit migrate && exec node dist/index.js"]
+      CMD ["sh", "-lc", "node_modules/.bin/drizzle-kit migrate && exec node dist/index.js"]
       "
     `)
   })

@@ -78,9 +78,13 @@ const productionInstallCommands: Record<PackageManager, string> = {
   ].join(' '),
 }
 
-/** The runner has no package manager, so the command calls the binaries directly. */
+/**
+ * The runner has no package manager, so the command calls the binaries directly.
+ * It applies only the committed migrations: a migration generated in the container is lost with the container,
+ * and a later `db:generate` writes a different one for the same change.
+ */
 function containerStartCommand(isPostgres: boolean): string {
-  const migrate = 'node_modules/.bin/drizzle-kit generate && node_modules/.bin/drizzle-kit migrate && '
+  const migrate = 'node_modules/.bin/drizzle-kit migrate && '
 
   return `${isPostgres ? migrate : ''}exec node dist/index.js`
 }

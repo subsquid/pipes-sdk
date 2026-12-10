@@ -71,7 +71,7 @@ _If starting a new project using the Pipes CLI, this step is already handled for
 1. Edit the tables in \`src/schemas.ts\`.
 2. Generate a migration: \`{{packageManager}} run db:generate\`.
 3. Apply it: \`{{packageManager}} run db:migrate\`.
-4. Start the pipeline again.
+4. Start the pipeline again. In Docker, rebuild the image, because it applies the migrations in \`migrations/\` when it starts: \`docker compose --profile with-pipeline up -d --build --remove-orphans\`.
 
 Do not use \`db:push\` against a database that a pipe has used. It compares the database with \`src/schemas.ts\` only, so it can drop the \`sync\` and \`*__snapshots\` tables that the SDK keeps for the cursor and for fork handling. \`drizzle.config.ts\` excludes these tables, but migrations are the safe path.
 {{/hasPostgresScripts}}
