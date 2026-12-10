@@ -2,7 +2,7 @@ import type { NetworkType, Target } from '~/types/init.js'
 
 const baseDependencies: Record<string, string> = {
   // Exact: a later beta can break the generated code.
-  '@subsquid/pipes': '1.0.0-beta.14',
+  '@subsquid/pipes': '1.0.0-beta.15',
   dotenv: '^18.0.10',
   zod: '^4.3.4',
 }
