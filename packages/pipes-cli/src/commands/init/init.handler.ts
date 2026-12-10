@@ -15,7 +15,14 @@ import { checkContractInputs } from './config/check-contract-inputs.js'
 import { CONFIG_SCHEMA_URL, configJsonSchema, configJsonSchemaRaw } from './config/params.js'
 import { prepareConfig } from './config/prepare-config.js'
 import { PIPE_CONFIG_FILENAME } from './config/serialize-config.js'
+import { NestedProjectError } from './init.errors.js'
 import { type InitContext, type StageFailure, initStages, runStages } from './pipeline/index.js'
+
+export type InitOptions = {
+  rpcUrl?: string
+  /** Write into an existing project folder, and replace the generated files in it */
+  force?: boolean
+}
 
 export class InitHandler {
   private readonly projectName: string
@@ -23,7 +30,7 @@ export class InitHandler {
 
   constructor(
     private config: Config<NetworkType>,
-    private readonly options: { rpcUrl?: string } = {},
+    private readonly options: InitOptions = {},
   ) {
     this.projectName = deriveProjectName(config.projectFolder)
     this.projectWriter = new ProjectWriter(this.config.projectFolder)
@@ -40,9 +47,9 @@ export class InitHandler {
       projectName: this.projectName,
       projectPath,
       projectWriter: this.projectWriter,
-      // A re-run against an existing pipes project (identified by its saved
-      // config) regenerates in place rather than erroring on the existing folder.
+      // An existing pipes project, identified by its saved config. With --force, init regenerates it in place.
       regenerate: existsSync(path.join(projectPath, PIPE_CONFIG_FILENAME)),
+      force: this.options.force,
       rpcUrl: this.options.rpcUrl,
     }
 
@@ -133,7 +140,7 @@ ${typegenCommands}${idlFileHint}
         : chalk.bold.yellow('🦑 YOUR PIPES SDK PROJECT NEEDS ATTENTION 🦑')
 
     const configNote = `  ${chalk.gray('Config saved to')} ${chalk.cyan(configPath)}${chalk.gray('.')}
-  ${chalk.gray('To change the generated code, edit this config and re-run')} ${chalk.gray.italic(`pipes init --config ${configPath}`)}
+  ${chalk.gray('To change the generated code, edit this config and re-run')} ${chalk.gray.italic(`pipes init --config ${configPath} --force`)}
 `
 
     const pgMessage = `3) Apply migrations
@@ -180,20 +187,23 @@ ${configNote}
     return message
   }
 
-  static async fromFile(filePath: string): Promise<InitHandler> {
-    return InitHandler.fromConfig(InitHandler.parseConfig(readFileSync(filePath, 'utf8')))
+  static async fromFile(filePath: string, options: InitOptions = {}): Promise<InitHandler> {
+    const config = InitHandler.parseConfig(readFileSync(filePath, 'utf8'))
+    refuseNestedProject(filePath, config.projectFolder)
+
+    return InitHandler.fromConfig(config, options)
   }
 
-  static async fromJson(jsonString: string): Promise<InitHandler> {
-    return InitHandler.fromConfig(InitHandler.parseConfig(jsonString))
+  static async fromJson(jsonString: string, options: InitOptions = {}): Promise<InitHandler> {
+    return InitHandler.fromConfig(InitHandler.parseConfig(jsonString), options)
   }
 
   // A config file can name events, instructions and arguments that the ABI or IDL does not have. The prompt reads them from the ABI or IDL.
-  private static async fromConfig(config: Config<NetworkType>): Promise<InitHandler> {
+  private static async fromConfig(config: Config<NetworkType>, options: InitOptions): Promise<InitHandler> {
     await prepareConfig(config)
     await checkContractInputs(config, new SqdAbiService())
 
-    return new InitHandler(config)
+    return new InitHandler(config, options)
   }
 
   static parseConfig(jsonString: string): Config<NetworkType> {
@@ -210,4 +220,58 @@ ${configNote}
 /** A failed step can carry several errors, such as typegen failures together with another error. */
 function errorsOf(error: Error): unknown[] {
   return error instanceof AggregateError ? error.errors : [error]
+}
+
+/**
+ * A saved config gives `projectFolder` relative to the folder that init ran in, above the project. Run inside
+ * the project, the same command would make a second project inside the first one.
+ */
+function refuseNestedProject(filePath: string, projectFolder: string): void {
+  const configPath = path.resolve(filePath)
+  const configFolder = path.dirname(configPath)
+
+  if (path.basename(configPath) !== PIPE_CONFIG_FILENAME || path.isAbsolute(projectFolder)) {
+    return
+  }
+
+  // The folder that init ran in, if this config is the saved config of the project around it
+  const depth = path
+    .normalize(projectFolder)
+    .split(path.sep)
+    .filter((part) => part !== '' && part !== '.').length
+  const runFolder = path.resolve(configFolder, ...Array<string>(depth).fill('..'))
+  const savedHere = path.resolve(runFolder, projectFolder) === configFolder
+  const target = path.relative(configFolder, path.resolve(projectFolder))
+  const outside = target === '..' || target.startsWith(`..${path.sep}`) || path.isAbsolute(target)
+  const insideProject = target !== '' && !outside
+
+  if (!savedHere || !insideProject || !isPipesProject(configFolder)) {
+    return
+  }
+
+  const cd = shellQuote(path.relative(process.cwd(), runFolder))
+  const command = `cd ${cd} && pipes init --config ${shellQuote(path.relative(runFolder, configPath))} --force`
+
+  throw new NestedProjectError(filePath, projectFolder, command)
+}
+
+/** A folder that init made: its package.json depends on the SDK. Another Node project can have a new config. */
+function isPipesProject(folder: string): boolean {
+  const packageJsonPath = path.join(folder, 'package.json')
+
+  if (!existsSync(packageJsonPath)) {
+    return false
+  }
+
+  try {
+    const packageJson = JSON.parse(readFileSync(packageJsonPath, 'utf8')) as { dependencies?: Record<string, string> }
+
+    return packageJson.dependencies?.['@subsquid/pipes'] !== undefined
+  } catch {
+    return false
+  }
+}
+
+function shellQuote(value: string): string {
+  return /^[\w./-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`
 }

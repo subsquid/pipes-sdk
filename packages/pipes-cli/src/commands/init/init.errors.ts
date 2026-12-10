@@ -34,11 +34,28 @@ Expected a file or directory but got: ${path}`,
 }
 
 export class ProjectAlreadyExistError extends Error {
+  constructor(path: string, isProject: boolean) {
+    const fix = isProject
+      ? 'To regenerate it, run the same command with --force. Init replaces the generated files, also the ones that you changed: save a copy of your changes first.'
+      : 'Select a new location. Or, with --config, run the same command with --force: init then writes the project into this folder.'
+
+    super(`${isProject ? 'This folder already has a pipes project' : 'The project folder already exists'}: ${path}
+${fix}`)
+  }
+}
+
+export class ProjectPathIsFileError extends Error {
   constructor(path: string) {
+    super(`A file has the path of the project folder: ${path}\nSelect a new location.`)
+  }
+}
+
+export class NestedProjectError extends Error {
+  constructor(configPath: string, projectFolder: string, command: string) {
     super(
-      `Project folder already exist. Please, select a new location
-Path: ${path}
-`,
+      `${configPath} is the saved config of a project, and its "projectFolder": "${projectFolder}" is relative to the folder above that project.
+From this folder, init would make a second project inside the first one. Run it from the folder above the project:
+  ${command}`,
     )
   }
 }

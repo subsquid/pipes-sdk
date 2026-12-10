@@ -177,11 +177,14 @@ describe('runStages', () => {
       },
     ]
 
-    await expect(runStages(stages, makeContext({ projectPath }))).rejects.toBeInstanceOf(InitPipelineError)
+    await expect(runStages(stages, makeContext({ projectPath, createdFolder: true }))).rejects.toBeInstanceOf(
+      InitPipelineError,
+    )
     await expect(pathExists(projectPath)).resolves.toBe(false)
   })
 
-  it('does not delete a pre-existing project when regenerating fails', async () => {
+  // With --force, the folder can hold files of the user, also with no pipes project
+  it('does not delete a folder that this run did not create', async () => {
     await fsPromises.mkdir(projectPath, { recursive: true })
     await writeFile(path.join(projectPath, 'file.txt'), 'hello')
 
@@ -196,9 +199,7 @@ describe('runStages', () => {
       },
     ]
 
-    await expect(runStages(stages, makeContext({ projectPath, regenerate: true }))).rejects.toBeInstanceOf(
-      InitPipelineError,
-    )
+    await expect(runStages(stages, makeContext({ projectPath }))).rejects.toBeInstanceOf(InitPipelineError)
     // The folder predated the run, so it must survive the failure.
     await expect(pathExists(projectPath)).resolves.toBe(true)
   })
@@ -219,7 +220,9 @@ describe('runStages', () => {
       },
     ]
 
-    await expect(runStages(stages, makeContext({ projectPath }), { cleanup })).rejects.toMatchObject({
+    await expect(
+      runStages(stages, makeContext({ projectPath, createdFolder: true }), { cleanup }),
+    ).rejects.toMatchObject({
       name: 'InitPipelineError',
       stageId: 'write-static-files',
       cause: original,
