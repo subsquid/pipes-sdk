@@ -7,11 +7,14 @@ export type InitContext = {
   projectPath: string
   projectWriter: ProjectWriter
   /**
-   * The target folder already exists and is a pipes project (has a saved
-   * config): regenerate into it instead of erroring, and never delete it on
-   * failure since it predates this run.
+   * The target folder already exists and is a pipes project (has a saved config). Init regenerates into it only
+   * with --force, and never deletes it on failure since it predates this run.
    */
   regenerate?: boolean
+  /** This run created the target folder, so a failure may delete it. Set by the check-project-path stage. */
+  createdFolder?: boolean
+  /** Write into an existing project folder, and replace the generated files in it. */
+  force?: boolean
   /**
    * RPC endpoint URL from the interactive prompt. In-memory only: written to
    * the generated .env, never serialized to pipes.config.json (it may embed

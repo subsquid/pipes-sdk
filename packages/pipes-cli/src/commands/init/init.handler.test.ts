@@ -1,14 +1,16 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { afterEach, test as base, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { SqdAbiService } from '~/services/sqd-abi.js'
 import { TypegenError } from '~/services/typegen.js'
 import { Config } from '~/types/init.js'
 
 import { ContractMismatchError } from './config/check-contract-inputs.js'
+import { NestedProjectError } from './init.errors.js'
 import { InitHandler } from './init.handler.js'
 import { InitPipelineError } from './pipeline/index.js'
 import { getTemplate } from './templates/registry.js'
@@ -99,6 +101,156 @@ function configuredCustomWeth() {
     },
   }
 }
+
+const withTmp = base.extend<{ tmpRoot: string }>({
+  tmpRoot: async ({}, use) => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'init-from-file-'))
+    await use(dir)
+    rmSync(dir, { recursive: true, force: true })
+  },
+})
+
+describe('InitHandler.fromFile', () => {
+  withTmp('refuses the saved config of a project when it runs inside that project', async ({ tmpRoot }) => {
+    const projectDir = path.join(tmpRoot, 'clickhouse')
+    mkdirSync(projectDir)
+    const configPath = path.join(projectDir, 'pipes.config.json')
+    writeFileSync(
+      path.join(projectDir, 'package.json'),
+      JSON.stringify({ dependencies: { '@subsquid/pipes': '1.0.0' } }),
+    )
+    const savedConfig = {
+      projectFolder: './clickhouse',
+      networkType: 'evm',
+      defaultNetwork: 'ethereum-mainnet',
+      packageManager: 'pnpm',
+      target: 'clickhouse',
+      templates: [{ templateId: 'erc20Transfers' }],
+    }
+    writeFileSync(configPath, JSON.stringify(savedConfig))
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(projectDir)
+    onTestFinished(() => cwd.mockRestore())
+
+    const error = await InitHandler.fromFile(configPath).catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(NestedProjectError)
+    expect((error as Error).message).toContain('  cd .. && pipes init --config clickhouse/pipes.config.json --force')
+  })
+
+  withTmp('quotes a path with a space in the suggested command', async ({ tmpRoot }) => {
+    const projectDir = path.join(tmpRoot, 'my pipe')
+    mkdirSync(projectDir)
+    writeFileSync(
+      path.join(projectDir, 'package.json'),
+      JSON.stringify({ dependencies: { '@subsquid/pipes': '1.0.0' } }),
+    )
+    const configPath = path.join(projectDir, 'pipes.config.json')
+    const savedConfig = {
+      projectFolder: './my pipe',
+      networkType: 'evm',
+      defaultNetwork: 'ethereum-mainnet',
+      packageManager: 'pnpm',
+      target: 'clickhouse',
+      templates: [{ templateId: 'erc20Transfers' }],
+    }
+    writeFileSync(configPath, JSON.stringify(savedConfig))
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(projectDir)
+    onTestFinished(() => cwd.mockRestore())
+
+    const error = await InitHandler.fromFile(configPath).catch((e: unknown) => e)
+
+    expect((error as Error).message).toContain("  cd .. && pipes init --config 'my pipe/pipes.config.json' --force")
+  })
+
+  // From another folder, the target is not inside the project
+  // A folder name that starts with '..' is not the parent folder
+  withTmp('refuses a run inside a project in a folder named ..scratch', async ({ tmpRoot }) => {
+    const projectDir = path.join(tmpRoot, '..scratch', 'demo')
+    mkdirSync(projectDir, { recursive: true })
+    writeFileSync(
+      path.join(projectDir, 'package.json'),
+      JSON.stringify({ dependencies: { '@subsquid/pipes': '1.0.0' } }),
+    )
+    const configPath = path.join(projectDir, 'pipes.config.json')
+    const savedConfig = {
+      projectFolder: './..scratch/demo',
+      networkType: 'evm',
+      defaultNetwork: 'ethereum-mainnet',
+      packageManager: 'pnpm',
+      target: 'clickhouse',
+      templates: [{ templateId: 'erc20Transfers' }],
+    }
+    writeFileSync(configPath, JSON.stringify(savedConfig))
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(projectDir)
+    onTestFinished(() => cwd.mockRestore())
+
+    await expect(InitHandler.fromFile(configPath)).rejects.toBeInstanceOf(NestedProjectError)
+  })
+
+  withTmp('accepts a saved config that runs from a sibling folder', async ({ tmpRoot }) => {
+    const projectDir = path.join(tmpRoot, 'demo')
+    const sibling = path.join(tmpRoot, 'sibling')
+    mkdirSync(projectDir)
+    mkdirSync(sibling)
+    writeFileSync(
+      path.join(projectDir, 'package.json'),
+      JSON.stringify({ dependencies: { '@subsquid/pipes': '1.0.0' } }),
+    )
+    const configPath = path.join(projectDir, 'pipes.config.json')
+    const savedConfig = {
+      projectFolder: './demo',
+      networkType: 'evm',
+      defaultNetwork: 'ethereum-mainnet',
+      packageManager: 'pnpm',
+      target: 'clickhouse',
+      templates: [{ templateId: 'erc20Transfers' }],
+    }
+    writeFileSync(configPath, JSON.stringify(savedConfig))
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(sibling)
+    onTestFinished(() => cwd.mockRestore())
+
+    await expect(InitHandler.fromFile(configPath)).resolves.toBeInstanceOf(InitHandler)
+  })
+
+  // A new config in a Node project with the name of its projectFolder is not a saved config
+  withTmp('accepts a new config in a Node project that does not use the SDK', async ({ tmpRoot }) => {
+    const repo = path.join(tmpRoot, 'demo')
+    mkdirSync(repo)
+    writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ dependencies: { express: '5.0.0' } }))
+    const configPath = path.join(repo, 'pipes.config.json')
+    const newConfig = {
+      projectFolder: './demo',
+      networkType: 'evm',
+      defaultNetwork: 'ethereum-mainnet',
+      packageManager: 'pnpm',
+      target: 'clickhouse',
+      templates: [{ templateId: 'erc20Transfers' }],
+    }
+    writeFileSync(configPath, JSON.stringify(newConfig))
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(repo)
+    onTestFinished(() => cwd.mockRestore())
+
+    await expect(InitHandler.fromFile(configPath)).resolves.toBeInstanceOf(InitHandler)
+  })
+
+  // A new config can have the name of a saved config
+  withTmp('accepts a new config named pipes.config.json in the folder that init runs in', async ({ tmpRoot }) => {
+    const configPath = path.join(tmpRoot, 'pipes.config.json')
+    const newConfig = {
+      projectFolder: 'my-pipe',
+      networkType: 'evm',
+      defaultNetwork: 'ethereum-mainnet',
+      packageManager: 'pnpm',
+      target: 'clickhouse',
+      templates: [{ templateId: 'erc20Transfers' }],
+    }
+    writeFileSync(configPath, JSON.stringify(newConfig))
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(tmpRoot)
+    onTestFinished(() => cwd.mockRestore())
+
+    await expect(InitHandler.fromFile(configPath)).resolves.toBeInstanceOf(InitHandler)
+  })
+})
 
 describe('InitHandler.fromJson', () => {
   const cases = {

@@ -40,8 +40,8 @@ export async function runStages(
       }
 
       const pipelineError = new InitPipelineError(stage.id, error as Error)
-      // Never delete a pre-existing project we were only regenerating into.
-      if (i > 0 && !ctx.regenerate && isSafeToRemove(ctx.projectPath)) {
+      // Delete only a folder that this run created. With --force, the folder can hold files of the user.
+      if (i > 0 && ctx.createdFolder === true && isSafeToRemove(ctx.projectPath)) {
         try {
           await cleanup(ctx.projectPath)
         } catch {
