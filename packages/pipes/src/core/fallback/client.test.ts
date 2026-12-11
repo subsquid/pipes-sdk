@@ -800,10 +800,9 @@ describe('FallbackClient — freshness', () => {
         async function* () {
           yield batch(51)
         },
-        async () => cursor(s1heads.shift() ?? 51),
+        async () => cursor(s1heads.shift() ?? 51), // ...then it advances to 51
       ),
-      probeCapability: // ...then it advances to 51
-        async () => (probedCapability++, { ok: true }),
+      probeCapability: async () => (probedCapability++, { ok: true }),
     }
     const fb = fallback([s0, s1], { maxStalenessMs: 30, freshnessTickMs: 5, headTtlMs: 0, maxLagBlocks: null })
 
