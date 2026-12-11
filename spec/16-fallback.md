@@ -67,7 +67,13 @@ sink MUST NOT make a healthy source look stalled.
 source was abandoned — the pipe reads the most-preferred source that is not `unhealthy`
 and not `behind` (DEF-67); a `behind` source is read only when it is the sole one left
 (ADR-25 §4). With none, it waits `P-FB-ALLDOWN-POLL-MS` and selects again; once the configured all-down
-timeout (unbounded by default) has elapsed, it fails the read.
+timeout (unbounded by default) has elapsed, it fails the read. Among the sources that are not
+`behind` — or among the `behind` ones, when no other is eligible — a source that failed while read
+since the last delivered batch is selected again only when every other one has also failed since
+then. Only a batch that carries blocks, read as valid, ends the round; an empty batch is not
+progress (DEF-69): a failure slower than `P-FB-COOLDOWN-MS`, such as a request timeout, lets the
+first failed source return to `unknown` before the next one fails, and the most-preferred rule
+alone would alternate between the two and never reach a third.
 
 **WP-61 — Reading and resuming.** The pipe reads the active source from the position
 after the last block delivered to the sink, anchored to that block's hash. This is the
@@ -101,12 +107,22 @@ resets on an empty answer does not satisfy this (ADR-25).
 `P-FB-PROBE-INTERVAL-MS`, never concurrently with itself, and time-boxed by
 `P-FB-PROBE-TIMEOUT-MS`. A probe is fire-and-forget: it MUST NOT block a batch boundary. A
 probe verdict that arrives after the read it was issued for has ended MUST be discarded
-(INV-66).
+(INV-66). A probe slice that fails transiently — a rate limit, an overloaded or failing gateway,
+a dropped connection — says nothing about capability: it is read again after each pause of
+`P-FB-PROBE-RETRY-MS`, and if it still fails, the failure counts as a liveness failure and the
+next probe waits `P-FB-COOLDOWN-MS`, and never less than `P-FB-PROBE-INTERVAL-MS`. A timeout is not transient here, and a refusal to serve the
+query is a capability failure. When its read ends, a probe sends no new request and stops its request in flight.
+A JSON-RPC transport cannot stop a request it has sent: that request ends within its own request
+timeout and retry budget (`P-FB-RPC-REQUEST-TIMEOUT-MS`, `P-FB-RPC-RETRY-SCHEDULE-MS`).
 
 **WP-66 — Head polling.** Each source's head is polled at *its own* commitment unless the
 read has a forced commitment, in which case that one applies to every source. Polls are
 cached for `P-FB-HEAD-TTL-MS` and time-boxed by `P-FB-HEAD-TIMEOUT-MS`; a timed-out poll counts
-as a liveness failure and contributes no head. A head and the pipe position it is
+as a liveness failure and contributes no head. An answer that arrives after its poll timed out
+replaces that poll's failure, unless a newer sample replaced it first, proves no liveness, and is
+cached from when it arrived. A timed-out poll does not cancel its request, so a source has at most
+one head request in flight: a poll that finds one sends none and records nothing, neither a
+sample nor a liveness failure. A head and the pipe position it is
 compared against MUST be sampled at the same instant. Only the head *number* is consumed,
 so a source offering a number-only poll (`eth_blockNumber` on an RPC source) MUST be
 polled through it rather than through a full block-reference lookup.
@@ -138,7 +154,12 @@ source performs (ADR-10). Both
 extremes are wrong here: retrying forever waits on a struggling source instead of using
 the standby that exists for it, and not retrying at all spends a switch on every transient
 status. Settings supplied for a specific source override this, and a pre-built transport
-client is used as given.
+client is used as given. A JSON-RPC source in a list also bounds each request
+(`P-FB-RPC-REQUEST-TIMEOUT-MS`) and never retries a timeout, because each retry costs the full
+timeout again; it retries other transport failures after the pauses of
+`P-FB-RPC-RETRY-SCHEDULE-MS`, the first long enough to outlast a rate limiter. Without a
+request timeout a stuck request never reaches the machinery, and each poll the machinery stops
+waiting for keeps a slot of the client's request capacity.
 
 ## Deliberately unspecified
 
@@ -239,7 +260,8 @@ changes and delivery resumes.
 
 **LIV-61 — Reclaim.** A preferred source that recovers and can serve the pipe's position
 is eventually read again, without operator action.
-*Precondition:* `preferPrimary` is eager; the source is `healthy` and not `behind`.
+*Precondition:* `preferPrimary` is eager; the source is `healthy`, not `behind`, and has not
+failed while read since the last batch that carried blocks (WP-60).
 *Bound:* one batch boundary after those hold. *Witness:* the active source index
 decreases.
 

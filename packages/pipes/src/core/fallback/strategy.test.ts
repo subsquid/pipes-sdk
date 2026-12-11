@@ -29,6 +29,42 @@ describe('fallbackStrategy', () => {
     expect(command).toEqual({ action: 'use', index: 1 })
   })
 
+  it('select: passes over a source exhausted in this round while another is eligible', () => {
+    const strategy = fallbackStrategy()
+    const sources = [snap(0, 'unknown', { exhausted: true }), snap(1, 'unhealthy'), snap(2, 'unknown')]
+
+    const command = strategy(ctx({ event: { type: 'select' }, sources }))
+
+    expect(command).toEqual({ action: 'use', index: 2 })
+  })
+
+  it('select: prefers a source that failed in this round to one behind the pipe', () => {
+    const strategy = fallbackStrategy()
+    const sources = [snap(0, 'unknown', { behind: true }), snap(1, 'unknown', { exhausted: true })]
+
+    const command = strategy(ctx({ event: { type: 'select' }, sources }))
+
+    expect(command).toEqual({ action: 'use', index: 1 })
+  })
+
+  it('select: rotates among sources behind the pipe when no other is eligible', () => {
+    const strategy = fallbackStrategy()
+    const sources = [snap(0, 'unknown', { behind: true, exhausted: true }), snap(1, 'unknown', { behind: true })]
+
+    const command = strategy(ctx({ event: { type: 'select' }, sources }))
+
+    expect(command).toEqual({ action: 'use', index: 1 })
+  })
+
+  it('select: drives the lowest-index source again when every eligible one is exhausted', () => {
+    const strategy = fallbackStrategy()
+    const sources = [snap(0, 'unknown', { exhausted: true }), snap(1, 'unknown', { exhausted: true })]
+
+    const command = strategy(ctx({ event: { type: 'select' }, sources }))
+
+    expect(command).toEqual({ action: 'use', index: 0 })
+  })
+
   it('select: drives a source behind the pipe when it is the only eligible one', () => {
     const strategy = fallbackStrategy()
     const sources = [snap(0, 'healthy', { behind: true }), snap(1, 'unhealthy')]
@@ -70,6 +106,13 @@ describe('fallbackStrategy', () => {
 
     expect(fallbackStrategy()(ctx(batch))).toEqual({ action: 'use', index: 0 })
     expect(fallbackStrategy({ preferPrimary: 'onFailureOnly' })(ctx(batch))).toEqual({ action: 'hold' })
+  })
+
+  it('batch: does not reclaim a source that failed in this round', () => {
+    const sources = [snap(0, 'healthy', { exhausted: true }), snap(1, 'healthy', { active: true })]
+    const batch = { event: { type: 'batch', lagging: false, stale: false } as const, activeIndex: 1, sources }
+
+    expect(fallbackStrategy()(ctx(batch))).toEqual({ action: 'hold' })
   })
 
   it('batch: a source that answers without progressing is stale too — hand off if anything is ahead', () => {

@@ -43,6 +43,8 @@ export interface SourceSnapshot {
   head?: number
   /** Taking this source over would only stall the pipe again (see `FallbackClient#isBehind`). */
   behind?: boolean
+  /** Failed while driven since the last batch: tried again only after every other source. */
+  exhausted?: boolean
 }
 
 export interface StrategyContext {
@@ -71,9 +73,10 @@ export function fresherSourceAhead(
 
 /**
  * - `select`: drive the lowest-index `healthy` or `unknown` source that is not behind, else the
- *   lowest-index one that is; with none, hold until `allDownTimeoutMs` elapses, then abort.
+ *   lowest-index one that is; with none, hold until `allDownTimeoutMs` elapses, then abort. Among
+ *   those candidates, a source exhausted since the last batch is driven only when every one is.
  * - `batch`: fail over when `lagging`, or when `stale` while another source is ahead. Otherwise,
- *   under `eager`, reclaim the lowest-index `healthy` source that is not behind.
+ *   under `eager`, reclaim the lowest-index `healthy` source that is not behind and not exhausted.
  * - `stall`: fail over when `stale` and another source is ahead. If nothing is ahead, it is a chain
  *   stall, and a switch would not help.
  */
@@ -86,7 +89,11 @@ export function fallbackStrategy(options?: FallbackStrategyOptions): FallbackStr
       case 'select': {
         const eligible = ctx.sources.filter((s) => s.health === 'healthy' || s.health === 'unknown')
         // A source behind the pipe is a last resort: driven first, it would only stall into failover.
-        const pick = eligible.find((s) => !s.behind) ?? eligible[0]
+        const level = eligible.filter((s) => !s.behind)
+        const candidates = level.length > 0 ? level : eligible
+
+        const untried = candidates.filter((s) => !s.exhausted)
+        const pick = untried[0] ?? candidates[0]
         if (pick) {
           return { action: 'use', index: pick.index }
         }
@@ -106,8 +113,11 @@ export function fallbackStrategy(options?: FallbackStrategyOptions): FallbackStr
 
         if (preferPrimary === 'eager' && ctx.activeIndex !== undefined) {
           // An exhausted finalized-only source stays reachable and healthy-looking; only `behind`
-          // keeps the pipe from switching back into it.
-          const reclaim = ctx.sources.find((s) => s.index < ctx.activeIndex! && s.health === 'healthy' && !s.behind)
+          // keeps the pipe from switching back into it. A source that failed in this round waits
+          // for its end, as on `select`: an empty batch does not end it.
+          const reclaim = ctx.sources.find(
+            (s) => s.index < ctx.activeIndex! && s.health === 'healthy' && !s.behind && !s.exhausted,
+          )
           if (reclaim) {
             return { action: 'use', index: reclaim.index }
           }

@@ -4,6 +4,8 @@
  * `check`, `reason` and `code` are bounded and safe as metric labels; `detail` is for logs only.
  */
 
+import { isHttpConnectionError } from '~/http-client/client.js'
+
 /** Which health check tripped — the leading "<…> failed" in the message. */
 export type FailedCheck = 'stream' | 'liveness' | 'capability'
 
@@ -117,6 +119,55 @@ export function classifyError(check: FailedCheck, err: unknown): SourceErrorInfo
   // Final safety net: the message (and, rarely, the request) can quote the failing URL verbatim,
   // so scrub credentials from the whole detail before it reaches a log line.
   return { check, reason, code, endpoint, detail: redactText(detail) }
+}
+
+/** Statuses of a rate limit or of an overloaded or failing gateway. A gateway timeout is not one. */
+const TRANSIENT_HTTP_STATUSES = new Set([429, 502, 503, 520, 521, 522, 523, 529])
+
+/**
+ * Whether a failure can go away on retry: a rate limit, an overloaded or failing gateway, a dropped
+ * connection, or a `RetryError`. A timeout is not: each retry costs the full timeout again. Judged
+ * by name and shape, as {@link classifyError} is, because the error classes come from other packages.
+ */
+export function isTransientError(err: unknown): boolean {
+  const e = err as any
+  const message = typeof e?.message === 'string' ? e.message : ''
+
+  if (e?.name === 'HttpError' && typeof e?.response?.status === 'number') {
+    const status: number = e.response.status
+    // A node answers some JSON-RPC errors with a 500; any other 500 body comes from a failing proxy.
+    const proxyFailure = status === 500 && !isJsonRpcBody(e.response.body)
+
+    return TRANSIENT_HTTP_STATUSES.has(status) || proxyFailure
+  }
+
+  if (/timed out/i.test(message)) {
+    return false
+  }
+
+  // The two codes are the `node-fetch` errors of the RPC transport.
+  const dropped =
+    e?.name === 'RpcConnectionError' ||
+    e?.code === 'ECONNRESET' ||
+    e?.code === 'ERR_STREAM_PREMATURE_CLOSE' ||
+    isHttpConnectionError(e)
+
+  return dropped || e?.constructor?.name === 'RetryError'
+}
+
+function isJsonRpcBody(body: unknown): boolean {
+  const parsed = typeof body === 'string' ? safeParse(body) : body
+  const items = Array.isArray(parsed) ? parsed : [parsed]
+
+  return items.length > 0 && items.every((item) => item != null && typeof item === 'object' && 'jsonrpc' in item)
+}
+
+function safeParse(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
 }
 
 /** Build a {@link SourceErrorInfo} for an internal freshness trip that has no thrown error. */
