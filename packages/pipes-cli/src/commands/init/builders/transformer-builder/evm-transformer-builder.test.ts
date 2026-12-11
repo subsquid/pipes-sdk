@@ -391,7 +391,8 @@ describe('EVM Template Builder', () => {
           },
         })
         .pipeTo(drizzleTarget({
-          db: drizzle(env.DB_CONNECTION_STR),
+          // Let the process exit when idle pool connections are the only work left.
+          db: drizzle({ connection: { connectionString: env.DB_CONNECTION_STR, allowExitOnIdle: true } }),
           tables: [
             weth9ApprovalTable,
             weth9TransferTable,
