@@ -1,25 +1,33 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { test as base, describe, expect, it } from 'vitest'
 
 import { SqdAbiService, parseEvents, svmContractData } from './sqd-abi.js'
+import { TypegenError } from './typegen.js'
+
+const test = base.extend<{ projectDir: string }>({
+  projectDir: async ({}, use) => {
+    const projectDir = await mkdtemp(path.join(tmpdir(), 'sqd-abi-'))
+    await use(projectDir)
+    await rm(projectDir, { recursive: true, force: true })
+  },
+})
+
+const pingEvent = {
+  type: 'event',
+  name: 'Ping',
+  anonymous: false,
+  inputs: [{ name: 'n', type: 'uint256', indexed: false }],
+}
+
+async function saveAbi(projectDir: string, address: string, abi: unknown[]) {
+  await mkdir(path.join(projectDir, 'abi'), { recursive: true })
+  await writeFile(path.join(projectDir, 'abi', `${address}.json`), JSON.stringify(abi))
+}
 
 describe('SQD Typegen Service', () => {
-  const PROJECT_NAME = 'my-project'
-  let tmpRoot: string
-  let projectDir: string
-
-  beforeEach(async () => {
-    tmpRoot = await mkdtemp(path.join(tmpdir(), 'my-cli-'))
-    projectDir = path.join(tmpRoot, PROJECT_NAME)
-  })
-
-  afterEach(async () => {
-    await rm(tmpRoot, { recursive: true, force: true })
-  })
-
   it('should fetch the contract data', async () => {
     const contracts = ['0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2']
     const s = new SqdAbiService()
@@ -109,6 +117,7 @@ describe('SQD Typegen Service', () => {
           },
         ],
         contractName: 'WETH9',
+        abi: expect.arrayContaining([expect.objectContaining({ name: 'Deposit', type: 'event' })]),
       },
     ])
   })
@@ -156,6 +165,54 @@ describe('SQD Typegen Service', () => {
     expect(usdcData!.contractName).not.toMatch(/proxy/i)
     expect(eventNames.length).toBeGreaterThan(2)
   }, 30_000)
+
+  // Typegen by address reads the proxy ABI, which has only AdminChanged and Upgraded.
+  test('generates the types of a proxy from the ABI of its implementation', async ({ projectDir }) => {
+    const usdc = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
+
+    await new SqdAbiService().generateTypes('evm', 'ethereum-mainnet', projectDir, [usdc])
+
+    const types = await readFile(path.join(projectDir, 'src/contracts', `${usdc}.ts`), 'utf8')
+    expect(types).toContain('Transfer: event(')
+    expect(types).toContain('Approval: event(')
+  }, 120_000)
+
+  // Typegen by address would pass for a proxy with only the proxy events, so a failed lookup is a failure.
+  test('reports a failed ABI lookup, and does not generate types by address', async ({ projectDir }) => {
+    const unverified = '0x000000000000000000000000000000000000dead'
+
+    const error = await new SqdAbiService()
+      .generateTypes('evm', 'ethereum-mainnet', projectDir, [unverified])
+      .catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(TypegenError)
+    expect((error as TypegenError).failures[0]?.cause).toMatch(/^Could not read the ABI: /)
+    expect((error as TypegenError).failures[0]?.command).toBe(
+      `npx --yes @subsquid/evm-typegen@^4 src/contracts/ abi/${unverified}.json`,
+    )
+    await expect(readFile(path.join(projectDir, 'src/contracts', `${unverified}.ts`))).rejects.toThrow('ENOENT')
+  }, 60_000)
+
+  test('generates the types from an ABI file that the user saved, when the lookup fails', async ({ projectDir }) => {
+    const unverified = '0x000000000000000000000000000000000000dead'
+    await saveAbi(projectDir, unverified, [pingEvent])
+
+    await new SqdAbiService().generateTypes('evm', 'ethereum-mainnet', projectDir, [unverified])
+
+    const types = await readFile(path.join(projectDir, 'src/contracts', `${unverified}.ts`), 'utf8')
+    expect(types).toContain('Ping: event(')
+  }, 120_000)
+
+  test('keeps an ABI file that the user edited', async ({ projectDir }) => {
+    const usdc = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
+    await saveAbi(projectDir, usdc, [pingEvent])
+
+    await new SqdAbiService().generateTypes('evm', 'ethereum-mainnet', projectDir, [usdc])
+
+    const types = await readFile(path.join(projectDir, 'src/contracts', `${usdc}.ts`), 'utf8')
+    expect(types).toContain('Ping: event(')
+    expect(types).not.toContain('Transfer: event(')
+  }, 120_000)
 })
 
 describe('parseEvents', () => {

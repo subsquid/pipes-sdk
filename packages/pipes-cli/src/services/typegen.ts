@@ -10,6 +10,10 @@ export type TypegenRun = { address: string; command: string; idlFileCommand?: st
 
 export type TypegenFailure = TypegenRun & { cause: string }
 
+// Typegen gives each instruction the Anchor discriminator when the IDL has none, and the pipe then matches no instruction.
+export const NON_ANCHOR_IDL_NOTE =
+  'For a program that is not built with Anchor, set the discriminators in the generated file to the ones of the program.'
+
 /** Typegen failed for one or more contracts. The project does not compile without their types. */
 export class TypegenError extends Error {
   constructor(readonly failures: TypegenFailure[]) {
@@ -17,7 +21,11 @@ export class TypegenError extends Error {
     const idlFileCommands = failures.flatMap(({ idlFileCommand }) => (idlFileCommand ? [`  ${idlFileCommand}`] : []))
     const idlFileHint =
       idlFileCommands.length > 0
-        ? ['If a program has no IDL on chain, get its IDL JSON file and give the file to typegen:', ...idlFileCommands]
+        ? [
+            'If a program has no IDL on chain, get its IDL JSON file and give the file to typegen:',
+            ...idlFileCommands,
+            NON_ANCHOR_IDL_NOTE,
+          ]
         : []
 
     super(
@@ -33,13 +41,19 @@ export class TypegenError extends Error {
   }
 }
 
-/** Runs each typegen command in `projectPath`, and throws one `TypegenError` for all the commands that fail. */
-export function runTypegen(projectPath: string, runs: TypegenRun[]): void {
-  const failures: TypegenFailure[] = []
+/**
+ * Runs each typegen command in `projectPath`, and throws one `TypegenError` for all the commands that fail.
+ * `failed` holds the contracts that failed before typegen could run, for the same error.
+ */
+export function runTypegen(projectPath: string, runs: TypegenRun[], failed: TypegenFailure[] = []): void {
+  const failures: TypegenFailure[] = [...failed]
+
+  // `npx --package=<cli> pipes` sets npm_config_package, and a nested npx then runs that package, not typegen.
+  const { npm_config_package: _, ...env } = process.env
 
   for (const run of runs) {
     try {
-      execSync(run.command, { cwd: projectPath, stdio: 'pipe', maxBuffer: COMMAND_MAX_BUFFER })
+      execSync(run.command, { cwd: projectPath, stdio: 'pipe', maxBuffer: COMMAND_MAX_BUFFER, env })
     } catch (error) {
       failures.push({ ...run, cause: typegenCause(error) })
     }

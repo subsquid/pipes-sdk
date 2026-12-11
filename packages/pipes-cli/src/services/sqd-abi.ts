@@ -5,16 +5,22 @@ import { toCamelCase } from 'drizzle-orm/casing'
 
 import { getEvmChainId, getNetworkFromChainId } from '~/commands/init/config/networks.js'
 import { NetworkType } from '~/types/init.js'
+import { ProjectWriter } from '~/utils/project-writer.js'
 
-import { runTypegen } from './typegen.js'
+import { TypegenFailure, TypegenRun, runTypegen } from './typegen.js'
 
 /** Typegen writes here, relative to the project folder. The templates import from `./contracts/`. */
 const CONTRACTS_DIR = 'src/contracts/'
+
+/** EVM typegen reads the ABI of each contract from here, relative to the project folder. */
+const ABI_DIR = 'abi'
 
 export interface ContractMetadata {
   contractAddress: string
   contractName: string
   contractEvents: RawAbiEvent[]
+  /** EVM only: the full ABI of the contract that has the events, the implementation for a proxy. */
+  abi?: unknown[]
 }
 
 export interface BaseProxyRes<T> {
@@ -57,8 +63,6 @@ export interface EtherscanResponse {
 }
 
 abstract class AbiService {
-  abstract generateTypes(projectPath: string, contractAddresses: string[], chainId?: string): void
-
   abstract getContractData(contractAddresses: string[], chainId?: string): Promise<ContractMetadata[]>
 }
 
@@ -69,12 +73,26 @@ export class SqdAbiService {
   readonly #contractData = new Map<string, Promise<ContractMetadata>>()
   readonly #creationBlocks = new Map<string, Promise<string>>()
 
-  generateTypes(networkType: NetworkType, network: string, projectPath: string, contractAddresses: string[]) {
-    return this.getService(networkType).generateTypes(
-      projectPath,
-      contractAddresses,
-      networkType === 'evm' ? getEvmChainId(network) : undefined,
+  async generateTypes(networkType: NetworkType, network: string, projectPath: string, contractAddresses: string[]) {
+    if (networkType !== 'evm') {
+      this.#svm.generateTypes(projectPath, contractAddresses)
+
+      return
+    }
+
+    const lookups = await Promise.allSettled(
+      contractAddresses.map((address) => this.getContractData(networkType, network, [address])),
     )
+    const contracts = contractAddresses.map((address, index): EvmTypegenInput => {
+      const lookup = lookups[index]
+      if (lookup?.status === 'rejected') {
+        return { address, lookupError: lookup.reason instanceof Error ? lookup.reason.message : String(lookup.reason) }
+      }
+
+      return { address, abi: lookup?.value[0]?.abi }
+    })
+
+    this.#evm.generateTypes(projectPath, contracts)
   }
 
   getContractData(networkType: NetworkType, network: string, contractAddresses: string[]): Promise<ContractMetadata[]> {
@@ -119,20 +137,42 @@ export class SqdAbiService {
   }
 }
 
+type EvmTypegenInput = { address: string; abi?: unknown[]; lookupError?: string }
+
 class EvmAbiService extends AbiService {
   private static SERVICE_URL = 'https://cloud.sqd.dev/chains/api/v1/evm/abi'
 
-  override generateTypes(projectPath: string, contractAddresses: string[], chainId?: string): void {
+  generateTypes(projectPath: string, contracts: EvmTypegenInput[]): void {
     // Pinned to 4.x: typegen 5 emits a directory per contract against evm-abi 1.x,
     // while the templates import `./contracts/<address>.js` and the project depends
     // on evm-abi 0.3.x (the version @subsquid/pipes is built against).
-    const chainOption = chainId ? ` --chain-id ${chainId}` : ''
-    const runs = contractAddresses.map((address) => ({
-      address,
-      command: `npx --yes @subsquid/evm-typegen@^4 ${CONTRACTS_DIR} ${address}${chainOption}`,
-    }))
+    const typegen = `npx --yes @subsquid/evm-typegen@^4 ${CONTRACTS_DIR}`
 
-    runTypegen(projectPath, runs)
+    const writer = new ProjectWriter(projectPath)
+    const runs: TypegenRun[] = []
+    const lookupFailures: TypegenFailure[] = []
+
+    for (const { address, abi, lookupError } of contracts) {
+      // Typegen names the output after the file, `<address>.ts`, which the templates import.
+      const abiFile = `${ABI_DIR}/${address}.json`
+      const command = `${typegen} ${abiFile}`
+
+      // The file can hold an ABI that the user edited, so a regenerate keeps it.
+      if (abi) {
+        writer.createFileIfAbsent(abiFile, `${JSON.stringify(abi, null, 2)}\n`)
+      }
+
+      // Typegen by address is not a fallback: for a proxy it passes with only the proxy events.
+      if (!abi && writer.readFileIfExists(abiFile) === undefined) {
+        const cause = `Could not read the ABI: ${lookupError ?? 'no ABI'}. Save the ABI of the contract (for a proxy, of its implementation) to ${abiFile}`
+        lookupFailures.push({ address, command, cause })
+        continue
+      }
+
+      runs.push({ address, command })
+    }
+
+    runTypegen(projectPath, runs, lookupFailures)
   }
 
   private static ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
@@ -200,10 +240,12 @@ class EvmAbiService extends AbiService {
 
       if (!this.isContractVerified(contractData.ABI)) throw new ContractCodeNotVerifiedError(address, chainid)
 
+      const abi = JSON.parse(contractData.ABI)
       const metadata: ContractMetadata = {
         contractAddress: address,
         contractName: contractData.ContractName,
-        contractEvents: parseEvents(JSON.parse(contractData.ABI)),
+        contractEvents: parseEvents(abi),
+        abi,
       }
 
       const implementation = contractData.Implementation?.trim()
@@ -258,7 +300,7 @@ class EvmAbiService extends AbiService {
 class SvmAbiService extends AbiService {
   private static SERVICE_URL = 'https://api.mainnet-beta.solana.com'
 
-  override generateTypes(projectPath: string, contractAddresses: string[]): void {
+  generateTypes(projectPath: string, contractAddresses: string[]): void {
     // The `#<address>` fragment names the output folder, which the generated imports use.
     const runs = contractAddresses.map((address) => ({
       address,

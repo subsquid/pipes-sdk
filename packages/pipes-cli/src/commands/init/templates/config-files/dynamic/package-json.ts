@@ -14,6 +14,7 @@ const packageJsonTemplate = `{
     "lint": "biome check . --write"{{#hasPostgresScripts}},
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
+    "db:drop": "drizzle-kit drop",
     "db:push": "drizzle-kit push"{{/hasPostgresScripts}}
   },
   {{#isBun}}

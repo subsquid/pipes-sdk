@@ -94,6 +94,12 @@ npx @subsquid/evm-typegen@^4 src/contracts \\
   --chain-id 1
 \`\`\`
 
+For a proxy, the address gives only the proxy ABI. \`pipes init\` writes the ABI of each contract to \`abi/<address>.json\` (for a proxy, the ABI of the implementation). It does not overwrite the file: delete the file to get the ABI again. Generate the types from that file:
+
+\`\`\`sh
+npx @subsquid/evm-typegen@^4 src/contracts abi/<address>.json
+\`\`\`
+
 ### Basic EVM stream
 Creates a Portal source, decodes ERC20 transfers with the built-in ABI, and logs the batch size.
 
