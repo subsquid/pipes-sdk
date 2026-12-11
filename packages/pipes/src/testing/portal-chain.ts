@@ -1,4 +1,4 @@
-import { MOCK_GENESIS_TIMESTAMP } from './evm/mock-block.js'
+import { MOCK_GENESIS_TIMESTAMP } from './mock-genesis.js'
 import { selectEvm } from './portal-evm.js'
 import type { WireHead } from './portal-wire.js'
 

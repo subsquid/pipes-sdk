@@ -12,6 +12,8 @@ import {
 import type { Hex } from '~/portal-client/query/common.js'
 import type { BlockHeaderFields, LogFields, TransactionFields } from '~/portal-client/query/evm.js'
 
+import { MOCK_GENESIS_TIMESTAMP } from '../mock-genesis.js'
+
 type PortalLog = Pick<LogFields, 'logIndex' | 'transactionIndex' | 'transactionHash' | 'address' | 'data' | 'topics'>
 
 type PortalTransaction = Pick<TransactionFields, 'transactionIndex' | 'hash' | 'from' | 'to' | 'sighash'>
@@ -97,12 +99,7 @@ type MockBlockOptions = {
 
 let blockCounter = 0
 
-/**
- * Plausible epoch seconds (2023-11-14) that mock blocks count up from. A block timestamp
- * outside the plausibility window is dropped as untrustworthy by `toEpochSeconds` — a cursor
- * round-trip through a class-T sync column would lose it, so fixtures must stay inside.
- */
-export const MOCK_GENESIS_TIMESTAMP = 1_700_000_000
+export { MOCK_GENESIS_TIMESTAMP }
 
 /**
  * Creates a block in portal format with auto-generated metadata.
