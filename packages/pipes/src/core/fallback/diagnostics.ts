@@ -6,11 +6,22 @@
 
 import { isHttpConnectionError } from '~/http-client/client.js'
 
+import { PaceShortfall } from './pace.js'
+
 /** Which health check tripped — the leading "<…> failed" in the message. */
 export type FailedCheck = 'stream' | 'liveness' | 'capability'
 
 /** Coarse, bounded failure category. Kept small so it is safe as a metric label. */
-export type FailureReason = 'http' | 'rpc' | 'timeout' | 'connection' | 'stale' | 'lag' | 'fork' | 'unknown'
+export type FailureReason =
+  | 'http'
+  | 'rpc'
+  | 'timeout'
+  | 'connection'
+  | 'stale'
+  | 'lag'
+  | PaceShortfall
+  | 'fork'
+  | 'unknown'
 
 export interface SourceErrorInfo {
   /** Which check failed. */
@@ -171,7 +182,11 @@ function safeParse(text: string): unknown {
 }
 
 /** Build a {@link SourceErrorInfo} for an internal freshness trip that has no thrown error. */
-export function freshnessFailure(check: FailedCheck, reason: 'stale' | 'lag', detail: string): SourceErrorInfo {
+export function freshnessFailure(
+  check: FailedCheck,
+  reason: 'stale' | 'lag' | PaceShortfall,
+  detail: string,
+): SourceErrorInfo {
   return { check, reason, detail: `${check} check failed: ${detail}` }
 }
 

@@ -74,6 +74,42 @@ describe('fallbackStrategy', () => {
     expect(command).toEqual({ action: 'use', index: 0 })
   })
 
+  it('select: passes over a kept-away source while another is eligible', () => {
+    const strategy = fallbackStrategy()
+    const sources = [snap(0, 'healthy', { keptAway: true }), snap(1, 'unknown')]
+
+    const command = strategy(ctx({ event: { type: 'select' }, sources }))
+
+    expect(command).toEqual({ action: 'use', index: 1 })
+  })
+
+  it('select: drives a kept-away source when no other is eligible', () => {
+    const strategy = fallbackStrategy()
+    const sources = [snap(0, 'healthy', { keptAway: true }), snap(1, 'unhealthy')]
+
+    const command = strategy(ctx({ event: { type: 'select' }, sources }))
+
+    expect(command).toEqual({ action: 'use', index: 0 })
+  })
+
+  it('select: prefers a kept-away source that has not failed in this round to one that has', () => {
+    const strategy = fallbackStrategy()
+    const sources = [snap(0, 'unknown', { exhausted: true }), snap(1, 'unknown', { keptAway: true })]
+
+    const command = strategy(ctx({ event: { type: 'select' }, sources }))
+
+    expect(command).toEqual({ action: 'use', index: 1 })
+  })
+
+  it('select: drives a source that is not kept away when every one has failed in this round', () => {
+    const strategy = fallbackStrategy()
+    const sources = [snap(0, 'unknown', { exhausted: true, keptAway: true }), snap(1, 'unknown', { exhausted: true })]
+
+    const command = strategy(ctx({ event: { type: 'select' }, sources }))
+
+    expect(command).toEqual({ action: 'use', index: 1 })
+  })
+
   it('select: holds while all sources are down and the timeout has not elapsed', () => {
     const strategy = fallbackStrategy({ allDownTimeoutMs: 1000 })
     const command = strategy(ctx({ event: { type: 'select' }, sources: [snap(0, 'unhealthy')], allDownMs: 500 }))
@@ -97,6 +133,7 @@ describe('fallbackStrategy', () => {
     })
     expect(strategy(ctx({ ...base, event: { type: 'batch', lagging: true, stale: false } }))).toEqual({
       action: 'failover',
+      verdict: 'lagging',
     })
   })
 
@@ -127,11 +164,86 @@ describe('fallbackStrategy', () => {
 
     expect(
       strategy(ctx({ ...stalled, sources: [snap(0, 'healthy', { active: true }), snap(1, 'healthy', { head: 60 })] })),
-    ).toEqual({ action: 'failover' })
+    ).toEqual({ action: 'failover', verdict: 'stale' })
     // Nothing ahead ⇒ everyone is equally stuck; churning would not help.
     expect(
       strategy(ctx({ ...stalled, sources: [snap(0, 'healthy', { active: true }), snap(1, 'healthy', { head: 50 })] })),
     ).toEqual({ action: 'hold' })
+  })
+
+  it('batch: does not reclaim a kept-away source', () => {
+    const sources = [snap(0, 'healthy', { keptAway: true }), snap(1, 'healthy', { active: true })]
+    const batch = { event: { type: 'batch', lagging: false, stale: false } as const, activeIndex: 1, sources }
+
+    expect(fallbackStrategy()(ctx(batch))).toEqual({ action: 'hold' })
+  })
+
+  it.each([
+    // name, the other sources, the command for an active source at a supply rate of 2
+    ['another source is not kept away', [snap(1, 'unknown')], { action: 'failover', verdict: 'tooSlow' }],
+    [
+      'one of several is not kept away',
+      [snap(1, 'healthy', { keptAway: true, supplyRate: 5 }), snap(2, 'unknown')],
+      { action: 'failover', verdict: 'tooSlow' },
+    ],
+    [
+      'all kept away, one was faster',
+      [snap(1, 'healthy', { keptAway: true, supplyRate: 1 }), snap(2, 'healthy', { keptAway: true, supplyRate: 3 })],
+      { action: 'failover', verdict: 'tooSlow', backTo: 2 },
+    ],
+    [
+      'all kept away, the fastest, not the first faster',
+      [snap(1, 'healthy', { keptAway: true, supplyRate: 3 }), snap(2, 'healthy', { keptAway: true, supplyRate: 4 })],
+      { action: 'failover', verdict: 'tooSlow', backTo: 2 },
+    ],
+    [
+      'all kept away, the fastest first',
+      [snap(1, 'healthy', { keptAway: true, supplyRate: 4 }), snap(2, 'healthy', { keptAway: true, supplyRate: 3 })],
+      { action: 'failover', verdict: 'tooSlow', backTo: 1 },
+    ],
+    [
+      'all kept away, none faster',
+      [snap(1, 'healthy', { keptAway: true, supplyRate: 1 }), snap(2, 'healthy', { keptAway: true, supplyRate: 2 })],
+      { action: 'hold' },
+    ],
+    ['all kept away, one with no rate', [snap(1, 'healthy', { keptAway: true })], { action: 'hold' }],
+    ['an unhealthy source does not count', [snap(1, 'unhealthy')], { action: 'hold' }],
+    ['a behind source does not count', [snap(1, 'healthy', { behind: true })], { action: 'hold' }],
+    ['an exhausted source does not count', [snap(1, 'healthy', { exhausted: true })], { action: 'hold' }],
+    [
+      'all kept away, the faster one behind',
+      [
+        snap(1, 'healthy', { keptAway: true, supplyRate: 1 }),
+        snap(2, 'healthy', { keptAway: true, supplyRate: 5, behind: true }),
+      ],
+      { action: 'hold' },
+    ],
+    [
+      'all kept away, the faster one exhausted',
+      [
+        snap(1, 'healthy', { keptAway: true, supplyRate: 3 }),
+        snap(2, 'healthy', { keptAway: true, supplyRate: 5, exhausted: true }),
+      ],
+      { action: 'failover', verdict: 'tooSlow', backTo: 1 },
+    ],
+    ['no other source', [], { action: 'hold' }],
+  ] as [string, SourceSnapshot[], unknown][])('batch: a source found too slow, %s', (_name, others, expected) => {
+    const sources = [snap(0, 'healthy', { active: true }), ...others]
+    const event = { type: 'batch', lagging: false, stale: false, tooSlow: { supplyRate: 2 } } as const
+
+    expect(fallbackStrategy()(ctx({ event, activeIndex: 0, sources }))).toEqual(expected)
+  })
+
+  it('batch: the lagging and stale verdicts come before a source found too slow', () => {
+    const sources = [snap(0, 'healthy', { active: true }), snap(1, 'healthy', { keptAway: true, head: 60 })]
+    const tooSlow = { supplyRate: 2 }
+    const cursor = { number: 50, hash: '0x50' }
+    const decide = (lagging: boolean, stale: boolean) =>
+      fallbackStrategy()(ctx({ event: { type: 'batch', lagging, stale, tooSlow }, activeIndex: 0, sources, cursor }))
+
+    expect(decide(true, true)).toEqual({ action: 'failover', verdict: 'lagging' })
+    expect(decide(false, true)).toEqual({ action: 'failover', verdict: 'stale' })
+    expect(decide(false, false)).toEqual({ action: 'hold' })
   })
 
   it('batch: never reclaims a source detection has ruled behind', () => {
@@ -178,6 +290,6 @@ describe('fallbackStrategy', () => {
     // A standby is ahead — the active source is the stale one.
     expect(
       strategy(ctx({ ...stalled, sources: [snap(0, 'healthy', { active: true }), snap(1, 'healthy', { head: 60 })] })),
-    ).toEqual({ action: 'failover' })
+    ).toEqual({ action: 'failover', verdict: 'stale' })
   })
 })

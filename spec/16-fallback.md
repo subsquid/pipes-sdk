@@ -8,7 +8,7 @@ stream a source list produces — and adds nothing to the sink contract: a sink 
 a multi-source pipe from a single-source one (INV-60). This module serves REQ-24.
 
 Bands reserved for this module: `DEF-60…69`, `WP-60…79`, `INV-60…69`, `LIV-60…64`,
-`FM-60…69`, `OB-60…66`.
+`FM-60…69`, `OB-60…69`.
 
 ## Model
 
@@ -45,12 +45,16 @@ probe into a sustained head-poll loop on the probed source.
 that produce a source's health and the freshness **verdicts** (DEF-67). Detection owns
 every threshold.
 
-**DEF-67 — Verdict.** A boolean conclusion detection attaches to an event, so that the
-deciding half never re-derives it: `lagging` (the pipe is further behind an independent
-chain-head reference than the configured allowance, and has previously reached the tip),
-`stale` (the active source has spent longer than the configured window answering without
-delivering a block), `behind` (a source's reach has fallen under the pipe such that
-reading it would only stall).
+**DEF-67 — Verdict.** A conclusion detection attaches to an event, so that the deciding half
+never re-derives it: `lagging` (the head the active source claims trails the best head the
+other sources claim by more than the configured allowance, and the pipe has read the active
+source to within that allowance of its own head, WP-63), `stale` (the active source has spent
+longer than the configured window answering without delivering a block), `too slow` (a
+starvation window found that the active source supplies blocks too slowly for the pipe to keep
+up, WP-71), `behind` (a source's reach has fallen under the pipe such that reading it would only
+stall). A head a source *claims* is unverified; the blocks it *served* are verified by the data.
+A verdict compares claims with claims, or served blocks with time, and the text of each rule says
+where it compares a claim with the last delivered block.
 
 **DEF-68 — Strategy.** The deciding half: a total function from an event and a snapshot
 of detection's output to one of `use(i)`, `failover`, `hold`, `abort`. It chooses; it
@@ -73,7 +77,8 @@ since the last delivered batch is selected again only when every other one has a
 then. Only a batch that carries blocks, read as valid, ends the round; an empty batch is not
 progress (DEF-69): a failure slower than `P-FB-COOLDOWN-MS`, such as a request timeout, lets the
 first failed source return to `unknown` before the next one fails, and the most-preferred rule
-alone would alternate between the two and never reach a third.
+alone would alternate between the two and never reach a third. A source in its stay-away (WP-72)
+is selected only when every other candidate is also in one.
 
 **WP-61 — Reading and resuming.** The pipe reads the active source from the position
 after the last block delivered to the sink, anchored to that block's hash. This is the
@@ -86,7 +91,17 @@ because a partially consumed batch has no resume position (INV-61).
 
 **WP-63 — Boundary decision.** After each delivered batch the pipe refreshes the other
 sources' heads (subject to `P-FB-HEAD-TTL-MS`), updates the freshness gauges, and consults
-the strategy with a `batch` event carrying the `lagging` and `stale` verdicts. The refresh
+the strategy with a `batch` event carrying the `lagging`, `stale` and `too slow` verdicts.
+`lagging` needs the active source's own head only when the last delivered block is more than
+`P-FB-MAX-LAG-BLOCKS` below the others' best head; at the tip the boundary MUST NOT request it.
+A slow consumer MUST NOT make a source `lagging`: the verdict compares the active source's head
+with the others' heads, and a source whose head is more than `P-FB-MAX-LAG-BLOCKS` beyond the
+last delivered block still has blocks for the pipe. When the source's last answered head, however
+old, leaves such a backlog, the boundary MUST NOT wait for a new one, so a backfill never waits on
+the active source's head. Before a failover on a cached active head, the boundary requests it
+again, at least as fresh as the reference: an answer to an earlier request, late or not, does not
+count. A failed request for the active source's head is not a
+liveness failure, and an unknown active head decides nothing. The refresh
 runs only when something can consume it — lag detection enabled, the `stale` verdict
 raised, or a more-preferred source available to reclaim;
 otherwise the boundary MUST NOT poll standbys (at tip pace the batch cadence outruns
@@ -160,6 +175,36 @@ timeout again; it retries other transport failures after the pauses of
 `P-FB-RPC-RETRY-SCHEDULE-MS`, the first long enough to outlast a rate limiter. Without a
 request timeout a stuck request never reaches the machinery, and each poll the machinery stops
 waiting for keeps a slot of the client's request capacity.
+
+**WP-71 — Pace check.** A head claim is unverified, so `lagging` alone keeps a source that
+claims the tip but does not deliver it. While the last delivered block stays more than
+`P-FB-MAX-LAG-BLOCKS` below the best head of the other sources, the pipe adds up two times: the
+wait on the active source for batches, the boundary's wait for its head included, and the time
+the consumer holds the batches. Each time the wait is more than `P-FB-PACE-WINDOW-MS`, the window
+is judged. The source and the consumer run one after the other, so the source must supply enough
+blocks for the pipe as a whole to outpace the chain. A consumer slower than
+`P-FB-CONSUMER-HEADROOM` times the chain's rate is not compensated for: the source then needs that
+multiple, and the consumer is reported as the bottleneck. A slow consumer alone MUST NOT fail a
+source over. A source found too slow carries the verdict `too slow`, except when it delivered
+blocks, an earlier window on the same read passed, and the windows found too slow in a row add up
+to no more than `P-FB-SLOWDOWN-GRACE-MS`. The chain's growth comes from heads requested in the
+boundary that opens or judges a window, not from cached ones, and from one source: the one with
+the best head when the window opened. If that source has no such head when the window is judged,
+or that head is more than `P-FB-MAX-LAG-BLOCKS` below the best one, a new window opens and the
+window is neither passed nor failed. A window closes only when such heads confirm that the pipe is back within
+`P-FB-MAX-LAG-BLOCKS`; a boundary with no such head keeps the window. A switch closes the window.
+The cause names the shortfall: `no_delivery`, `slower_than_chain` or `too_slow_for_pipeline`.
+
+**WP-72 — Stay-away.** A source left for `too slow` still claims the tip, and a claim is all
+that switch-up can check. Switch-up therefore passes over it for `P-FB-RECLAIM-BACKOFF-MS`, and
+selection passes over it while another source is eligible (WP-60). The delay doubles each time the
+source fails in the same way again, up to `P-FB-MAX-RECLAIM-BACKOFF-MS`, and starts again from the
+base when the source, taken back, served for longer than it was kept away without a window found
+too slow. The spell belongs to the source, not to a read, because a pipe opens a new read after
+each fork. When the active source is `too slow`, a source that is `behind` or exhausted cannot
+take over. If every other eligible source that can take over is in its stay-away, the strategy
+MUST NOT alternate between them: it goes back to the one that supplied blocks fastest at its
+failure, if that rate beats the active source's, and its stay-away ends; otherwise it holds.
 
 ## Deliberately unspecified
 
@@ -260,8 +305,9 @@ changes and delivery resumes.
 
 **LIV-61 — Reclaim.** A preferred source that recovers and can serve the pipe's position
 is eventually read again, without operator action.
-*Precondition:* `preferPrimary` is eager; the source is `healthy`, not `behind`, and has not
-failed while read since the last batch that carried blocks (WP-60).
+*Precondition:* `preferPrimary` is eager; the source is `healthy`, not `behind`, not in
+its stay-away (WP-72), and has not failed while read since the last batch that carried
+blocks (WP-60).
 *Bound:* one batch boundary after those hold. *Witness:* the active source index
 decreases.
 
@@ -292,8 +338,8 @@ from cooldown and fails again does not reset it.
 | ID | Fault | Required response |
 |---|---|---|
 | FM-60 | Active source errors mid-stream (transport, protocol, decode) | Classify, mark unhealthy with cause, re-select, resume at the same position (WP-60, INV-61) |
-| FM-61 | Active source stops delivering (hangs, or answers without progress) | Stall path; hand off if a fresher eligible source exists, otherwise hold and report a chain stall (WP-64, LIV-60) |
-| FM-62 | Active source falls behind an independent head reference | `lagging` verdict at the next boundary; stock strategy fails over (WP-63) |
+| FM-61 | Active source stops delivering (hangs, or answers without progress), or delivers slower than the pipe needs while it claims the tip | Stall path; hand off if a fresher eligible source exists, otherwise hold and report a chain stall (WP-64, LIV-60). Pace check, then stay-away (WP-71, WP-72) |
+| FM-62 | Active source's head falls behind the other sources' heads | `lagging` verdict once the pipe has read what the source claims; stock strategy fails over (WP-63). A pipe behind only because of a slow consumer keeps the source |
 | FM-63 | Standby reachable but cannot serve the query | Capability failure keeps it out of `healthy`, so it is never switched *up* to; it remains selectable as a last resort (DEF-64, WP-67) |
 | FM-64 | Standby head poll hangs | Time-boxed; counts as a liveness failure; MUST NOT delay the active source's next batch (WP-66) |
 | FM-65 | Every source unhealthy | All-down handling (LIV-64) |
@@ -313,7 +359,8 @@ field, never a metric label.
 
 **OB-62 — Switch count.** Cumulative switches, per pipe.
 
-**OB-63 — Lag.** Blocks the pipe is behind the independent chain-head reference. It MUST
+**OB-63 — Lag.** Delivery lag: blocks the last delivered block is behind the best head the
+other sources claim. A slow consumer is part of it. It MUST
 be *absent* — not zero — whenever it cannot be computed: before the pipe has a position to
 measure from, when no reference is available, and while no source is being read. Zero
 means "level with the chain", which is a different claim from "unknown".
@@ -322,6 +369,19 @@ means "level with the chain", which is a different claim from "unknown".
 
 **OB-65 — Chain stall.** Set while the active source is stale and no eligible source is
 ahead of the pipe — the state where switching cannot help.
+
+**OB-67 — Source lag and heights.** The source lag: the best head another eligible source
+claims, minus the higher of the active source's claimed head and the last block it delivered on
+the read, either one alone when only one is known. It is read from cached heads and MUST be absent
+when either side is unknown. Per source,
+the highest block it delivered on the read and the head it claimed at its last poll; a source
+with an unknown height has no series.
+
+**OB-68 — Pace.** The last judged window of WP-71 while the pipe is behind: the verdict (the
+source keeps up, the consumer is the bottleneck, a slowdown is allowed, no better source, failed
+over), the shortfall, and the rates it used (the source while waited on, the chain, the consumer,
+what the source needed). It is absent while the pipe keeps within `P-FB-MAX-LAG-BLOCKS`. Each
+judgement is logged with the same rates.
 
 **OB-66 — Switch log.** Every transition to `unhealthy` is logged once, at warning level,
 with the source name and the bounded cause fields, through the pipe's own logger so that

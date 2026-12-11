@@ -8,28 +8,50 @@ import { BlockCursor } from '../types.js'
 import { SourceErrorInfo } from './diagnostics.js'
 import { FallbackHealth } from './health.js'
 
+/** 30 min: the stay-away after a first failure for being too slow. */
+export const DEFAULT_RECLAIM_BACKOFF_MS = 1_800_000
+/** 8 h. */
+export const DEFAULT_MAX_RECLAIM_BACKOFF_MS = 28_800_000
+
 /** Tuning for the fallback decisions. */
 export interface FallbackStrategyOptions {
   /** `eager` (default) reclaims a recovered higher-preference source at a batch boundary. */
   preferPrimary?: 'eager' | 'onFailureOnly'
   /** All sources down: `null` (default) keeps re-selecting forever; a finite value aborts after waiting this long. */
   allDownTimeoutMs?: number | null
+  /**
+   * How long switch-up and selection stay away from a source left for being too slow (see
+   * `detection.paceWindowMs`). Such a source still claims the tip, so switch-up cannot see that it
+   * is slow. The delay doubles on each repeat, up to `maxReclaimBackoffMs`. Default 30 min; `0`
+   * takes the source back when its cooldown ends.
+   */
+  reclaimBackoffMs?: number
+  /** The longest stay-away (see `reclaimBackoffMs`). Default 8 h. */
+  maxReclaimBackoffMs?: number
 }
+
+export type FailoverVerdict = 'lagging' | 'stale' | 'tooSlow'
 
 /** Why a decision is needed. */
 export type FallbackEvent =
   /** No source is driven: at startup, or right after the active one failed. */
   | { type: 'select'; error?: SourceErrorInfo }
-  /** A batch was delivered: the only point where a voluntary switch is safe. */
-  | { type: 'batch'; lagging: boolean; stale: boolean }
+  /**
+   * A batch was delivered: the only point where a voluntary switch is safe. `supplyRate` is in
+   * blocks for each millisecond of wait.
+   */
+  | { type: 'batch'; lagging: boolean; stale: boolean; tooSlow?: { supplyRate: number } }
   /** The active source has had a request outstanding past a stall tick. */
   | { type: 'stall'; stale: boolean }
 
 export type FallbackCommand =
   /** Drive this source (on `select`), or switch to it at the boundary (on `batch`). */
   | { action: 'use'; index: number }
-  /** Mark the active source unhealthy and select again. */
-  | { action: 'failover' }
+  /**
+   * Mark the active source unhealthy and select again. `backTo` is a kept-away source that was
+   * faster: its stay-away ends.
+   */
+  | { action: 'failover'; verdict?: FailoverVerdict; backTo?: number }
   /** Keep the current source, or keep waiting. */
   | { action: 'hold' }
   /** Every source stayed down past `allDownTimeoutMs`. */
@@ -45,6 +67,10 @@ export interface SourceSnapshot {
   behind?: boolean
   /** Failed while driven since the last batch: tried again only after every other source. */
   exhausted?: boolean
+  /** In its stay-away (`reclaimBackoffMs`). */
+  keptAway?: boolean
+  /** At the last stay-away, in blocks for each millisecond of wait. */
+  supplyRate?: number
 }
 
 export interface StrategyContext {
@@ -72,11 +98,52 @@ export function fresherSourceAhead(
 }
 
 /**
+ * When every other source is kept away, a failover only goes back and forth: go back to the
+ * fastest one if it is faster, else hold. A source that is behind or exhausted cannot take over:
+ * selection passes over it.
+ */
+function afterTooSlow(sources: readonly SourceSnapshot[], supplyRate: number): FallbackCommand {
+  let better: { index: number; rate: number } | undefined
+
+  for (const s of sources) {
+    const canTakeOver = !s.active && s.health !== 'unhealthy' && !s.behind && !s.exhausted
+    if (!canTakeOver) {
+      continue
+    }
+
+    if (!s.keptAway) {
+      return { action: 'failover', verdict: 'tooSlow' }
+    }
+
+    const rate = s.supplyRate
+    if (rate == null || rate <= supplyRate) {
+      continue
+    }
+
+    if (better == null || rate > better.rate) {
+      better = { index: s.index, rate }
+    }
+  }
+
+  if (better == null) {
+    return { action: 'hold' }
+  }
+
+  return { action: 'failover', verdict: 'tooSlow', backTo: better.index }
+}
+
+function preferNotKeptAway(sources: readonly SourceSnapshot[]): SourceSnapshot | undefined {
+  return sources.find((s) => !s.keptAway) ?? sources[0]
+}
+
+/**
  * - `select`: drive the lowest-index `healthy` or `unknown` source that is not behind, else the
  *   lowest-index one that is; with none, hold until `allDownTimeoutMs` elapses, then abort. Among
- *   those candidates, a source exhausted since the last batch is driven only when every one is.
- * - `batch`: fail over when `lagging`, or when `stale` while another source is ahead. Otherwise,
- *   under `eager`, reclaim the lowest-index `healthy` source that is not behind and not exhausted.
+ *   those candidates, a source exhausted since the last batch is driven only when every one is,
+ *   and a kept-away source only when every other one is.
+ * - `batch`: fail over when `lagging`, or when `stale` while another source is ahead. When
+ *   `tooSlow`, see `afterTooSlow`. Otherwise, under `eager`, reclaim the lowest-index `healthy`
+ *   source that is not behind and not kept away.
  * - `stall`: fail over when `stale` and another source is ahead. If nothing is ahead, it is a chain
  *   stall, and a switch would not help.
  */
@@ -93,7 +160,7 @@ export function fallbackStrategy(options?: FallbackStrategyOptions): FallbackStr
         const candidates = level.length > 0 ? level : eligible
 
         const untried = candidates.filter((s) => !s.exhausted)
-        const pick = untried[0] ?? candidates[0]
+        const pick = preferNotKeptAway(untried) ?? preferNotKeptAway(candidates)
         if (pick) {
           return { action: 'use', index: pick.index }
         }
@@ -105,10 +172,13 @@ export function fallbackStrategy(options?: FallbackStrategyOptions): FallbackStr
 
       case 'batch': {
         if (ctx.event.lagging) {
-          return { action: 'failover' }
+          return { action: 'failover', verdict: 'lagging' }
         }
         if (ctx.event.stale && fresherSourceAhead(ctx.sources, ctx.cursor)) {
-          return { action: 'failover' }
+          return { action: 'failover', verdict: 'stale' }
+        }
+        if (ctx.event.tooSlow) {
+          return afterTooSlow(ctx.sources, ctx.event.tooSlow.supplyRate)
         }
 
         if (preferPrimary === 'eager' && ctx.activeIndex !== undefined) {
@@ -116,7 +186,7 @@ export function fallbackStrategy(options?: FallbackStrategyOptions): FallbackStr
           // keeps the pipe from switching back into it. A source that failed in this round waits
           // for its end, as on `select`: an empty batch does not end it.
           const reclaim = ctx.sources.find(
-            (s) => s.index < ctx.activeIndex! && s.health === 'healthy' && !s.behind && !s.exhausted,
+            (s) => s.index < ctx.activeIndex! && s.health === 'healthy' && !s.behind && !s.exhausted && !s.keptAway,
           )
           if (reclaim) {
             return { action: 'use', index: reclaim.index }
@@ -128,7 +198,7 @@ export function fallbackStrategy(options?: FallbackStrategyOptions): FallbackStr
 
       case 'stall': {
         if (ctx.event.stale && fresherSourceAhead(ctx.sources, ctx.cursor)) {
-          return { action: 'failover' }
+          return { action: 'failover', verdict: 'stale' }
         }
 
         return { action: 'hold' }
