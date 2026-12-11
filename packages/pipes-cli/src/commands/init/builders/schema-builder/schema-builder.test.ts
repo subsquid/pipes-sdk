@@ -115,7 +115,7 @@ describe('Schema template builder', () => {
 
           src: char({ length: 42 }),
           guy: char({ length: 42 }),
-          wad: numeric({ precision: 78, scale: 0 }),
+          wad: numeric({ precision: 78, scale: 0, mode: 'bigint' }),
         },
         (table) => [
           primaryKey({
@@ -134,7 +134,7 @@ describe('Schema template builder', () => {
 
           src: char({ length: 42 }),
           dst: char({ length: 42 }),
-          wad: numeric({ precision: 78, scale: 0 }),
+          wad: numeric({ precision: 78, scale: 0, mode: 'bigint' }),
         },
         (table) => [
           primaryKey({

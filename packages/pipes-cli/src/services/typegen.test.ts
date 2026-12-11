@@ -1,8 +1,8 @@
 import { tmpdir } from 'node:os'
 
-import { describe, expect, it } from 'vitest'
+import { test as base, describe, expect, it, vi } from 'vitest'
 
-import { TypegenError, runTypegen } from './typegen.js'
+import { NON_ANCHOR_IDL_NOTE, TypegenError, runTypegen } from './typegen.js'
 
 // A command that prints `output` and exits 1, as a failed typegen does.
 function failing(output: string): string {
@@ -32,9 +32,37 @@ const noIdlLine = JSON.stringify({
   },
 })
 
+// The CLI runs as `npx --package=@subsquid/pipes-cli pipes`, which sets npm_config_package.
+const underNpxPackage = base.extend<{ npxPackage: string }>({
+  npxPackage: async ({}, use) => {
+    vi.stubEnv('npm_config_package', '@subsquid/pipes-cli')
+    await use('@subsquid/pipes-cli')
+    vi.unstubAllEnvs()
+  },
+})
+
 describe('runTypegen', () => {
   it('passes when every command passes', () => {
     expect(() => runTypegen(tmpdir(), [{ address: 'a', command: 'node -e 0' }])).not.toThrow()
+  })
+
+  underNpxPackage('does not pass npm_config_package to the command, so a nested npx runs typegen', ({ npxPackage }) => {
+    const command = `node -e 'process.exit(process.env.npm_config_package ? 1 : 0)'`
+
+    expect(process.env['npm_config_package']).toBe(npxPackage)
+    expect(() => runTypegen(tmpdir(), [{ address: 'a', command }])).not.toThrow()
+  })
+
+  it('reports a contract that failed before typegen, and runs the other commands', () => {
+    const failed = [{ address: 'a', command: 'npx typegen a', cause: 'Could not read the ABI: down' }]
+    const runs = [{ address: 'b', command: failing('boom\n') }]
+
+    const error = thrownBy(() => runTypegen(tmpdir(), runs, failed))
+
+    expect(error.failures.map(({ address, cause }) => `${address}: ${cause}`)).toEqual([
+      'a: Could not read the ABI: down',
+      'b: boom',
+    ])
   })
 
   it('names the error that the typegen logged, not the failed command', () => {
@@ -127,9 +155,10 @@ describe('runTypegen', () => {
 
     const error = thrownBy(() => runTypegen(tmpdir(), runs))
 
-    expect(error.message.split('\n').slice(-2)).toEqual([
+    expect(error.message.split('\n').slice(-3)).toEqual([
       'If a program has no IDL on chain, get its IDL JSON file and give the file to typegen:',
       '  npx --yes @subsquid/solana-typegen@latest src/contracts/ path/to/idl.json#a',
+      NON_ANCHOR_IDL_NOTE,
     ])
   })
 })

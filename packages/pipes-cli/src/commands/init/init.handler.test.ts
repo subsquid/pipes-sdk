@@ -674,8 +674,11 @@ describe('InitHandler next steps', () => {
 
     const message = postgres.nextStepsMessage([], true)
 
-    expect(message).toContain('Generate a migration, and read it before you apply it')
-    expect(message).toContain('pnpm run db:generate')
+    expect(message).toContain('3) Generate a migration\n     pnpm run db:generate')
+    expect(message).toContain('the migration can drop columns that you added')
+    expect(message).toContain('To keep a column, add it back to src/schemas.ts before you generate.')
+    expect(message).toContain('To remove a migration that you did not apply: pnpm run db:drop')
+    expect(message).toContain('4) Apply the migration\n     pnpm run db:migrate')
   })
 
   // The Postgres image applies only the migrations in migrations/
@@ -691,7 +694,14 @@ describe('InitHandler next steps', () => {
 
     const message = postgres.nextStepsMessage([], true)
 
-    expect(message).toContain('pnpm run db:generate\n\n  3) Start collecting data')
+    expect(message).toContain('pnpm run db:drop\n\n  3) Start collecting data')
+    expect(message).toContain('docker compose --profile with-pipeline up --build')
+  })
+
+  // A regenerate changes the code, and without --build compose starts the old image
+  it('tells a ClickHouse project to build the image again after a regenerate', () => {
+    const message = handler().nextStepsMessage([], true)
+
     expect(message).toContain('docker compose --profile with-pipeline up --build')
   })
 

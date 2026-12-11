@@ -5,7 +5,7 @@ import chalk from 'chalk'
 import { z } from 'zod'
 
 import { SqdAbiService } from '~/services/sqd-abi.js'
-import { TypegenError } from '~/services/typegen.js'
+import { NON_ANCHOR_IDL_NOTE, TypegenError } from '~/services/typegen.js'
 import { type Config, type NetworkType, targetTypes } from '~/types/init.js'
 import { deriveProjectName } from '~/utils/project-name.js'
 import { ProjectWriter } from '~/utils/project-writer.js'
@@ -124,7 +124,7 @@ export class InitHandler {
       idlFileCommand ? [`    ${chalk.gray.italic(idlFileCommand)}`] : [],
     )
     const idlFileHint = idlFileCommands?.length
-      ? `\n  If a program has no IDL on chain, get its IDL JSON file and give the file to typegen:\n${idlFileCommands.join('\n')}`
+      ? `\n  If a program has no IDL on chain, get its IDL JSON file and give the file to typegen:\n${idlFileCommands.join('\n')}\n  ${NON_ANCHOR_IDL_NOTE}`
       : ''
     const typegenFirst = typegen
       ? `  ${chalk.bold.yellow('⚠ FIRST — GENERATE CONTRACT TYPES')}
@@ -143,28 +143,41 @@ ${typegenCommands}${idlFileHint}
   ${chalk.gray('To change the generated code, edit this config and re-run')} ${chalk.gray.italic(`pipes init --config ${configPath} --force`)}
 `
 
-    const generateStep = regenerate
-      ? `3) Generate a migration, and read it before you apply it: the regenerate put back the template schema, so it can drop columns that you added
-     ${chalk.gray.italic(`${this.config.packageManager} run db:generate`)}
-     ${chalk.gray.italic(`${this.config.packageManager} run db:migrate`)}`
+    const generateMigration = (indent: string) => `Generate a migration
+${indent}${chalk.gray.italic(`${this.config.packageManager} run db:generate`)}
+
+${indent}${chalk.yellow('⚠ The regenerate restored the template schema, so the migration can drop columns that you added.')}
+${indent}${chalk.yellow('  To keep a column, add it back to src/schemas.ts before you generate.')}
+${indent}${chalk.yellow(`  To remove a migration that you did not apply: ${this.config.packageManager} run db:drop`)}`
+
+    const pgMessage = regenerate
+      ? `3) ${generateMigration('     ')}
+
+  4) Apply the migration
+     ${chalk.gray.italic(`${this.config.packageManager} run db:migrate`)}
+
+  5) Start the pipeline
+     ${chalk.gray.italic(`${this.config.packageManager} run dev`)}`
       : `3) Apply migrations
-     ${chalk.gray.italic(`${this.config.packageManager} run db:migrate`)}`
+     ${chalk.gray.italic(`${this.config.packageManager} run db:migrate`)}
+
+  4) Start the pipeline
+     ${chalk.gray.italic(`${this.config.packageManager} run dev`)}`
+
+    // A regenerate changes the code, and without --build compose starts the old image
+    const composeUp = regenerate
+      ? 'docker compose --profile with-pipeline up --build'
+      : 'docker compose --profile with-pipeline up'
 
     // The Postgres image applies only the migrations in migrations/, so a regenerate needs one before the build
     const dockerStart =
       regenerate && this.config.target === 'postgresql'
-        ? `  2) Generate a migration, and read it before you apply it: the regenerate put back the template schema, so it can drop columns that you added
-    ${chalk.gray.italic(`${this.config.packageManager} run db:generate`)}
+        ? `  2) ${generateMigration('    ')}
 
   3) Start collecting data
-    ${chalk.gray.italic('docker compose --profile with-pipeline up --build')}`
+    ${chalk.gray.italic(composeUp)}`
         : `  2) Start collecting data
-    ${chalk.gray.italic('docker compose --profile with-pipeline up')}`
-
-    const pgMessage = `${generateStep}
-
-  4) Start the pipeline
-     ${chalk.gray.italic(`${this.config.packageManager} run dev`)}`
+    ${chalk.gray.italic(composeUp)}`
 
     const clickhouseMessage = `3) Start the pipeline
      ${chalk.gray.italic(`${this.config.packageManager} run dev`)}`

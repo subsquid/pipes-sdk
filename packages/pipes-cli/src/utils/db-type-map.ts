@@ -126,18 +126,19 @@ function postgresNumericPrecision(bits: number): number {
   return Math.ceil((bits * Math.LN2) / Math.LN10)
 }
 
+// The column mode follows the decoded value: evm-codec gives a number up to 32 bits and a bigint above.
 function postgresUintType(bits: number): string {
   if (bits <= 8) return 'smallint()'
   if (bits <= 16) return 'integer()'
-  if (bits <= 32) return "bigint({ mode: 'bigint' })"
-  return `numeric({ precision: ${postgresNumericPrecision(bits)}, scale: 0 })`
+  if (bits <= 32) return "bigint({ mode: 'number' })"
+  return `numeric({ precision: ${postgresNumericPrecision(bits)}, scale: 0, mode: 'bigint' })`
 }
 
 function postgresIntType(bits: number): string {
   if (bits <= 16) return 'smallint()'
   if (bits <= 32) return 'integer()'
-  if (bits <= 64) return "bigint({ mode: 'number' })"
-  return `numeric({ precision: ${postgresNumericPrecision(bits)}, scale: 0 })`
+  if (bits <= 64) return "bigint({ mode: 'bigint' })"
+  return `numeric({ precision: ${postgresNumericPrecision(bits)}, scale: 0, mode: 'bigint' })`
 }
 
 const solidityToPostgresTypes = {
