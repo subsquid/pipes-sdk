@@ -181,14 +181,13 @@ export function listedRpcConnection(
   connection: EvmRpcConnectionOptions,
   options: EvmFallbackOptions,
 ): EvmRpcConnectionOptions {
-  const retryAttempts = options.sourceRetries ?? LISTED_RPC_DEFAULTS.retryAttempts
-
-  return { ...LISTED_RPC_DEFAULTS, retryAttempts, ...withoutUndefined(connection), url: connection.url }
-}
-
-/** `{ requestTimeout: undefined }` means "not set" and keeps the default. */
-function withoutUndefined<T extends object>(value: T): Partial<T> {
-  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as Partial<T>
+  return {
+    ...connection,
+    requestTimeout: connection.requestTimeout ?? LISTED_RPC_DEFAULTS.requestTimeout,
+    retryAttempts: connection.retryAttempts ?? options.sourceRetries ?? LISTED_RPC_DEFAULTS.retryAttempts,
+    retryTimeouts: connection.retryTimeouts ?? LISTED_RPC_DEFAULTS.retryTimeouts,
+    retrySchedule: connection.retrySchedule ?? LISTED_RPC_DEFAULTS.retrySchedule,
+  }
 }
 
 // evm-rpc's own peers are listed too: a consumer who installs only the first two still misses them.
