@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { Config, NetworkType, PackageManager, Target } from '~/types/init.js'
 
+import pipesPackage from '../../../../../../pipes/package.json' with { type: 'json' }
 import { erc20TransfersTemplate } from '../pipes/evm/erc20-transfers/template.config.js'
 import { uniswapV3SwapsTemplate } from '../pipes/evm/uniswap-v3-swaps/template.config.js'
 import { planConfigFiles } from './plan-config-files.js'
@@ -85,7 +86,10 @@ describe('planConfigFiles', () => {
     it.each(pairs)('matches snapshot for $packageManager + $target', ({ packageManager, target }) => {
       const specs = planConfigFiles(makeConfig({ packageManager, target }), 'proj')
       const pkg = specs.find((s) => s.path === 'package.json')!
-      expect(pkg.contents).toMatchSnapshot()
+      // The SDK version changes with each release of the SDK
+      const contents = pkg.contents.replaceAll(pipesPackage.version, '<sdk version>')
+
+      expect(contents).toMatchSnapshot()
     })
   })
 

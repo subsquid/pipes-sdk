@@ -21,6 +21,15 @@ describe('runTargetPostStepsStage', () => {
     expect(writer.executeCommandCalls).toEqual(['pnpm run db:generate'])
   })
 
+  it('runs no post-step on a regenerate', async () => {
+    const { ctx, writer } = makeTestContext({ target: 'postgresql', packageManager: 'pnpm', templates })
+    ctx.regenerate = true
+
+    await runTargetPostStepsStage.run(ctx)
+
+    expect(writer.executeCommandCalls).toEqual([])
+  })
+
   it('runs no post-steps for a ClickHouse target', async () => {
     const { ctx, writer } = makeTestContext({ target: 'clickhouse', templates })
 

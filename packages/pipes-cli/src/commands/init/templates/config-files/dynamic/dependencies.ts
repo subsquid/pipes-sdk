@@ -1,8 +1,10 @@
 import type { NetworkType, Target } from '~/types/init.js'
 
+import pipesPackage from '../../../../../../../pipes/package.json' with { type: 'json' }
+
 const baseDependencies: Record<string, string> = {
-  // Exact: a later beta can break the generated code.
-  '@subsquid/pipes': '1.0.0-beta.15',
+  // Exact, and the SDK version of this workspace: the release of the CLI requires it on npm
+  '@subsquid/pipes': pipesPackage.version,
   dotenv: '^18.0.10',
   zod: '^4.3.4',
 }

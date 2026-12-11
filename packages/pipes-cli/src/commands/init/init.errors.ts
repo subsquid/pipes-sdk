@@ -50,6 +50,18 @@ export class ProjectPathIsFileError extends Error {
   }
 }
 
+export class PipeIdRequiredError extends Error {
+  constructor(savedConfigPath: string, savedPipeId: string | undefined) {
+    const keep =
+      savedPipeId === undefined
+        ? 'To keep its saved cursor, set "pipeId" to the id in src/index.ts of the project.'
+        : `To keep its saved cursor, set "pipeId": "${savedPipeId}".`
+
+    super(`The folder already has a pipes project (${savedConfigPath}), and the config has no "pipeId".
+${keep} With a new id, the pipe indexes again from the start, so delete the old rows first or write to new tables.`)
+  }
+}
+
 export class NestedProjectError extends Error {
   constructor(configPath: string, projectFolder: string, command: string) {
     super(

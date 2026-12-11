@@ -187,6 +187,49 @@ describe('InitHandler.fromFile', () => {
     await expect(InitHandler.fromFile(configPath)).rejects.toBeInstanceOf(NestedProjectError)
   })
 
+  describe('a config with no pipeId, for a folder with a pipes project', () => {
+    const config = {
+      projectFolder: './demo',
+      networkType: 'evm',
+      defaultNetwork: 'ethereum-mainnet',
+      packageManager: 'pnpm',
+      target: 'clickhouse',
+      templates: [{ templateId: 'erc20Transfers' }],
+    }
+
+    function saveProject(tmpRoot: string, savedConfig: string): void {
+      mkdirSync(path.join(tmpRoot, 'demo'))
+      writeFileSync(path.join(tmpRoot, 'demo', 'pipes.config.json'), savedConfig)
+      const cwd = vi.spyOn(process, 'cwd').mockReturnValue(tmpRoot)
+      onTestFinished(() => cwd.mockRestore())
+    }
+
+    // A new id would leave the cursor of the target behind, and the pipe would index again into the same tables
+    withTmp('stops and names the saved pipe id', async ({ tmpRoot }) => {
+      saveProject(tmpRoot, JSON.stringify({ ...config, pipeId: 'saved-id' }))
+
+      await expect(InitHandler.fromJson(JSON.stringify(config))).rejects.toThrow(
+        'To keep its saved cursor, set "pipeId": "saved-id".',
+      )
+    })
+
+    withTmp('points to src/index.ts when the saved config cannot be read', async ({ tmpRoot }) => {
+      saveProject(tmpRoot, '{"projectFolder": "./de')
+
+      await expect(InitHandler.fromJson(JSON.stringify(config))).rejects.toThrow(
+        'To keep its saved cursor, set "pipeId" to the id in src/index.ts of the project.',
+      )
+    })
+
+    withTmp('accepts a config that sets the pipeId', async ({ tmpRoot }) => {
+      saveProject(tmpRoot, JSON.stringify({ ...config, pipeId: 'saved-id' }))
+
+      await expect(InitHandler.fromJson(JSON.stringify({ ...config, pipeId: 'new-id' }))).resolves.toBeInstanceOf(
+        InitHandler,
+      )
+    })
+  })
+
   withTmp('accepts a saved config that runs from a sibling folder', async ({ tmpRoot }) => {
     const projectDir = path.join(tmpRoot, 'demo')
     const sibling = path.join(tmpRoot, 'sibling')
@@ -617,6 +660,40 @@ describe('InitHandler next steps', () => {
       },
     ]),
   }
+
+  // A regenerate puts back the template schema, so the migration can drop columns that the user added
+  it('tells a Postgres project to read the migration after a regenerate', () => {
+    const postgres = new InitHandler({
+      projectFolder: 'my-project',
+      networkType: 'evm',
+      defaultNetwork: 'ethereum-mainnet',
+      templates: [],
+      target: 'postgresql',
+      packageManager: 'pnpm',
+    })
+
+    const message = postgres.nextStepsMessage([], true)
+
+    expect(message).toContain('Generate a migration, and read it before you apply it')
+    expect(message).toContain('pnpm run db:generate')
+  })
+
+  // The Postgres image applies only the migrations in migrations/
+  it('tells a Postgres project to generate a migration before the Docker start after a regenerate', () => {
+    const postgres = new InitHandler({
+      projectFolder: 'my-project',
+      networkType: 'evm',
+      defaultNetwork: 'ethereum-mainnet',
+      templates: [],
+      target: 'postgresql',
+      packageManager: 'pnpm',
+    })
+
+    const message = postgres.nextStepsMessage([], true)
+
+    expect(message).toContain('pnpm run db:generate\n\n  3) Start collecting data')
+    expect(message).toContain('docker compose --profile with-pipeline up --build')
+  })
 
   it('says the project is ready when every step finished', () => {
     const message = handler().nextStepsMessage([])

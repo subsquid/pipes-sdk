@@ -1,6 +1,6 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
-import type { ContractMetadata, RawAbiEvent } from '~/services/sqd-abi.js'
+import { type ContractMetadata, ProgramIdlNotFoundError, type RawAbiEvent } from '~/services/sqd-abi.js'
 import type { Config, NetworkType } from '~/types/init.js'
 
 import { fixtures } from '../templates/test-fixtures.js'
@@ -52,6 +52,19 @@ describe('checkContractInputs for Solana', () => {
 
     await expect(checkContractInputs(config('svm', programAddress, [snakeCase]), idl)).rejects.toThrow(
       'tracked.swap: no argument "other_amount_threshold". The IDL has: amount, otherAmountThreshold, tokenAuthority',
+    )
+  })
+
+  // Typegen then takes a local IDL file
+  it('warns and goes on for a program with no IDL on chain', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    onTestFinished(() => warn.mockRestore())
+    const noIdl = { getContractData: vi.fn(async () => Promise.reject(new ProgramIdlNotFoundError(programAddress))) }
+
+    await expect(checkContractInputs(config('svm', programAddress, [swap]), noIdl)).resolves.toBeUndefined()
+
+    expect(warn).toHaveBeenCalledWith(
+      `The program ${programAddress} has no Anchor IDL on chain. The config of tracked was not checked against it.`,
     )
   })
 
