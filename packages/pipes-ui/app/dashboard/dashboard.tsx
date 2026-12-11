@@ -50,7 +50,7 @@ export function Dashboard() {
             <div className="flex items-center gap-3 mb-8">
               <SearchButton onOpen={() => setPaletteOpen(true)} />
               <Button asChild variant="outline">
-                <a href={`${DOCS_URL}/en/sdk/pipes-sdk/quickstart`} target="_blank" rel="noopener noreferrer">
+                <a href={DOCS_URL} target="_blank" rel="noopener noreferrer">
                   Documentation
                   <ArrowUpRightIcon />
                 </a>

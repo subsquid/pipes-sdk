@@ -89,7 +89,7 @@ describe('buildPaletteGroups', () => {
     })
     expect(nav?.entries.find((e) => e.id === 'nav:docs')?.action).toEqual({
       type: 'open-url',
-      url: `${DOCS_URL}/en/sdk/pipes-sdk/quickstart`,
+      url: 'https://docs.sqd.dev/en/sdk/pipes-sdk',
     })
   })
 

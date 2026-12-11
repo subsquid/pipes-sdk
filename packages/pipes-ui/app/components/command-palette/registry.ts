@@ -2,7 +2,7 @@ import type { Theme } from '~/components/theme-provider'
 import { datasetLabel } from '~/dashboard/formatters'
 import type { FleetServer, Pipe, PipeStatus } from '~/hooks/use-metrics'
 
-export const DOCS_URL = 'https://beta.docs.sqd.dev'
+export const DOCS_URL = 'https://docs.sqd.dev/en/sdk/pipes-sdk'
 
 const DEFAULT_TAB = 'profiler'
 
@@ -121,7 +121,7 @@ function navigationGroup(): PaletteGroup {
         id: 'nav:docs',
         title: 'Open documentation',
         keywords: ['docs', 'help'],
-        action: { type: 'open-url', url: `${DOCS_URL}/en/sdk/pipes-sdk/quickstart` },
+        action: { type: 'open-url', url: DOCS_URL },
       },
     ],
   }

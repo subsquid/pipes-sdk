@@ -2,12 +2,11 @@
 
 import { ArrowUpRightIcon, Terminal } from 'lucide-react'
 
+import { DOCS_URL } from '~/components/command-palette/registry'
 import { Alert, AlertDescription, AlertTitle } from '~/components/ui/alert'
 import { Code } from '~/components/ui/code'
 
-const DOCS_URL = 'https://beta.docs.sqd.dev'
-
-const example = `import { commonAbis, evmDecoder, evmPortalStream } from '@subsquid/pipes/evm'
+const example = `import { commonAbis, evmEventDecoder, evmPortalStream } from '@subsquid/pipes/evm'
 import { metricsServer } from '@subsquid/pipes/metrics/node'
 
 async function cli() {
@@ -15,7 +14,7 @@ async function cli() {
     id: 'erc20-transfers',
     portal: 'https://portal.sqd.dev/datasets/ethereum-mainnet',
     outputs: {
-      erc20: evmDecoder({
+      erc20: evmEventDecoder({
         range: { from: '12,000,000' },
         events: {
           transfers: commonAbis.erc20.events.Transfer,
@@ -59,7 +58,7 @@ export function PipelineDisconnected() {
           <h4 className="text-sm text-muted-foreground font-medium">
             3. Explore the{' '}
             <a
-              href={`${DOCS_URL}/en/sdk/pipes-sdk/quickstart`}
+              href={DOCS_URL}
               target="_blank"
               rel="noopener noreferrer"
               className="text-blue-400 underline underline-offset-4 hover:text-blue-300"
