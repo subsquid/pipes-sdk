@@ -133,7 +133,7 @@ await {{streamFunction}}({
 #### 2. Run the Pipes UI dashboard
 This will start the Pipes UI dashboard at http://localhost:3000. _Learn more about Pipes UI [here]({{{docsSection}}}/guides/basic-development/pipes-ui)_
 \`\`\`bash
-npx @subsquid/pipes-ui@beta
+npx @subsquid/pipes-ui
 \`\`\`
 
 #### 3. Custom metrics
