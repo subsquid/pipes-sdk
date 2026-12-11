@@ -40,8 +40,8 @@ export interface FallbackClientSource {
   /**
    * Custom capability probe for this source, replacing the generic one built from the stream's
    * query. It should confirm the source can serve the configured data at `atCursor` and
-   * resolve not-`ok` (with a cause) when it cannot. `signal` ends with the stream: the verdict then
-   * counts for nothing, so a probe should stop sending requests.
+   * resolve not-`ok` (with a cause) when it cannot. `signal` ends with the stream or when its read
+   * is aborted: the verdict then counts for nothing, so a probe should stop sending requests.
    */
   probeCapability?: (atCursor?: BlockCursor, signal?: AbortSignal) => Promise<ProbeResult>
 }
@@ -100,10 +100,11 @@ type Source = {
   readonly health: SourceHealth
   head: HeadSample | undefined
   /**
-   * A head request is out, possibly for a poll that timed out: a timeout stops the wait, not the
-   * request. A source gets one at a time; a poll that finds one out sends none and records nothing.
+   * Head requests out, possibly for a poll that timed out: a timeout stops the wait, not the
+   * request. A poll that finds one out sends none and records nothing. A count, not a flag: the
+   * startup lookup can send a second request before the first settles.
    */
-  headInFlight: boolean
+  headsInFlight: number
   /**
    * Left for not making progress: it must be level with the pipe before it is driven again
    * (ADR-25 §4). It outlives the stream, so a stream restarted after a fork does not select an
@@ -146,6 +147,8 @@ type StreamRun = {
   exhausted: Set<Source>
   /** Aborts when the stream ends, so work started for it, such as a probe, stops. */
   ended: AbortController
+  /** Aborts when the stream ends or its consumer aborts the read: a probe verdict then counts for nothing. */
+  stopped: AbortSignal
 }
 
 /** How a read of one source ended while the stream goes on. */
@@ -199,7 +202,7 @@ export class FallbackClient implements BlockStreamClient {
       probeCapability: s.probeCapability,
       health: new SourceHealth(this.#detection, probed(s)),
       head: undefined,
-      headInFlight: false,
+      headsInFlight: 0,
       leftUnproductive: false,
       run: idleRun(),
     }))
@@ -222,7 +225,8 @@ export class FallbackClient implements BlockStreamClient {
    * After it, the other sources get `headPollTimeoutMs`, so one hung endpoint cannot block startup.
    */
   async getHead(options?: PortalRequestOptions & { finalized?: boolean }): Promise<BlockRef | undefined> {
-    const polls = this.#sources.map((s) => s.client.getHead(options))
+    // Each lookup is the source's head request in flight, so a poll does not send a second one.
+    const polls = this.#sources.map((s) => this.#trackHead(s, s.client.getHead(options)))
     const heads: (PromiseSettledResult<BlockRef | undefined> | undefined)[] = polls.map(() => undefined)
     const allSettled = Promise.all(
       polls.map((poll, i) =>
@@ -328,6 +332,8 @@ export class FallbackClient implements BlockStreamClient {
     }
 
     const fromBlock = query.fromBlock ?? 0
+    const ended = new AbortController()
+    const abort = options?.request?.abort
 
     return {
       finalized,
@@ -340,7 +346,8 @@ export class FallbackClient implements BlockStreamClient {
       reference: undefined,
       allDownSince: undefined,
       exhausted: new Set(),
-      ended: new AbortController(),
+      ended,
+      stopped: abort ? AbortSignal.any([ended.signal, abort]) : ended.signal,
     }
   }
 
@@ -643,7 +650,7 @@ export class FallbackClient implements BlockStreamClient {
 
     // The request in flight answers for this poll too (`#recordLateHead`). It already counted as
     // a failure if it timed out, so this poll records nothing.
-    if (source.headInFlight) {
+    if (source.headsInFlight > 0) {
       return cached?.value
     }
 
@@ -682,13 +689,17 @@ export class FallbackClient implements BlockStreamClient {
       return (await client.getHead(headOptions))?.number
     })()
 
-    source.headInFlight = true
+    return this.#trackHead(source, request)
+  }
+
+  #trackHead<T>(source: Source, request: Promise<T>): Promise<T> {
+    source.headsInFlight++
     request.then(
       () => {
-        source.headInFlight = false
+        source.headsInFlight--
       },
       () => {
-        source.headInFlight = false
+        source.headsInFlight--
       },
     )
 
@@ -721,7 +732,7 @@ export class FallbackClient implements BlockStreamClient {
     const run = this.#current!
     const sourceRun = source.run
     const probe = sourceRun.probe
-    if (!probe || source.health.capabilityConfirmed || sourceRun.probing) {
+    if (!probe || source.health.capabilityConfirmed || sourceRun.probing || run.stopped.aborted) {
       return
     }
 
@@ -743,7 +754,7 @@ export class FallbackClient implements BlockStreamClient {
     let cause: SourceErrorInfo | undefined
     let transient = false
     try {
-      const result = await probe(cursor, run.ended.signal)
+      const result = await probe(cursor, run.stopped)
       if (!result.ok) {
         cause = result.cause ?? capabilityFailure('probe reported not-capable')
         transient = result.transient === true
@@ -755,7 +766,7 @@ export class FallbackClient implements BlockStreamClient {
     }
 
     // A probe can outlive its stream; its verdict then describes a query nothing serves (INV-66).
-    if (this.#current !== run) {
+    if (this.#current !== run || run.stopped.aborted) {
       return
     }
 
@@ -767,8 +778,8 @@ export class FallbackClient implements BlockStreamClient {
 
     if (transient) {
       // A source that could not answer says nothing about what it can serve: ask it again later.
-      const afterCooldown = this.#detection.clock() + this.#detection.cooldownMs
-      sourceRun.nextProbeAt = Math.max(sourceRun.nextProbeAt, afterCooldown)
+      const pauseMs = Math.max(this.#detection.cooldownMs, this.#detection.capabilityProbeIntervalMs)
+      sourceRun.nextProbeAt = this.#detection.clock() + pauseMs
       this.#failSource(source, { ...cause, check: 'liveness' })
 
       return

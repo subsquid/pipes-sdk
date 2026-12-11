@@ -4,6 +4,8 @@
  * `check`, `reason` and `code` are bounded and safe as metric labels; `detail` is for logs only.
  */
 
+import { isHttpConnectionError } from '~/http-client/client.js'
+
 /** Which health check tripped — the leading "<…> failed" in the message. */
 export type FailedCheck = 'stream' | 'liveness' | 'capability'
 
@@ -122,9 +124,6 @@ export function classifyError(check: FailedCheck, err: unknown): SourceErrorInfo
 /** Statuses of a rate limit or of an overloaded or failing gateway. A gateway timeout is not one. */
 const TRANSIENT_HTTP_STATUSES = new Set([429, 502, 503, 520, 521, 522, 523, 529])
 
-/** Messages of a dropped connection, as `fetch` implementations word them. */
-const DROPPED_CONNECTION_MESSAGES = new Set(['fetch failed', 'terminated', 'socket hang up'])
-
 /**
  * Whether a failure can go away on retry: a rate limit, an overloaded or failing gateway, a dropped
  * connection, or a `RetryError`. A timeout is not: each retry costs the full timeout again. Judged
@@ -146,10 +145,12 @@ export function isTransientError(err: unknown): boolean {
     return false
   }
 
+  // The two codes are the `node-fetch` errors of the RPC transport.
   const dropped =
     e?.name === 'RpcConnectionError' ||
     e?.code === 'ECONNRESET' ||
-    (e instanceof TypeError && DROPPED_CONNECTION_MESSAGES.has(message.toLowerCase()))
+    e?.code === 'ERR_STREAM_PREMATURE_CLOSE' ||
+    isHttpConnectionError(e)
 
   return dropped || e?.constructor?.name === 'RetryError'
 }

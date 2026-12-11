@@ -38,6 +38,17 @@ describe('isTransientError', () => {
     expect(isTransientError(new RpcConnectionError('socket hang up'))).toBe(true)
     expect(isTransientError(new TypeError('fetch failed'))).toBe(true)
     expect(isTransientError(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }))).toBe(true)
+    expect(isTransientError(new TypeError('Failed to fetch'))).toBe(true)
+  })
+
+  it('retries a response that the RPC transport received cut short', () => {
+    const prematureClose = Object.assign(new Error('Premature close'), {
+      name: 'FetchError',
+      type: 'system',
+      code: 'ERR_STREAM_PREMATURE_CLOSE',
+    })
+
+    expect(isTransientError(prematureClose)).toBe(true)
   })
 
   it('retries a RetryError', () => {

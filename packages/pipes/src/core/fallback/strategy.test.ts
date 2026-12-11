@@ -108,6 +108,13 @@ describe('fallbackStrategy', () => {
     expect(fallbackStrategy({ preferPrimary: 'onFailureOnly' })(ctx(batch))).toEqual({ action: 'hold' })
   })
 
+  it('batch: does not reclaim a source that failed in this round', () => {
+    const sources = [snap(0, 'healthy', { exhausted: true }), snap(1, 'healthy', { active: true })]
+    const batch = { event: { type: 'batch', lagging: false, stale: false } as const, activeIndex: 1, sources }
+
+    expect(fallbackStrategy()(ctx(batch))).toEqual({ action: 'hold' })
+  })
+
   it('batch: a source that answers without progressing is stale too — hand off if anything is ahead', () => {
     // A finalized-only source parked at its frontier keeps answering (empty batches), so the stall
     // ticker never fires; the boundary verdict is what catches it.

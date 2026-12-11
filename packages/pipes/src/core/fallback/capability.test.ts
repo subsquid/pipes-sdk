@@ -141,6 +141,43 @@ describe('makeCapabilityProbe', () => {
     expect(c.reads).toHaveLength(1)
   })
 
+  it('stops the retries when the request of the stream aborts', async () => {
+    const c = new StubPortalClient(async function* () {
+      throw httpError(503)
+    })
+    const request = new AbortController()
+    const ended = new AbortController()
+    const streamOptions = { request: { abort: request.signal } }
+
+    await withFakeTimers(async () => {
+      const probe = makeCapabilityProbe(c, QUERY, {}, streamOptions)(cursor(99), ended.signal)
+      await vi.advanceTimersByTimeAsync(500)
+      request.abort()
+      await vi.advanceTimersByTimeAsync(6000)
+
+      return probe
+    })
+
+    expect(c.reads).toHaveLength(1)
+  })
+
+  it('reads no slice when the request of the stream has already aborted', async () => {
+    const c = new StubPortalClient(async function* () {
+      yield batch(99)
+    })
+    const request = new AbortController()
+    request.abort()
+
+    await makeCapabilityProbe(
+      c,
+      QUERY,
+      {},
+      { request: { abort: request.signal } },
+    )(cursor(99), new AbortController().signal)
+
+    expect(c.reads).toHaveLength(0)
+  })
+
   withPortal('ends the request in flight when its signal ends', async ({ portal }) => {
     const ended = new AbortController()
     let received = () => {}

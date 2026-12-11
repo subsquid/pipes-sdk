@@ -46,6 +46,7 @@ export function makeCapabilityProbe(
     // No `parentBlockHash`: a probe that faults on a reorg would misreport it as incapability.
     const probeQuery = { ...query, fromBlock: from, toBlock: from, parentBlockHash: undefined }
     const sliceOptions = withSignal(streamOptions, signal)
+    const abort = sliceOptions?.request?.abort
 
     const readSlice = async (): Promise<ProbeResult> => {
       const iterator = client.getStream(probeQuery as never, sliceOptions)[Symbol.asyncIterator]()
@@ -64,14 +65,19 @@ export function makeCapabilityProbe(
       }
     }
 
+    // An RPC source sends its first request before it reads the signal.
+    if (abort?.aborted) {
+      return { ok: false, cause: classifyError('capability', abort.reason), transient: true }
+    }
+
     let result = await readSlice()
     for (const pause of TRANSIENT_RETRY_DELAYS_MS) {
       if (!result.transient) {
         break
       }
 
-      await abortableSleep(pause, signal)
-      if (signal?.aborted) {
+      await abortableSleep(pause, abort)
+      if (abort?.aborted) {
         break
       }
 

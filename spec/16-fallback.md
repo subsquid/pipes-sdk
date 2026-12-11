@@ -111,7 +111,9 @@ probe verdict that arrives after the read it was issued for has ended MUST be di
 a dropped connection — says nothing about capability: it is read again after each pause of
 `P-FB-PROBE-RETRY-MS`, and if it still fails, the failure counts as a liveness failure and the
 next probe waits `P-FB-COOLDOWN-MS`, and never less than `P-FB-PROBE-INTERVAL-MS`. A timeout is not transient here, and a refusal to serve the
-query is a capability failure. When its read ends, a probe stops its request in flight and sends no new one.
+query is a capability failure. When its read ends, a probe sends no new request and stops its request in flight.
+A JSON-RPC transport cannot stop a request it has sent: that request ends within its own request
+timeout and retry budget (`P-FB-RPC-REQUEST-TIMEOUT-MS`, `P-FB-RPC-RETRY-SCHEDULE-MS`).
 
 **WP-66 — Head polling.** Each source's head is polled at *its own* commitment unless the
 read has a forced commitment, in which case that one applies to every source. Polls are
@@ -258,7 +260,8 @@ changes and delivery resumes.
 
 **LIV-61 — Reclaim.** A preferred source that recovers and can serve the pipe's position
 is eventually read again, without operator action.
-*Precondition:* `preferPrimary` is eager; the source is `healthy` and not `behind`.
+*Precondition:* `preferPrimary` is eager; the source is `healthy`, not `behind`, and has not
+failed while read since the last batch that carried blocks (WP-60).
 *Bound:* one batch boundary after those hold. *Witness:* the active source index
 decreases.
 

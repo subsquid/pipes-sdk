@@ -1367,6 +1367,74 @@ describe('FallbackClient — transient probe failures', () => {
     expect(probesAtBatch).toEqual([0, 1, 1, 2])
   })
 
+  it('starts no probe, and counts no verdict, once the consumer aborts the read', async () => {
+    const abort = new AbortController()
+    let probes = 0
+    const s0 = source('s0', async function* () {
+      yield batch(1)
+      await wait(50)
+      yield batch(2)
+    })
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => {
+        abort.abort()
+        await wait(20)
+
+        return cursor(10)
+      },
+      async () => {
+        probes++
+
+        return { ok: false, transient: true, cause: { check: 'capability', reason: 'http', code: 429, detail: '429' } }
+      },
+    )
+    const fb = fallback([s0, s1], { livenessFailThreshold: 1 })
+
+    await collect(fb, QUERY, abort.signal)
+
+    expect(probes).toBe(0)
+    expect(fb.metrics().sources[1].health).not.toBe('unhealthy')
+  })
+
+  it('waits the probe interval from the end of a probe that is slow to fail', async () => {
+    let now = 0
+    let probes = 0
+    const s0 = source('s0', async function* () {
+      yield batch(1)
+      await wait(5)
+      yield batch(2)
+      await wait(5)
+      now = 70_001
+      yield batch(3)
+      await wait(5)
+      now = 100_001
+      yield batch(4)
+      await wait(5)
+      yield batch(5)
+    })
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => cursor(10),
+      async () => {
+        probes++
+        now += 40_000
+
+        return { ok: false, transient: true, cause: { check: 'capability', reason: 'http', code: 429, detail: '429' } }
+      },
+    )
+    const fb = fallback([s0, s1], { clock: () => now, headTtlMs: 0, capabilityProbeIntervalMs: 60_000 })
+
+    const probesAtBatch: number[] = []
+    for await (const _ of fb.getStream(QUERY)) {
+      probesAtBatch.push(probes)
+    }
+
+    expect(probesAtBatch).toEqual([0, 1, 1, 1, 2])
+  })
+
   it('counts a transient probe failure against liveness and probes again after the cooldown', async () => {
     let now = 0
     let probes = 0
@@ -1525,6 +1593,48 @@ describe('FallbackClient — slow and stuck heads', () => {
 
     expect(await collect(fb)).toEqual([1, 2, 3, 4, 5, 6])
     expect(s1.client.getHead).toHaveBeenCalledTimes(1)
+  })
+
+  it('sends no head poll to a source while its startup head lookup has not settled', async () => {
+    const s0 = source(
+      's0',
+      async function* () {
+        for (let n = 1; n <= 3; n++) {
+          yield batch(n)
+        }
+      },
+      async () => cursor(10),
+    )
+    const s1 = source('s1', async function* () {}, hang)
+    const fb = fallback([s0, s1], { headPollTimeoutMs: 5, headTtlMs: 0, livenessFailThreshold: 100 })
+
+    await fb.getHead()
+
+    expect(await collect(fb)).toEqual([1, 2, 3])
+    expect(s1.client.getHead).toHaveBeenCalledTimes(1)
+  })
+
+  it('sends no head poll to a source while an earlier startup lookup has not settled', async () => {
+    const s0 = source(
+      's0',
+      async function* () {
+        for (let n = 1; n <= 3; n++) {
+          yield batch(n)
+        }
+      },
+      async () => cursor(10),
+    )
+    const s1 = source('s1', async function* () {})
+    vi.mocked(s1.client.getHead)
+      .mockImplementationOnce(hang)
+      .mockImplementation(async () => cursor(10))
+    const fb = fallback([s0, s1], { headPollTimeoutMs: 5, headTtlMs: 0, livenessFailThreshold: 100 })
+
+    await fb.getHead({ finalized: true })
+    await fb.getHead()
+
+    expect(await collect(fb)).toEqual([1, 2, 3])
+    expect(s1.client.getHead).toHaveBeenCalledTimes(2)
   })
 })
 
