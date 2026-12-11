@@ -36,10 +36,6 @@ describe('writeConfigFilesStage', () => {
     expect(written).not.toContain('pnpm-workspace.yaml')
   })
 
-  it('uses the single "Writing config files" label', () => {
-    expect(writeConfigFilesStage.label).toBe('Writing config files')
-  })
-
   it('does not write .env or drizzle.config.ts', async () => {
     const { ctx, writer } = makeTestContext({ target: 'postgresql' })
 

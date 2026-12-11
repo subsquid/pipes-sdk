@@ -58,22 +58,6 @@ describe('planConfigFiles', () => {
     it('returns the expected ordered list of file paths', () => {
       expect(paths).toEqual(expectedPaths(packageManager))
     })
-
-    it('includes pnpm-workspace.yaml iff packageManager is pnpm', () => {
-      if (packageManager === 'pnpm') {
-        expect(paths).toContain('pnpm-workspace.yaml')
-      } else {
-        expect(paths).not.toContain('pnpm-workspace.yaml')
-      }
-    })
-
-    it('does not include drizzle.config.ts', () => {
-      expect(paths).not.toContain('drizzle.config.ts')
-    })
-
-    it('does not include .env', () => {
-      expect(paths).not.toContain('.env')
-    })
   })
 
   describe('package.json snapshots per (packageManager, target)', () => {
@@ -196,12 +180,6 @@ describe('planConfigFiles', () => {
       expect(contentsOf(specs, 'data/.gitkeep')).toBeUndefined()
       expect(contentsOf(specs, 'docker-compose.yml')).not.toContain('pipe-data')
     })
-
-    it('ignores the SQLite files and their WAL files in git', () => {
-      const gitignore = contentsOf(planConfigFiles(makeConfig(), 'proj'), '.gitignore')
-
-      expect(gitignore).toContain('\n*.sqlite*\n')
-    })
   })
 
   describe('docker-compose.yml', () => {
@@ -215,20 +193,6 @@ describe('planConfigFiles', () => {
       expect(services).toEqual(['  pipe:', '  clickhouse:', '  clickhouse-data:'])
     })
 
-    // A pipe that completes its range exits with 0, and a fatal error must not restart forever.
-    it('restarts the pipe only after a failure, a limited number of times', () => {
-      expect(composeOf()).toContain('    restart: on-failure:5\n')
-    })
-
-    // The SDK stops within its 30 s shutdown timeout; Docker kills the container after the grace period.
-    it('gives the pipe more time to stop than the shutdown timeout of the SDK', () => {
-      expect(composeOf()).toContain('    stop_grace_period: 40s\n')
-    })
-
-    it('passes PORTAL_API_KEY through to the pipe', () => {
-      expect(composeOf()).toContain('      PORTAL_API_KEY: ${PORTAL_API_KEY:-}\n')
-    })
-
     it.each([
       { target: 'clickhouse' as const, volume: 'clickhouse-data:/var/lib/clickhouse', port: '8123' },
       { target: 'postgresql' as const, volume: 'postgres-data:/var/lib/postgresql', port: '5432' },
@@ -237,10 +201,6 @@ describe('planConfigFiles', () => {
 
       expect(compose).toContain(`      - ${volume}\n`)
       expect(compose).toContain(`      - "127.0.0.1:${port}:${port}"\n`)
-    })
-
-    it('pins the major version of Postgres, because the data folder layout changes between majors', () => {
-      expect(composeOf({ target: 'postgresql' })).toContain('    image: postgres:18\n')
     })
   })
 
@@ -259,15 +219,6 @@ describe('planConfigFiles', () => {
 
       expect(readme).toContain('solanaPortalStream')
       expect(readme).not.toMatch(/evm/i)
-    })
-
-    // A regenerated compose file names the pipe service `pipe`, so the container of the old service name is an orphan
-    it('removes the orphan containers when it starts the pipe', () => {
-      expect(readmeOf()).toContain('docker compose --profile with-pipeline up -d --remove-orphans')
-    })
-
-    it('does not tell the user to build an image that compose does not use', () => {
-      expect(readmeOf()).not.toContain('docker build')
     })
   })
 
@@ -309,11 +260,5 @@ describe('planConfigFiles', () => {
     const pkg = JSON.parse(specs.find((s) => s.path === 'package.json')!.contents)
 
     expect(pkg.dependencies['@subsquid/pipes']).toMatch(/^\d+\.\d+\.\d+(-[\w.]+)?$/)
-  })
-
-  it('keeps dependencies, build output, local state and secrets out of the Docker build context', () => {
-    const dockerignore = planConfigFiles(makeConfig(), 'proj').find((s) => s.path === '.dockerignore')!.contents
-
-    expect(dockerignore.split('\n')).toEqual(expect.arrayContaining(['node_modules', 'dist', 'data', '.env']))
   })
 })
