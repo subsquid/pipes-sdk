@@ -42,7 +42,7 @@
     "README.md",
     "LICENSE"
   ],
-  "license": "MIT",
+  "license": "Apache-2.0",
   "scripts": {
     "build": "tsx scripts/build.js",
     "lint": "biome check . --write",
