@@ -39,6 +39,7 @@ function snapshot(overrides: Partial<FallbackMetrics> = {}): FallbackMetrics {
     activeIndex: 1,
     switchCount: 2,
     lag: 7,
+    sourceLag: 3,
     staleness: 1500,
     chainHead: 100,
     chainStalled: true,
@@ -49,8 +50,9 @@ function snapshot(overrides: Partial<FallbackMetrics> = {}): FallbackMetrics {
         active: false,
         cause: { check: 'capability', reason: 'http', code: 400, detail: 'capability check failed: http 400, …' },
       },
-      { name: 'rpc', health: 'unknown', active: true },
+      { name: 'rpc', health: 'unknown', active: true, servedHeight: 93, claimedHeight: 96 },
     ],
+    pace: undefined,
     ...overrides,
   }
 }
@@ -86,6 +88,50 @@ describe('registerFallbackMetrics', () => {
     expect(m.calls('sqd_fallback_lag_blocks')).toEqual([{ labels: { id: 'my-pipe' }, value: 7 }])
     expect(m.calls('sqd_fallback_staleness_ms')).toEqual([{ labels: { id: 'my-pipe' }, value: 1500 }])
     expect(m.calls('sqd_fallback_chain_stalled')).toEqual([{ labels: { id: 'my-pipe' }, value: 1 }])
+  })
+
+  it('exports source lag and the heights each source served and claimed, with no series for an unknown one', () => {
+    const m = mockMetrics()
+    registerFallbackMetrics(m.metrics, { metrics: () => snapshot() }, 'my-pipe')
+    m.scrape()
+
+    expect(m.calls('sqd_fallback_source_lag_blocks')).toEqual([{ labels: { id: 'my-pipe' }, value: 3 }])
+    expect(m.calls('sqd_fallback_source_served_height')).toEqual([
+      { labels: { id: 'my-pipe', source: 'rpc' }, value: 93 },
+    ])
+    expect(m.calls('sqd_fallback_source_claimed_height')).toEqual([
+      { labels: { id: 'my-pipe', source: 'rpc' }, value: 96 },
+    ])
+  })
+
+  it('exports the last pace judgement, and no pace series near the tip', () => {
+    const m = mockMetrics()
+    const pace = {
+      verdict: 'failed_over' as const,
+      shortfall: 'slower_than_chain' as const,
+      rates: { source: 0.5, chain: 2, consumer: 40, needed: 2.1 },
+    }
+    let current: FallbackMetrics = snapshot({ pace })
+    registerFallbackMetrics(m.metrics, { metrics: () => current }, 'my-pipe')
+    m.scrape()
+
+    expect(m.calls('sqd_fallback_pace_verdict')).toEqual([
+      { labels: { id: 'my-pipe', verdict: 'failed_over', shortfall: 'slower_than_chain' }, value: 1 },
+    ])
+    expect(m.calls('sqd_fallback_pace_blocks_per_second')).toEqual([
+      { labels: { id: 'my-pipe', rate: 'source' }, value: 0.5 },
+      { labels: { id: 'my-pipe', rate: 'chain' }, value: 2 },
+      { labels: { id: 'my-pipe', rate: 'needed' }, value: 2.1 },
+      { labels: { id: 'my-pipe', rate: 'consumer' }, value: 40 },
+    ])
+
+    current = snapshot({ pace: undefined, sourceLag: undefined })
+    m.scrape()
+
+    // A scrape resets the gauge, so a series that is not set again is gone.
+    expect(m.calls('sqd_fallback_pace_verdict')).toEqual([])
+    expect(m.calls('sqd_fallback_pace_blocks_per_second')).toEqual([])
+    expect(m.calls('sqd_fallback_source_lag_blocks')).toEqual([])
   })
 
   it('exports every pipe sharing one metrics surface, not just the first', () => {
