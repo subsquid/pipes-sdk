@@ -15,7 +15,7 @@ import { checkContractInputs } from './config/check-contract-inputs.js'
 import { CONFIG_SCHEMA_URL, configJsonSchema, configJsonSchemaRaw } from './config/params.js'
 import { prepareConfig } from './config/prepare-config.js'
 import { PIPE_CONFIG_FILENAME } from './config/serialize-config.js'
-import { NestedProjectError } from './init.errors.js'
+import { NestedProjectError, PipeIdRequiredError } from './init.errors.js'
 import { type InitContext, type StageFailure, initStages, runStages } from './pipeline/index.js'
 
 export type InitOptions = {
@@ -70,7 +70,7 @@ export class InitHandler {
 
     this.reportInstallWarnings(ctx.installWarnings ?? [])
 
-    console.log(this.nextStepsMessage(failures))
+    console.log(this.nextStepsMessage(failures, ctx.regenerate === true))
 
     return failures
   }
@@ -105,7 +105,7 @@ export class InitHandler {
     return [title, ...lines].join('\n')
   }
 
-  nextStepsMessage(failures: StageFailure[] = []): string {
+  nextStepsMessage(failures: StageFailure[] = [], regenerate = false): string {
     const sep = `${chalk.green('─'.repeat(64))}`
     const installFailed = failures.some((failure) => failure.stageId === 'install-dependencies')
     const typegen = failures.flatMap(({ error }) => errorsOf(error)).find((error) => error instanceof TypegenError)
@@ -143,8 +143,25 @@ ${typegenCommands}${idlFileHint}
   ${chalk.gray('To change the generated code, edit this config and re-run')} ${chalk.gray.italic(`pipes init --config ${configPath} --force`)}
 `
 
-    const pgMessage = `3) Apply migrations
-     ${chalk.gray.italic(`${this.config.packageManager} run db:migrate`)}
+    const generateStep = regenerate
+      ? `3) Generate a migration, and read it before you apply it: the regenerate put back the template schema, so it can drop columns that you added
+     ${chalk.gray.italic(`${this.config.packageManager} run db:generate`)}
+     ${chalk.gray.italic(`${this.config.packageManager} run db:migrate`)}`
+      : `3) Apply migrations
+     ${chalk.gray.italic(`${this.config.packageManager} run db:migrate`)}`
+
+    // The Postgres image applies only the migrations in migrations/, so a regenerate needs one before the build
+    const dockerStart =
+      regenerate && this.config.target === 'postgresql'
+        ? `  2) Generate a migration, and read it before you apply it: the regenerate put back the template schema, so it can drop columns that you added
+    ${chalk.gray.italic(`${this.config.packageManager} run db:generate`)}
+
+  3) Start collecting data
+    ${chalk.gray.italic('docker compose --profile with-pipeline up --build')}`
+        : `  2) Start collecting data
+    ${chalk.gray.italic('docker compose --profile with-pipeline up')}`
+
+    const pgMessage = `${generateStep}
 
   4) Start the pipeline
      ${chalk.gray.italic(`${this.config.packageManager} run dev`)}`
@@ -167,8 +184,7 @@ ${installFirst}${typegenFirst}  ${chalk.bold.yellow('⚡ QUICKSTART')}
   1) Enter the project folder
     ${chalk.gray.italic(`cd ${this.config.projectFolder}`)}
 
-  2) Start collecting data
-    ${chalk.gray.italic('docker compose --profile with-pipeline up')}
+${dockerStart}
 
 
   ${chalk.bold.blue('💻 DEVELOPMENT')}
@@ -200,6 +216,7 @@ ${configNote}
 
   // A config file can name events, instructions and arguments that the ABI or IDL does not have. The prompt reads them from the ABI or IDL.
   private static async fromConfig(config: Config<NetworkType>, options: InitOptions): Promise<InitHandler> {
+    refuseMissingPipeId(config)
     await prepareConfig(config)
     await checkContractInputs(config, new SqdAbiService())
 
@@ -274,4 +291,33 @@ function isPipesProject(folder: string): boolean {
 
 function shellQuote(value: string): string {
   return /^[\w./-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`
+}
+
+/**
+ * A config with no `pipeId` gets a new id. In a folder with a pipes project, the pipe would then leave the cursor of
+ * the target behind and index again into the same tables. Only the user knows if that is the intent.
+ */
+function refuseMissingPipeId(config: Config<NetworkType>): void {
+  if (config.pipeId !== undefined) {
+    return
+  }
+
+  const savedConfig = new ProjectWriter(config.projectFolder).readFileIfExists(PIPE_CONFIG_FILENAME)
+  if (savedConfig === undefined) {
+    return
+  }
+
+  const savedConfigPath = path.join(config.projectFolder, PIPE_CONFIG_FILENAME)
+
+  throw new PipeIdRequiredError(savedConfigPath, savedPipeId(savedConfig))
+}
+
+function savedPipeId(savedConfig: string): string | undefined {
+  try {
+    const pipeId = (JSON.parse(savedConfig) as { pipeId?: unknown } | null)?.pipeId
+
+    return typeof pipeId === 'string' && pipeId !== '' ? pipeId : undefined
+  } catch {
+    return undefined
+  }
 }

@@ -9,6 +9,11 @@ export const runTargetPostStepsStage: InitStage = {
   // project when install failed.
   optional: true,
   run: async (ctx) => {
+    // A regenerate puts back the template schema, so `db:generate` could write a migration that drops the user's columns
+    if (ctx.regenerate) {
+      return
+    }
+
     const { postSteps } = buildTarget(ctx.config)
     for (const step of postSteps) {
       await ctx.projectWriter.executeCommand(step.command)

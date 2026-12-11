@@ -288,7 +288,7 @@ class SvmAbiService extends AbiService {
 /** The instructions of a program, from its Anchor IDL. `idl` is empty when the program has no IDL on chain. */
 export function svmContractData(address: string, idl: any): ContractMetadata {
   if (!idl) {
-    throw new Error(`The program ${address} has no Anchor IDL on chain.`)
+    throw new ProgramIdlNotFoundError(address)
   }
 
   return {
@@ -326,6 +326,12 @@ export function parseEvents(abi: RawAbi): RawAbiEvent[] {
         name: input.name || `_${index}`,
       })),
     }))
+}
+
+export class ProgramIdlNotFoundError extends Error {
+  constructor(address: string) {
+    super(`The program ${address} has no Anchor IDL on chain.`)
+  }
 }
 
 export class ContractCodeNotVerifiedError extends Error {

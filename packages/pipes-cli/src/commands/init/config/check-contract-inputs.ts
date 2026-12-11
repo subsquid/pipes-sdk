@@ -1,4 +1,10 @@
-import type { ContractMetadata, RawAbiEvent, SqdAbiService } from '~/services/sqd-abi.js'
+import {
+  ContractCodeNotVerifiedError,
+  type ContractMetadata,
+  ProgramIdlNotFoundError,
+  type RawAbiEvent,
+  type SqdAbiService,
+} from '~/services/sqd-abi.js'
 import type { Config, NetworkType, Target } from '~/types/init.js'
 
 import { type ContractParams, referenceAddress } from '../templates/contract-params.js'
@@ -57,7 +63,8 @@ export async function checkContractInputs(config: Config<NetworkType>, source: C
   }
 }
 
-// An unchecked config can give a field name that the decoder does not have, and so an empty column
+// An unchecked config can give a field name that the decoder does not have, and so an empty column.
+// A contract with no ABI or IDL on chain is not checked: typegen then takes a local file, and its names are the truth.
 async function contractData(
   config: Config<NetworkType>,
   contract: ContractParams,
@@ -71,6 +78,13 @@ async function contractData(
     return known
   } catch (error) {
     const cause = error instanceof Error ? error.message : String(error)
+    const noInterface = error instanceof ProgramIdlNotFoundError || error instanceof ContractCodeNotVerifiedError
+
+    if (noInterface) {
+      console.warn(`${cause} The config of ${contract.contractName} was not checked against it.`)
+
+      return undefined
+    }
 
     throw new Error(
       `Could not read the ${wording[config.networkType].interface} of ${contract.contractName} to check the config: ${cause}\nRun the same command again.`,
