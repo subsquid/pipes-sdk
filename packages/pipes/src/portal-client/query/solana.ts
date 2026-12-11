@@ -55,6 +55,7 @@ export type TransactionFields = {
   // meta fields
   err: null | object
   computeUnitsConsumed: bigint
+  costUnits?: bigint
   fee: bigint
   loadedAddresses?: {
     readonly: Base58[]
@@ -360,6 +361,7 @@ const TransactionShape: ObjectValidatorShape<TransactionFields> = {
   signatures: array(B58),
   err: nullable(ANY_OBJECT),
   computeUnitsConsumed: BIG_NAT,
+  costUnits: option(BIG_NAT),
   fee: BIG_NAT,
   loadedAddresses: option(object({ readonly: array(B58), writable: array(B58) })),
   hasDroppedLogMessages: BOOLEAN,
