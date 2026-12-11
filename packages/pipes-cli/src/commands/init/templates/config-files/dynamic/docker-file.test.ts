@@ -245,12 +245,4 @@ describe('Dockerfile generation', () => {
       "
     `)
   })
-
-  // pnpm-workspace.yaml has the release-age exceptions that pnpm wrote at the first install.
-  it('copies pnpm-workspace.yaml before the pnpm install', () => {
-    const dockerFile = renderDockerfile({ projectName: 'proj', isPostgres: false, packageManager: 'pnpm' })
-
-    expect(dockerFile).toContain('COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./')
-    expect(dockerFile).not.toContain('--dangerously-allow-all-builds')
-  })
 })

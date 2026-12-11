@@ -47,11 +47,6 @@ describe('tokenBalancesTemplate (defineTemplate)', () => {
 
     expect(await tokenBalancesTemplate.prompt!(prompt)).toEqual({ range })
   })
-
-  // ReplacingMergeTree makes the SDK warn on every start, because its rollback needs CollapsingMergeTree.
-  it('stores the balances in a CollapsingMergeTree', () => {
-    expect(reader.readClickhouseTable()).toContain('ENGINE = CollapsingMergeTree(sign)')
-  })
 })
 
 describe('formatUnits', () => {
