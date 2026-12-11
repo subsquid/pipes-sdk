@@ -29,6 +29,13 @@ cd "$TEST_DIR"
 npm init -y > /dev/null 2>&1
 npm install "$TARBALL_PATH" > /dev/null 2>&1
 
+# The server must read the config from the directory where the user starts the CLI.
+cat > config.yaml <<'YAML'
+metrics_server_url:
+  - url: http://localhost:19090
+    name: e2e-config-marker
+YAML
+
 echo "==> Starting server on port $PORT..."
 PORT=$PORT npx pipes-ui &
 SERVER_PID=$!
@@ -63,6 +70,12 @@ if [ "$STATUS" != "200" ]; then
   exit 1
 fi
 echo "  GET /api/servers -> $STATUS OK"
+
+if ! curl -s "http://localhost:$PORT/api/servers" | grep -q "e2e-config-marker"; then
+  echo "FAIL: GET /api/servers ignores config.yaml in the working directory"
+  exit 1
+fi
+echo "  GET /api/servers reads config.yaml from the working directory"
 
 # Test that page contains expected content
 BODY=$(curl -s "http://localhost:$PORT")

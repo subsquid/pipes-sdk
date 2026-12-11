@@ -14,6 +14,7 @@ const args = process.argv.slice(2)
 
 async function main() {
   const port = parseInt(process.env.PORT || '3000')
+  const configPath = process.env.PIPES_UI_CONFIG ?? path.resolve(process.cwd(), 'config.yaml')
 
   cfonts.say(`Pipe UI`, {
     font: 'simple3d',
@@ -28,7 +29,7 @@ async function main() {
 
   execSync(`node ${path.join(__dirname, 'server.js')}`, {
     stdio: 'inherit',
-    env: { ...process.env, PORT: String(port), HOSTNAME: '0.0.0.0' },
+    env: { ...process.env, PORT: String(port), HOSTNAME: '0.0.0.0', PIPES_UI_CONFIG: configPath },
   })
 }
 

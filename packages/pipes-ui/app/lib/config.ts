@@ -16,8 +16,11 @@ const DEFAULT_CONFIG: Config = {
   metrics_server_url: [{ url: 'http://localhost:9090' }],
 }
 
+export const CONFIG_PATH_ENV = 'PIPES_UI_CONFIG'
+
 export function loadConfig(): Config {
-  const configPath = path.resolve(process.cwd(), 'config.yaml')
+  // The standalone server changes its cwd to the package directory, so the CLI passes the user's path.
+  const configPath = process.env[CONFIG_PATH_ENV] ?? path.resolve(process.cwd(), 'config.yaml')
 
   try {
     const raw = fs.readFileSync(configPath, 'utf-8')
