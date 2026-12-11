@@ -207,7 +207,7 @@ export class PostgresState {
         0,
       )
 
-      logger.info(`Cleaning up old offsets less than ${safeBlockNumber} block for ${this.#key.value} row...`)
+      logger.debug(`Cleaning up old offsets less than ${safeBlockNumber} block for ${this.#key.value} row...`)
 
       const res = await parentSpan.measure({ name: 'cleanup cursors', labels: 'db' }, async () => {
         return tx.execute<DeleteResult>(sql`

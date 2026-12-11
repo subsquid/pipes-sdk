@@ -1,4 +1,4 @@
-import { describe, expect, expectTypeOf, it } from 'vitest'
+import { describe, expect, expectTypeOf, it, vi } from 'vitest'
 
 import { bitcoinQuery } from '~/bitcoin/bitcoin-query-builder.js'
 import { BlockValidationError } from '~/core/errors.js'
@@ -93,11 +93,23 @@ describe('portalStreamOf', () => {
       get outputs() {
         return hyperliquidFillsQuery().addRange({ from: 1, to: 1 })
       }
+
+      get progress() {
+        return new ProgressOptions()
+      }
+    }
+
+    const onComplete = vi.fn()
+    class ProgressOptions {
+      get onComplete() {
+        return onComplete
+      }
     }
 
     const blocks = await readAll(fillsStream(new Options()))
 
     expect(blocks).toEqual([{ header: { number: 1, hash: '0x1' }, fills: [] }])
+    expect(onComplete).toHaveBeenCalledOnce()
   })
 
   it('rejects a builder for another dataset', () => {

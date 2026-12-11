@@ -2,7 +2,7 @@ import { castBlocks, getBlockSchema } from '~/portal-client/index.js'
 
 import { Outputs, mergeOutputs } from './output.js'
 import { BatchContext, PortalStream, PortalStreamOptions } from './portal-source.js'
-import { progressTracker } from './progress-tracker.js'
+import { ProgressTrackerOptions, blockUnitOf, progressTracker } from './progress-tracker.js'
 import { QueryBuilder } from './query-builder.js'
 import { Transformer, createTransformer } from './transformer.js'
 
@@ -43,6 +43,12 @@ export function createChainStream<QB extends QueryBuilder<any>, Data>(
 ): PortalStream<QB, Data> {
   // Named reads, not a rest copy: a rest copy drops the options that a class gives through getters.
   const { id, portal, outputs, cache, logger, metrics, profiler, progress } = options
+  const { onStart, onProgress, onComplete, interval } = progress ?? {}
+  // A new progress option fails to compile here until this list reads it too.
+  const progressOptions = { onStart, onProgress, onComplete, interval } satisfies Record<
+    keyof ProgressTrackerOptions,
+    unknown
+  >
 
   return new PortalStream<QB, Data>({
     id,
@@ -53,7 +59,7 @@ export function createChainStream<QB extends QueryBuilder<any>, Data>(
     metrics,
     profiler,
     transformers: [
-      progressTracker(progress ?? {}),
+      progressTracker({ ...progressOptions, unit: blockUnitOf(query.getType()) }),
       createTransformer<unknown[], unknown[]>({ profiler: { name: 'normalize data' }, transform: cast }),
       mergeOutputs(outputs),
     ],
