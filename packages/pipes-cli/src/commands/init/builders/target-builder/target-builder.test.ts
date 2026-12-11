@@ -148,7 +148,8 @@ describe('postgres target template builder', () => {
       } from './schemas.js'
 
       drizzleTarget({
-          db: drizzle(env.DB_CONNECTION_STR),
+          // Let the process exit when idle pool connections are the only work left.
+          db: drizzle({ connection: { connectionString: env.DB_CONNECTION_STR, allowExitOnIdle: true } }),
           tables: [
             erc20TransfersTable,
           ],
@@ -180,7 +181,8 @@ describe('postgres target template builder', () => {
       } from './schemas.js'
 
       drizzleTarget({
-          db: drizzle(env.DB_CONNECTION_STR),
+          // Let the process exit when idle pool connections are the only work left.
+          db: drizzle({ connection: { connectionString: env.DB_CONNECTION_STR, allowExitOnIdle: true } }),
           tables: [
             erc20TransfersTable,
             uniswapV3SwapsTable,
@@ -217,7 +219,8 @@ describe('postgres target template builder', () => {
       } from './schemas.js'
 
       drizzleTarget({
-          db: drizzle(env.DB_CONNECTION_STR),
+          // Let the process exit when idle pool connections are the only work left.
+          db: drizzle({ connection: { connectionString: env.DB_CONNECTION_STR, allowExitOnIdle: true } }),
           tables: [
             weth9ApprovalTable,
             weth9TransferTable,
@@ -255,7 +258,8 @@ describe('postgres target template builder', () => {
       } from './schemas.js'
 
       drizzleTarget({
-          db: drizzle(env.DB_CONNECTION_STR),
+          // Let the process exit when idle pool connections are the only work left.
+          db: drizzle({ connection: { connectionString: env.DB_CONNECTION_STR, allowExitOnIdle: true } }),
           tables: [
             erc20TransfersTable,
             weth9ApprovalTable,
