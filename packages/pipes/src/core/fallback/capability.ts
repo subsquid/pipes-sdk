@@ -20,6 +20,11 @@ export interface ProbeResult {
   transient?: boolean
 }
 
+type ProbeSettings = CapabilityProbeOptions & {
+  /** The stream's own options, so a forced commitment is probed as the stream will read it. */
+  streamOptions?: PortalBlockStreamOptions
+}
+
 const DEFAULT_TIMEOUT_MS = 30_000
 
 /** Pauses before each retry of a slice that failed transiently. */
@@ -33,11 +38,9 @@ const TRANSIENT_RETRY_DELAYS_MS = [1000, 5000]
 export function makeCapabilityProbe(
   client: BlockStreamClient,
   query: PortalQuery,
-  options: CapabilityProbeOptions = {},
-  /** The stream's own options, so a forced commitment is probed as the stream will read it. */
-  streamOptions?: PortalBlockStreamOptions,
+  settings: ProbeSettings = {},
 ): (atCursor?: BlockCursor, signal?: AbortSignal) => Promise<ProbeResult> {
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const timeoutMs = settings.timeoutMs ?? DEFAULT_TIMEOUT_MS
 
   return async (atCursor?: BlockCursor, signal?: AbortSignal): Promise<ProbeResult> => {
     // At the last delivered block, never past it: `atCursor + 1` parks the slice at the tip, where
@@ -45,7 +48,7 @@ export function makeCapabilityProbe(
     const from = atCursor ? atCursor.number : query.fromBlock
     // No `parentBlockHash`: a probe that faults on a reorg would misreport it as incapability.
     const probeQuery = { ...query, fromBlock: from, toBlock: from, parentBlockHash: undefined }
-    const sliceOptions = withSignal(streamOptions, signal)
+    const sliceOptions = withSignal(settings.streamOptions, signal)
     const abort = sliceOptions?.request?.abort
 
     const readSlice = async (): Promise<ProbeResult> => {

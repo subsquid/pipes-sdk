@@ -5,6 +5,7 @@ import { StubPortalClient } from '~/testing/stub-portal.js'
 
 import { defaultLogger } from '../logger.js'
 import { BlockCursor } from '../types.js'
+import { ProbeResult } from './capability.js'
 import { FallbackClient, FallbackClientOptions, FallbackClientSource, FallbackMetrics } from './client.js'
 
 /**
@@ -40,16 +41,15 @@ function batch(n: number, opts: { hash?: string; finalized?: number } = {}): Str
 
 type StreamFn = (query: any) => AsyncGenerator<StreamData<WireBlock>>
 type HeadFn = () => Promise<BlockRef | undefined>
-type ProbeFn = (atCursor?: BlockCursor, signal?: AbortSignal) => Promise<{ ok: boolean; cause?: any }>
 
 type MockSource = FallbackClientSource & { reads: any[] }
 
 /** A source over a stub client; `reads` records every `getStream` query it received. */
-function source(name: string, stream: StreamFn, getHead?: HeadFn, probeCapability?: ProbeFn): MockSource {
+function source(name: string, stream: StreamFn, getHead?: HeadFn): MockSource {
   const client = new StubPortalClient(stream, { url: `http://${name}.invalid` })
   vi.spyOn(client, 'getHead').mockImplementation(getHead ?? (async () => undefined))
 
-  return { name, client, reads: client.reads, ...(probeCapability ? { probeCapability: probeCapability as any } : {}) }
+  return { name, client, reads: client.reads }
 }
 
 const QUERY: any = { type: 'evm', fromBlock: 0 }
@@ -206,21 +206,19 @@ describe('FallbackClient — supervisor', () => {
     let now = 0
     let s0reads = 0
     let probes = 0
-    const s0 = source(
-      's0',
-      async function* () {
+    const s0 = {
+      ...source('s0', async function* () {
         s0reads++
         if (s0reads === 1) {
           throw new Error('s0 down') // initial failure → fail over to s1
         }
         yield batch(50) // reclaimed after the probe confirms capability
-      },
-      undefined,
-      async () => {
+      }),
+      probeCapability: async () => {
         probes++
         return { ok: true }
       },
-    )
+    }
     const s1 = source('s1', async function* () {
       for (let n = 1; n <= 6; n++) {
         yield batch(n)
@@ -284,18 +282,16 @@ describe('FallbackClient — supervisor', () => {
   it('onFailureOnly: does not switch up to a recovered higher-preference source', async () => {
     let now = 0
     let s0reads = 0
-    const s0 = source(
-      's0',
-      async function* () {
+    const s0 = {
+      ...source('s0', async function* () {
         s0reads++
         if (s0reads === 1) {
           throw new Error('s0 down')
         }
         yield batch(50) // would be reclaimed under 'eager' — must NOT be under 'onFailureOnly'
-      },
-      undefined,
-      async () => ({ ok: true }),
-    )
+      }),
+      probeCapability: async () => ({ ok: true }),
+    }
     const s1 = source('s1', async function* () {
       for (let n = 1; n <= 4; n++) {
         yield batch(n)
@@ -319,18 +315,16 @@ describe('FallbackClient — supervisor', () => {
   it('does not switch up to a standby whose capability probe keeps failing', async () => {
     let now = 0
     let probes = 0
-    const s0 = source(
-      's0',
-      async function* () {
+    const s0 = {
+      ...source('s0', async function* () {
         throw new Error('s0 down') // always fails the real query
-      },
-      undefined,
-      async () => {
+      }),
+      probeCapability: async () => {
         probes++
         // reachable-but-incapable: never confirms, and reports a classified cause
         return { ok: false, cause: { check: 'capability' as const, reason: 'http' as const, code: 400, detail: 'x' } }
       },
-    )
+    }
     const s1 = source('s1', async function* () {
       for (let n = 1; n <= 4; n++) {
         yield batch(n)
@@ -356,18 +350,16 @@ describe('FallbackClient — supervisor', () => {
   it('survives a capability probe that throws synchronously (fails as capability, flag not stranded)', async () => {
     let now = 0
     let probes = 0
-    const s0 = source(
-      's0',
-      async function* () {
+    const s0 = {
+      ...source('s0', async function* () {
         throw new Error('s0 down') // always fails the real query
-      },
-      undefined,
+      }),
       // A misbehaving custom probe that throws *synchronously*, before returning a Promise.
-      (() => {
+      probeCapability: (() => {
         probes++
         throw new Error('sync boom')
       }) as any,
-    )
+    }
     const s1 = source('s1', async function* () {
       for (let n = 1; n <= 4; n++) {
         yield batch(n)
@@ -802,14 +794,17 @@ describe('FallbackClient — freshness', () => {
     // threshold (~35ms in), so this script keeps the stall going past the 60ms checkpoint below.
     const s1heads = [50, 50, 50, 50, 50, 50, 50, 50]
     let probedCapability = 0
-    const s1 = source(
-      's1',
-      async function* () {
-        yield batch(51)
-      },
-      async () => cursor(s1heads.shift() ?? 51), // ...then it advances to 51
-      async () => (probedCapability++, { ok: true }),
-    )
+    const s1 = {
+      ...source(
+        's1',
+        async function* () {
+          yield batch(51)
+        },
+        async () => cursor(s1heads.shift() ?? 51),
+      ),
+      probeCapability: // ...then it advances to 51
+        async () => (probedCapability++, { ok: true }),
+    }
     const fb = fallback([s0, s1], { maxStalenessMs: 30, freshnessTickMs: 5, headTtlMs: 0, maxLagBlocks: null })
 
     const it = fb.getStream(QUERY)[Symbol.asyncIterator]()
@@ -1254,15 +1249,18 @@ describe('FallbackClient — reclaim and abort correctness', () => {
       }
       yield batch(11)
     })
-    const poisoned = source(
-      'poisoned',
-      async function* () {},
-      async () => cursor(9_999), // always reachable, always looks far ahead
-      async () => ({
+    const poisoned = {
+      // Always reachable, always looks far ahead.
+      ...source(
+        'poisoned',
+        async function* () {},
+        async () => cursor(9_999),
+      ),
+      probeCapability: async () => ({
         ok: false,
         cause: { check: 'capability' as const, reason: 'http' as const, code: 400, detail: 'x' },
       }),
-    )
+    }
     const fb = fallback([active, poisoned], {
       clock: () => now,
       maxStalenessMs: 100,
@@ -1316,16 +1314,18 @@ describe('FallbackClient — transient probe failures', () => {
       await wait(5)
       yield batch(2)
     })
-    const s1 = source(
-      's1',
-      async function* () {},
-      async () => cursor(10),
-      async (_at?: BlockCursor, probeSignal?: AbortSignal) => {
+    const s1 = {
+      ...source(
+        's1',
+        async function* () {},
+        async () => cursor(10),
+      ),
+      probeCapability: async (_at?: BlockCursor, probeSignal?: AbortSignal) => {
         signal = probeSignal
 
         return { ok: true }
       },
-    )
+    }
     const fb = fallback([s0, s1])
 
     await collect(fb)
@@ -1347,16 +1347,18 @@ describe('FallbackClient — transient probe failures', () => {
       await wait(5)
       yield batch(4)
     })
-    const s1 = source(
-      's1',
-      async function* () {},
-      async () => cursor(10),
-      async () => {
+    const s1 = {
+      ...source(
+        's1',
+        async function* () {},
+        async () => cursor(10),
+      ),
+      probeCapability: async (): Promise<ProbeResult> => {
         probes++
 
         return { ok: false, transient: true, cause: { check: 'capability', reason: 'http', code: 429, detail: '429' } }
       },
-    )
+    }
     const fb = fallback([s0, s1], { clock: () => now, headTtlMs: 0, capabilityProbeIntervalMs: 60_000 })
 
     const probesAtBatch: number[] = []
@@ -1375,21 +1377,23 @@ describe('FallbackClient — transient probe failures', () => {
       await wait(50)
       yield batch(2)
     })
-    const s1 = source(
-      's1',
-      async function* () {},
-      async () => {
-        abort.abort()
-        await wait(20)
+    const s1 = {
+      ...source(
+        's1',
+        async function* () {},
+        async () => {
+          abort.abort()
+          await wait(20)
 
-        return cursor(10)
-      },
-      async () => {
+          return cursor(10)
+        },
+      ),
+      probeCapability: async (): Promise<ProbeResult> => {
         probes++
 
         return { ok: false, transient: true, cause: { check: 'capability', reason: 'http', code: 429, detail: '429' } }
       },
-    )
+    }
     const fb = fallback([s0, s1], { livenessFailThreshold: 1 })
 
     await collect(fb, QUERY, abort.signal)
@@ -1414,17 +1418,19 @@ describe('FallbackClient — transient probe failures', () => {
       await wait(5)
       yield batch(5)
     })
-    const s1 = source(
-      's1',
-      async function* () {},
-      async () => cursor(10),
-      async () => {
+    const s1 = {
+      ...source(
+        's1',
+        async function* () {},
+        async () => cursor(10),
+      ),
+      probeCapability: async (): Promise<ProbeResult> => {
         probes++
         now += 40_000
 
         return { ok: false, transient: true, cause: { check: 'capability', reason: 'http', code: 429, detail: '429' } }
       },
-    )
+    }
     const fb = fallback([s0, s1], { clock: () => now, headTtlMs: 0, capabilityProbeIntervalMs: 60_000 })
 
     const probesAtBatch: number[] = []
@@ -1451,16 +1457,18 @@ describe('FallbackClient — transient probe failures', () => {
       await wait(5)
       yield batch(5)
     })
-    const s1 = source(
-      's1',
-      async function* () {},
-      async () => cursor(10),
-      async () => {
+    const s1 = {
+      ...source(
+        's1',
+        async function* () {},
+        async () => cursor(10),
+      ),
+      probeCapability: async (): Promise<ProbeResult> => {
         probes++
 
         return { ok: false, transient: true, cause: { check: 'capability', reason: 'http', code: 429, detail: '429' } }
       },
-    )
+    }
     const fb = fallback([s0, s1], { clock: () => now, headTtlMs: 0 })
 
     const health: string[] = []
@@ -1641,20 +1649,18 @@ describe('FallbackClient — slow and stuck heads', () => {
 describe('FallbackClient — active capability confirmation', () => {
   it('reaches healthy by serving batches, without the standby capability probe ever running', async () => {
     let probed = 0
-    const s0 = source(
-      's0',
-      async function* () {
+    const s0 = {
+      ...source('s0', async function* () {
         yield batch(1)
         yield batch(2)
         yield batch(3)
         yield batch(4)
-      },
-      undefined,
-      async () => {
+      }),
+      probeCapability: async () => {
         probed++
         return { ok: true }
       },
-    )
+    }
     const fb = fallback([s0], { livenessRecoverThreshold: 3, maxLagBlocks: null, maxStalenessMs: null })
 
     expect(await collect(fb)).toEqual([1, 2, 3, 4])
@@ -1852,12 +1858,14 @@ describe('FallbackClient — probes, reclaim and head lookup', () => {
     const s0 = source('s0', async function* () {
       yield batch(1)
     })
-    const standby = source(
-      'standby',
-      async function* () {},
-      async () => cursor(50),
-      (() => new Promise((resolve) => resolvers.push(resolve as any))) as any,
-    )
+    const standby = {
+      ...source(
+        'standby',
+        async function* () {},
+        async () => cursor(50),
+      ),
+      probeCapability: (() => new Promise((resolve) => resolvers.push(resolve as any))) as any,
+    }
     // Lag detection keeps the standby polls (and so its probe) flowing at every boundary.
     const fb = fallback([s0, standby], { headTtlMs: 0, capabilityProbeIntervalMs: 0 })
 
@@ -1879,12 +1887,14 @@ describe('FallbackClient — probes, reclaim and head lookup', () => {
     const s0 = source('s0', async function* () {
       yield batch(1)
     })
-    const standby = source(
-      'standby',
-      async function* () {},
-      async () => cursor(50),
-      (() => new Promise((resolve) => resolvers.push(resolve as any))) as any,
-    )
+    const standby = {
+      ...source(
+        'standby',
+        async function* () {},
+        async () => cursor(50),
+      ),
+      probeCapability: (() => new Promise((resolve) => resolvers.push(resolve as any))) as any,
+    }
     const fb = fallback([s0, standby], { headTtlMs: 0, capabilityProbeIntervalMs: 0 })
 
     await collect(fb)

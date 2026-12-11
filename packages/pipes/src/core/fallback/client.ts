@@ -321,7 +321,7 @@ export class FallbackClient implements BlockStreamClient {
       let probe = source.probeCapability
       if (!probe && probeOptions !== false) {
         const tuning = probeOptions === true ? undefined : probeOptions
-        probe = makeCapabilityProbe(source.client, query, tuning, sourceOptions)
+        probe = makeCapabilityProbe(source.client, query, { ...tuning, streamOptions: sourceOptions })
       }
 
       source.run = idleRun(probe)

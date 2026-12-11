@@ -150,7 +150,7 @@ describe('makeCapabilityProbe', () => {
     const streamOptions = { request: { abort: request.signal } }
 
     await withFakeTimers(async () => {
-      const probe = makeCapabilityProbe(c, QUERY, {}, streamOptions)(cursor(99), ended.signal)
+      const probe = makeCapabilityProbe(c, QUERY, { streamOptions })(cursor(99), ended.signal)
       await vi.advanceTimersByTimeAsync(500)
       request.abort()
       await vi.advanceTimersByTimeAsync(6000)
@@ -168,12 +168,10 @@ describe('makeCapabilityProbe', () => {
     const request = new AbortController()
     request.abort()
 
-    await makeCapabilityProbe(
-      c,
-      QUERY,
-      {},
-      { request: { abort: request.signal } },
-    )(cursor(99), new AbortController().signal)
+    await makeCapabilityProbe(c, QUERY, { streamOptions: { request: { abort: request.signal } } })(
+      cursor(99),
+      new AbortController().signal,
+    )
 
     expect(c.reads).toHaveLength(0)
   })
