@@ -15,6 +15,7 @@ export * from './portal-range.js'
 export * from './portal-source.js'
 export type { ChainStreamOptions, StreamData } from './portal-stream-factory.js'
 export type { Profiler, ProfilerOptions, SpanHooks } from './profiling.js'
+export type { CompleteEvent, ProgressEvent, ProgressTrackerOptions, StartEvent } from './progress-tracker.js'
 // `StreamInfo.state.ranges` is typed with it, so the name has to be reachable by consumers.
 export type { Range } from './query-builder.js'
 export type { PipeToOptions, ShutdownOptions, ShutdownSetting } from './shutdown.js'
