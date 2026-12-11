@@ -5,10 +5,11 @@ import { PgTransaction } from 'drizzle-orm/pg-core'
 import type { PgTransactionConfig } from 'drizzle-orm/pg-core/session'
 
 import { BlockCursor, HookContext, createTarget } from '~/core/index.js'
+import { waitForServer } from '~/internal/connection.js'
 import { doWithRetry } from '~/internal/function.js'
 
 import { DrizzleTracker } from './drizzle-tracker.js'
-import { POSTGRES_ERROR_CODES, PostgresTargetError } from './errors.js'
+import { POSTGRES_ERROR_CODES, PostgresTargetError, postgresUnreachableError } from './errors.js'
 import { PostgresState, StateOptions } from './postgres-state.js'
 import { isTransientPgError } from './retry.js'
 import { asSetupRefusal, orderTablesForDelete } from './rollback.js'
@@ -80,10 +81,24 @@ export function drizzleTarget<T>({
   }
 
   return createTarget<T>({
-    write: async ({ read, logger, id }) => {
+    write: async ({ read, logger, id, signal }) => {
       // Key the cursor by the pipe's source id (unless an explicit settings.state.id was given),
       // so progress is isolated per pipe. Must run before getCursor so read and write agree.
       state.bindCursorKey(id)
+
+      // A server that starts with the pipe, as in Docker Compose, refuses connections for some seconds.
+      await waitForServer({
+        name: 'Postgres',
+        probe: () => client.query('SELECT 1'),
+        isTransient: isTransientPgError,
+        unreachable: postgresUnreachableError,
+        logger,
+        signal,
+      })
+
+      if (signal?.aborted) {
+        return
+      }
 
       const cursor = await state.getCursor({
         logger,

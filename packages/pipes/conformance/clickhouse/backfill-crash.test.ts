@@ -224,8 +224,8 @@ describe('ClickHouse (class A) · S1 backfill · killed at each commit step (CT-
       point: POINTS.setUp,
     })
 
-    // The first read of the cursor finds no sync table, and makes it.
-    expect(killed).toEqual({ request: 'create sync', sent: ['select sync', 'create sync'] })
+    // The probe finds the server, then the first read of the cursor finds no sync table, and makes it.
+    expect(killed).toEqual({ request: 'create sync', sent: ['select', 'select sync', 'create sync'] })
     expect(batches).toEqual([])
     expect(store.sync).toEqual([])
     expect(window).toEqual([])

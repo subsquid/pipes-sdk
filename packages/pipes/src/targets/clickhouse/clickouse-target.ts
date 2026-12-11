@@ -1,10 +1,11 @@
 import type { ClickHouseClient } from '@clickhouse/client'
 
 import { BlockCursor, HookContext, Logger, createTarget } from '~/core/index.js'
+import { isTransientConnectionError, waitForServer } from '~/internal/connection.js'
 
 import { ClickhouseState, isStartCursor, rollbackCursorOf } from './clickhouse-state.js'
 import { ClickhouseStore, RollbackCursor } from './clickhouse-store.js'
-import { CLICKHOUSE_ERROR_CODES, ClickhouseTargetError } from './errors.js'
+import { CLICKHOUSE_ERROR_CODES, ClickhouseTargetError, clickhouseUnreachableError } from './errors.js'
 
 /**
  * Configuration options for ClickhouseState.
@@ -91,7 +92,7 @@ export function clickhouseTarget<T>({
   let lastCommit: BlockCursor | undefined
 
   return createTarget<T>({
-    write: async ({ read, logger, id, finalized }) => {
+    write: async ({ read, logger, id, finalized, signal }) => {
       // Key the cursor by the pipe's source id (unless an explicit settings.id was given), so
       // progress is isolated per pipe. Must run before getCursor so read and write agree.
       state.bindCursorKey(id, logger)
@@ -108,6 +109,20 @@ export function clickhouseTarget<T>({
             'on recovery, so an unclean restart re-delivers them as duplicates.' +
             forkNote,
         )
+      }
+
+      // A server that starts with the pipe, as in Docker Compose, refuses connections for some seconds.
+      await waitForServer({
+        name: 'ClickHouse',
+        probe: () => client.command({ query: 'SELECT 1' }),
+        isTransient: isTransientConnectionError,
+        unreachable: clickhouseUnreachableError,
+        logger,
+        signal,
+      })
+
+      if (signal?.aborted) {
+        return
       }
 
       await onStart?.({ store, logger })

@@ -5,7 +5,7 @@ import { PipeError } from '~/core/errors.js'
 
 import { createColumnNameResolver } from './consts.js'
 import { drizzleTarget } from './drizzle-target.js'
-import { POSTGRES_ERROR_CODES, PostgresTargetError } from './errors.js'
+import { POSTGRES_ERROR_CODES, PostgresTargetError, postgresUnreachableError } from './errors.js'
 import { PostgresState } from './postgres-state.js'
 import { buildSnapshotPlan } from './rollback.js'
 
@@ -17,6 +17,15 @@ describe('PostgresTargetError', () => {
     expect(err.code).toBe('E2102')
     expect(err.message).toContain('boom')
     expect(err.message).toContain('See: https://docs.sqd.dev/en/sdk/pipes-sdk/errors/E2102')
+  })
+
+  it('names the refused address when Postgres is not reachable (E2114)', () => {
+    const refused = Object.assign(new Error('connect ECONNREFUSED 10.0.0.7:6432'), { code: 'ECONNREFUSED' })
+
+    const error = postgresUnreachableError(refused)
+
+    expect(error).toMatchObject({ code: POSTGRES_ERROR_CODES.SERVER_UNREACHABLE, cause: refused })
+    expect(error.message).toContain('Postgres is not reachable: connect ECONNREFUSED 10.0.0.7:6432')
   })
 
   it('drizzleTarget on a db without a client throws DRIZZLE_CLIENT_MISSING (E2101)', () => {

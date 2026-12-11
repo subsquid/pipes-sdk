@@ -42,6 +42,7 @@ Detection thresholds (16). All configurable per pipe; observed values are the de
 
 | Parameter | Role | Observed | Target |
 |---|---|---|---|
+| P-START-CONNECT-RETRY | pauses between start probes of an unreachable ClickHouse or Postgres server (FM-20) | 0.5, 1, 2, 4, 8, 15 s (about 30 s) | same |
 | P-CH-CURSOR-RETENTION | class-A cursor rows kept per key (WP-47, RP-6) | 10 000 rows | same |
 | P-CH-CLEANUP-PERIOD | cleanup cadence in commits (PF-3, LIV-9, HZ-3) | 25 (also fires on the first save; every save when retention < 25) | same |
 | P-PG-UNFINALIZED-RETENTION | class-T undo-log depth in blocks (WP-47, IB-21) | 1000 | same |

@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-import { createClient } from '@clickhouse/client'
+import { ClickHouseLogLevel, createClient } from '@clickhouse/client'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
@@ -774,8 +774,8 @@ describe('ClickhouseStore.removeRowsAfter', () => {
 })
 
 describe('ClickhouseStore coded refusals', () => {
-  /** An empty database of the test's own, and a directory for SQL files. */
-  const withStore = it.extend<{ store: ClickhouseStore; sqlDir: string }>({
+  /** An empty database of the test's own, a store with no server, and a directory for SQL files. */
+  const withStore = it.extend<{ store: ClickhouseStore; storeWithNoServer: ClickhouseStore; sqlDir: string }>({
     store: async ({}, use) => {
       const name = `store_refusals_${randomBytes(6).toString('hex')}`
       await admin.command({ query: `CREATE DATABASE ${name}` })
@@ -785,6 +785,14 @@ describe('ClickhouseStore coded refusals', () => {
 
       await scoped.close()
       await admin.command({ query: `DROP DATABASE ${name} SYNC` })
+    },
+    storeWithNoServer: async ({}, use) => {
+      // Nothing listens on port 1, so each connection is refused.
+      const closed = createClient({ url: 'http://localhost:1', log: { level: ClickHouseLogLevel.OFF } })
+
+      await use(new ClickhouseStore(closed))
+
+      await closed.close()
     },
     sqlDir: async ({}, use) => {
       const dir = await mkdtemp(path.join(tmpdir(), 'sqd-sql-'))
@@ -811,4 +819,16 @@ describe('ClickhouseStore coded refusals', () => {
     await expect(running).rejects.toMatchObject({ code: 'E2009', cause: expect.any(Error) })
     await expect(running).rejects.toThrow(/A statement in ".*broken\.sql" failed/)
   })
+
+  withStore(
+    'reports a refused connection as an unreachable server, not as a failed statement (E2013)',
+    async ({ storeWithNoServer, sqlDir }) => {
+      await writeFile(path.join(sqlDir, 'tables.sql'), 'CREATE TABLE IF NOT EXISTS t (id UInt8) ENGINE = Memory;')
+
+      const running = storeWithNoServer.executeFiles(sqlDir)
+
+      await expect(running).rejects.toMatchObject({ code: 'E2013', cause: expect.any(Error) })
+      await expect(running).rejects.toThrow(/ClickHouse is not reachable: .*ECONNREFUSED [^ ]*:1\b/)
+    },
+  )
 })

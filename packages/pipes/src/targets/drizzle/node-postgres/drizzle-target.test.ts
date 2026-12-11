@@ -2511,4 +2511,60 @@ describe('Drizzle target', () => {
       expect(transactions).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: 'read committed' })
     })
   })
+
+  describe('wait for the server at start', () => {
+    const test = withPortal.extend<{ poolQuery: MockInstance; poolWithNoServer: Pool }>({
+      poolQuery: async ({}, use) => {
+        const spy = vi.spyOn(pool, 'query')
+        await use(spy)
+        spy.mockRestore()
+      },
+      poolWithNoServer: async ({}, use) => {
+        // Nothing listens on port 1, so each connection is refused.
+        const closed = new Pool({ connectionString: 'postgresql://postgres:postgres@localhost:1/postgres' })
+        await use(closed)
+        await closed.end()
+      },
+    })
+
+    beforeEach(async () => {
+      await execute(`
+        DROP SCHEMA IF EXISTS "public" CASCADE;
+        CREATE SCHEMA IF NOT EXISTS "public";
+      `)
+    })
+
+    test('waits for a server that refuses the first connection, then indexes', async ({ portal: serve, poolQuery }) => {
+      const portal = await serve({ latest: 1 })
+      const refused = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432'), { code: 'ECONNREFUSED' })
+      poolQuery.mockRejectedValueOnce(refused)
+      const logger = defaultLogger({ level: 'silent' })
+      const warn = vi.spyOn(logger, 'warn')
+
+      await evmPortalStream({
+        id: 'test',
+        portal: portal.url,
+        logger,
+        outputs: blockDecoder({ from: 0, to: 1 }),
+      }).pipeTo(drizzleTarget({ db, tables: [], onData: async () => {} }))
+
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('ECONNREFUSED 127.0.0.1:5432'))
+      expect(await getAllFromSyncTable()).not.toHaveLength(0)
+    })
+
+    test('returns without a start when a signal stops the pipe during the wait', async ({ poolWithNoServer }) => {
+      const stop = new AbortController()
+      const logger = defaultLogger({ level: 'silent' })
+      const warn = vi.spyOn(logger, 'warn').mockImplementation(() => stop.abort())
+      const onStart = vi.fn(async () => {})
+      const read = vi.fn(async function* () {})
+
+      const target = drizzleTarget({ db: drizzle(poolWithNoServer), tables: [], onStart, onData: async () => {} })
+      await target.write({ id: 'test', logger, signal: stop.signal, read })
+
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/ECONNREFUSED [^ ]*:1\b/))
+      expect(onStart).not.toHaveBeenCalled()
+      expect(read).not.toHaveBeenCalled()
+    })
+  })
 })

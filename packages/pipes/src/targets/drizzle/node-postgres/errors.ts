@@ -1,4 +1,5 @@
 import { PipeError, SdkErrorName } from '~/core/errors.js'
+import { errorText } from '~/internal/connection.js'
 
 /**
  * Common error wrapper for everything thrown by the Postgres (Drizzle) target.
@@ -43,4 +44,18 @@ export const POSTGRES_ERROR_CODES = {
   SNAPSHOT_TABLE_CONFLICT: 'E2112',
   /** The snapshot table has a column that the tracked table keeps but the Drizzle schema lacks. */
   SNAPSHOT_SCHEMA_STALE: 'E2113',
+  /** The Postgres server did not accept a connection at start after the retries. */
+  SERVER_UNREACHABLE: 'E2114',
 } as const
+
+export function postgresUnreachableError(error: unknown): PostgresTargetError {
+  return new PostgresTargetError(
+    POSTGRES_ERROR_CODES.SERVER_UNREACHABLE,
+    [
+      `Postgres is not reachable: ${errorText(error)}`,
+      '',
+      'Start the Postgres server, or correct the connection string of the pool.',
+    ],
+    { cause: error },
+  )
+}

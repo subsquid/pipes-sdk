@@ -1,4 +1,5 @@
 import { PipeError, SdkErrorName } from '~/core/errors.js'
+import { errorText } from '~/internal/connection.js'
 
 /**
  * Common error wrapper for everything thrown by the ClickHouse target.
@@ -41,4 +42,18 @@ export const CLICKHOUSE_ERROR_CODES = {
   STATE_CORRUPT: 'E2011',
   /** The sync table holds rows of an older SDK version whose timestamps ClickHouse 26.8 and later misread. */
   STATE_MISREAD_TIMESTAMPS: 'E2012',
+  /** The ClickHouse server did not accept a connection: at start after the retries, or during `executeFiles`. */
+  SERVER_UNREACHABLE: 'E2013',
 } as const
+
+export function clickhouseUnreachableError(error: unknown): ClickhouseTargetError {
+  return new ClickhouseTargetError(
+    CLICKHOUSE_ERROR_CODES.SERVER_UNREACHABLE,
+    [
+      `ClickHouse is not reachable: ${errorText(error)}`,
+      '',
+      'Start the ClickHouse server, or correct the URL that the client gets.',
+    ],
+    { cause: error },
+  )
+}

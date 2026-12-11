@@ -59,6 +59,11 @@ export type Target<In> = {
     finalized?: boolean
     read: (state?: TargetState, options?: ReadOptions) => AsyncIterableIterator<PortalBatch<In>>
     logger: Logger
+    /**
+     * Aborts when a signal stops the pipe. A target that waits before its first `read`, for example
+     * for its database, ends the wait and returns. The read itself ends on its own.
+     */
+    signal?: AbortSignal
   }) => Promise<void>
   /**
    * Called when a chain fork is detected. Receives the portal's view of the canonical

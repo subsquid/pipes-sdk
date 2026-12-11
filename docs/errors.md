@@ -449,6 +449,15 @@ and keeps their order. The second removes the misread rows. Start the pipe again
 newest row. When several pipe ids share the table, each pipe reports its own id and gives its own
 statements.
 
+### E2013 · ClickHouse server not reachable
+
+The pipe cannot connect to ClickHouse. At start, the pipe tries again for about 30 seconds and logs a
+warning for each refused connection, then stops with this error. `store.executeFiles` gives this error
+when the connection fails during a statement. The message shows the address that refused the connection.
+
+**Fix** — start the ClickHouse server, or correct the URL that you give to `createClient`. In Docker
+Compose, make the pipe service depend on a healthy ClickHouse service.
+
 ## Postgres (Drizzle) target
 
 ### E2101 · Drizzle client missing
@@ -581,6 +590,15 @@ start would drop the undo data of the column. The pipe stops at its start and ch
 removed them from the Drizzle schema on purpose, drop them from the snapshot table:
 `ALTER TABLE "<table>__snapshots" DROP COLUMN "<column>"`. After that, a fork does not restore these
 columns.
+
+### E2114 · Postgres server not reachable
+
+The pipe cannot connect to Postgres. At start, the pipe tries again for about 30 seconds and logs a
+warning for each refused connection, then stops with this error. The message shows the address that
+refused the connection.
+
+**Fix** — start the Postgres server, or correct the connection string of the pool. In Docker Compose,
+make the pipe service depend on a healthy Postgres service.
 
 ## BigQuery target
 

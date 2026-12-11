@@ -783,19 +783,69 @@ describe('Clickhouse state', () => {
   })
 })
 
-describe('clickhouseTarget missing-rollback diagnostic', () => {
-  // Enough of a client for write() to reach the end: the first cursor read reports a missing
-  // table, which getCursor answers by creating it and returning no cursor.
-  function stubClient() {
-    return {
-      connectionParams: { database: 'default' },
-      query: vi.fn().mockRejectedValue(Object.assign(new Error('no table'), { type: 'UNKNOWN_TABLE' })),
-      command: vi.fn().mockResolvedValue(undefined),
-      insert: vi.fn().mockResolvedValue(undefined),
-      close: vi.fn().mockResolvedValue(undefined),
-    } as any
+// Enough of a client for write() to reach the end: the first cursor read reports a missing
+// table, which getCursor answers by creating it and returning no cursor.
+function stubClient() {
+  return {
+    connectionParams: { database: 'default' },
+    query: vi.fn().mockRejectedValue(Object.assign(new Error('no table'), { type: 'UNKNOWN_TABLE' })),
+    command: vi.fn().mockResolvedValue(undefined),
+    insert: vi.fn().mockResolvedValue(undefined),
+    close: vi.fn().mockResolvedValue(undefined),
+  } as any
+}
+
+describe('clickhouseTarget start', () => {
+  function refused() {
+    return Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8123'), { code: 'ECONNREFUSED' })
   }
 
+  it('waits for a server that refuses the first connection, then starts', async () => {
+    const client = stubClient()
+    client.command.mockRejectedValueOnce(refused())
+    const logger = testLogger()
+    const warn = vi.spyOn(logger, 'warn')
+    const onStart = vi.fn()
+
+    const target = clickhouseTarget<unknown>({ client, onStart, onData: async () => {}, onRollback: () => {} })
+    await target.write({ id: 'test-pipe', logger, read: async function* () {} })
+
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('ECONNREFUSED 127.0.0.1:8123'))
+    expect(onStart).toHaveBeenCalledOnce()
+  })
+
+  it('does not wait for a server that refuses the credentials', async () => {
+    const client = stubClient()
+    const denied = Object.assign(new Error('Authentication failed'), { type: 'AUTHENTICATION_FAILED' })
+    client.command.mockRejectedValueOnce(denied)
+    const onStart = vi.fn()
+
+    const target = clickhouseTarget<unknown>({ client, onStart, onData: async () => {}, onRollback: () => {} })
+    const writing = target.write({ id: 'test-pipe', logger: testLogger(), read: async function* () {} })
+
+    await expect(writing).rejects.toBe(denied)
+    expect(client.command).toHaveBeenCalledOnce()
+    expect(onStart).not.toHaveBeenCalled()
+  })
+
+  it('returns without a start when a signal stops the pipe during the wait', async () => {
+    const client = stubClient()
+    client.command.mockRejectedValue(refused())
+    const stop = new AbortController()
+    const logger = testLogger()
+    vi.spyOn(logger, 'warn').mockImplementation(() => stop.abort())
+    const onStart = vi.fn()
+    const read = vi.fn(async function* () {})
+
+    const target = clickhouseTarget<unknown>({ client, onStart, onData: async () => {}, onRollback: () => {} })
+    await target.write({ id: 'test-pipe', logger, signal: stop.signal, read })
+
+    expect(onStart).not.toHaveBeenCalled()
+    expect(read).not.toHaveBeenCalled()
+  })
+})
+
+describe('clickhouseTarget missing-rollback diagnostic', () => {
   async function run({ finalized, onRollback }: { finalized: boolean; onRollback?: () => void }) {
     const logger = testLogger()
     const warn = vi.spyOn(logger, 'warn')

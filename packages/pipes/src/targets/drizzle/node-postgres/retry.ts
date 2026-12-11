@@ -1,8 +1,8 @@
 import { PipeError } from '~/core/errors.js'
+import { isTransientConnectionCode } from '~/internal/connection.js'
 
 const TRANSIENT_SQLSTATES = new Set(['40001', '40P01', '53300', '57P01', '57P02', '57P03'])
 const CONNECTION_EXCEPTION_CLASS = '08'
-const TRANSIENT_NODE_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'EAI_AGAIN'])
 const TRANSIENT_CONNECTION_MESSAGES = [
   'Connection terminated unexpectedly',
   'Client has encountered a connection error and is not queryable',
@@ -23,7 +23,7 @@ export function isTransientPgError(error: unknown): boolean {
 
   if (typeof code === 'string') {
     const transientCode =
-      TRANSIENT_SQLSTATES.has(code) || code.startsWith(CONNECTION_EXCEPTION_CLASS) || TRANSIENT_NODE_CODES.has(code)
+      TRANSIENT_SQLSTATES.has(code) || code.startsWith(CONNECTION_EXCEPTION_CLASS) || isTransientConnectionCode(code)
     if (transientCode) return true
   }
 

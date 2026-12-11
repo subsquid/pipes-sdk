@@ -720,6 +720,7 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
       id: this.#id,
       finalized,
       logger: this.#logger,
+      signal: stop,
       read: async function* (state?: TargetState, options?: ReadOptions) {
         await self.configure()
 

@@ -11,8 +11,9 @@ import type {
 } from '@clickhouse/client'
 
 import type { BlockCursor, Logger } from '~/core/index.js'
+import { connectionErrorCode, errorText } from '~/internal/connection.js'
 
-import { CLICKHOUSE_ERROR_CODES, ClickhouseTargetError } from './errors.js'
+import { CLICKHOUSE_ERROR_CODES, ClickhouseTargetError, clickhouseUnreachableError } from './errors.js'
 import { loadSqlFiles } from './fs.js'
 
 export type QueryParamsWithFormat<Format extends DataFormat> = Omit<QueryParams, 'format'> & {
@@ -104,7 +105,12 @@ export class ClickhouseStore {
       try {
         await this.client.command({ query })
       } catch (error) {
-        const reason = (error instanceof Error ? error.message : String(error)).trim()
+        // The statement is not at fault when the server did not get it.
+        if (connectionErrorCode(error)) {
+          throw clickhouseUnreachableError(error)
+        }
+
+        const reason = errorText(error)
 
         throw new ClickhouseTargetError(
           CLICKHOUSE_ERROR_CODES.SQL_FILE_STATEMENT_FAILED,
