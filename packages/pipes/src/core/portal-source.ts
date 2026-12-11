@@ -25,11 +25,11 @@ import { formatBlock, formatDuration } from './formatters.js'
 import { LogLevel, Logger, defaultLogger, formatWarning, pipeLogger } from './logger.js'
 import { Metrics, MetricsServer, noopMetricsServer } from './metrics-server.js'
 import { Profiler, Span, SpanHooks } from './profiling.js'
-import { ProgressEvent, ProgressTrackerOptions } from './progress-tracker.js'
+import { BlockUnit, ProgressEvent, ProgressTrackerOptions, blockUnitOf } from './progress-tracker.js'
 import { QueryBuilder, type Range, type RangeAnchors, hashQuery } from './query-builder.js'
 import { PipeToOptions, resolveShutdown, withShutdown } from './shutdown.js'
 import { ReadOptions, Target, TargetState } from './target.js'
-import { QueryAwareTransformer, Transformer, TransformerArgs, TransformerOptions } from './transformer.js'
+import { QueryAwareTransformer, StartContext, Transformer, TransformerArgs, TransformerOptions } from './transformer.js'
 import { BlockCursor, HookContext } from './types.js'
 
 const WAITING_FOR_PORTAL = 'waiting for data from the portal'
@@ -62,6 +62,15 @@ const NOT_REAL_TIME_WARNING = (name: string) => {
       'This is expected. Do not rely on this dataset for latency-critical workflows.',
     ],
   })
+}
+
+/** The last log line of a pipe that a signal stopped. */
+function stoppedAt(position: BlockCursor | undefined, unit: BlockUnit) {
+  if (!position) {
+    return `Stopped before the pipe indexed a ${unit}`
+  }
+
+  return `Stopped at ${unit} ${formatBlock(position.number)}`
 }
 
 const FORCED_FINALIZED_STREAM_WARNING = formatWarning({
@@ -229,6 +238,8 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
   // consistent, never-regressing finalized head. Seeded from the target's persisted floor.
   readonly #watermark = new FinalizedWatermark()
   #started = false
+  /** The last block that the target took. After a fork it is the common ancestor. */
+  #position?: BlockCursor
 
   constructor({ portal, id, query, logger, progress, ...options }: PortalStreamOptions<Q>) {
     // Targets key their persisted cursor by this id, and every state class treats an empty id as
@@ -325,8 +336,12 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
 
     this.#logger.debug(`${bounded.length} range(s) configured`)
 
-    await this.start({ initial, current: cursor }, { finalized, signal: stop })
-    if (stop?.aborted) return
+    const rangeComplete = bounded.length === 0
+
+    await this.start({ initial, current: cursor, rangeComplete }, { finalized, signal: stop })
+    if (stop?.aborted || rangeComplete) {
+      return
+    }
 
     let datasetMetadata = run.metadata
     if (!datasetMetadata) {
@@ -612,10 +627,7 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
     )
   }
 
-  private async start(
-    state: { initial: number; current?: BlockCursor },
-    options: { finalized: boolean; signal?: AbortSignal },
-  ) {
+  private async start(state: StartContext['state'], options: { finalized: boolean; signal?: AbortSignal }) {
     if (this.#started) {
       this.#logger.debug(`stream has been already started, skipping "start" hook...`)
       return
@@ -713,6 +725,7 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
 
         // A fork resumes the run, it does not restart the lifecycle (WP-30).
         try {
+          self.#position = state?.latest
           yield* self.readAcrossForks(target, state, { ...options, finalized, signal: stop })
 
           // A stop on a signal also ends the read, but the range is not complete.
@@ -726,6 +739,12 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
     // The target can write after its read loop ends, so the range is complete only when `write` resolves.
     if (readToEnd && !stop?.aborted) {
       await this.complete()
+      return
+    }
+
+    // Where the next run starts depends on the target and the ranges, so the log names only the last block.
+    if (stop?.aborted) {
+      this.#logger.info(stoppedAt(this.#position, blockUnitOf(this.#queryBuilder.getType())))
     }
   }
 
@@ -747,6 +766,7 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
         for await (const batch of this.read(state, options, run)) {
           yield batch as PortalBatch<T>
           this.batchEnd(batch.ctx)
+          this.#position = batch.ctx.stream.state.current
         }
 
         return
@@ -758,6 +778,7 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
         if (!isForkException(e)) throw e
 
         const ancestor = await this.rollbackFork(target, e.canonicalBlocks, finalized)
+        this.#position = ancestor
 
         // The finalized floor persists in #watermark across read() calls, so re-seeding it with
         // the same state.finalized is a harmless monotonic no-op.

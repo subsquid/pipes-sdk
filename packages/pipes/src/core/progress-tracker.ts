@@ -3,7 +3,7 @@ import { Counter, Gauge, Histogram } from '~/core/index.js'
 import { formatBlock, formatDuration, formatEta, formatNumber, humanBytes } from './formatters.js'
 import { Logger } from './logger.js'
 import { BatchContext } from './portal-source.js'
-import { createTransformer } from './transformer.js'
+import { StartContext, createTransformer } from './transformer.js'
 import { BlockCursor } from './types.js'
 
 type HistoryState = {
@@ -14,11 +14,16 @@ type HistoryState = {
 }
 type LastCursorState = { initial: number; last: number; current: BlockCursor }
 
+/** The word for a block number in the logs: Solana numbers are slots. */
+export type BlockUnit = 'block' | 'slot'
+
+/** The log word for the block numbers of a query type, as `QueryBuilder.getType` gives it. */
+export function blockUnitOf(queryType: string): BlockUnit {
+  return queryType === 'solana' ? 'slot' : 'block'
+}
+
 export type StartEvent = {
-  state: {
-    initial: number
-    current?: BlockCursor
-  }
+  state: StartContext['state']
   logger: Logger
 }
 
@@ -32,6 +37,8 @@ export type ProgressEvent = {
       current: number
       percent: number
       etaSeconds: number
+      /** The last chain head that the portal reported. A response with no head keeps the earlier head. */
+      head?: number
     }
     /** Activity during the last reporting interval. */
     intervalStats: {
@@ -106,19 +113,31 @@ class ProgressHistory {
   #options: Required<ProgressHistoryOptions>
   #states: HistoryState[] = []
   #lastCursorState?: LastCursorState
+  #head?: number
 
-  constructor(options?: ProgressHistoryOptions) {
+  /** `origin` is the last block before this run, so the first interval already has a rate. */
+  constructor(origin: number, options?: ProgressHistoryOptions) {
     this.#options = {
       maxHistory: 100,
       maxStaleSeconds: 10,
 
       ...options,
     }
+
+    this.#states.push({ ts: Date.now(), bytesDownloaded: 0, blockNumber: origin, requests: {} })
   }
 
-  addState({ bytes, state, requests }: { bytes: number; state: LastCursorState; requests: Record<number, number> }) {
-    // if (!state.current?.number) return
-
+  addState({
+    bytes,
+    state,
+    requests,
+    head,
+  }: {
+    bytes: number
+    state: LastCursorState
+    requests: Record<number, number>
+    head?: number
+  }) {
     this.#states.push({
       ts: Date.now(),
       bytesDownloaded: bytes,
@@ -127,6 +146,7 @@ class ProgressHistory {
     })
 
     this.#lastCursorState = state
+    this.#head = head ?? this.#head
 
     // Keep only the last N states for X seconds
     this.#states = this.#states.slice(-this.#options.maxHistory)
@@ -138,7 +158,10 @@ class ProgressHistory {
     // If the last state is too old, reset the history
     // This can happen if the stream got stuck
     if (lastTs && Date.now() - lastTs > this.#options.maxStaleSeconds * 1000) {
-      this.#states = []
+      // The last state stays as the origin of the next rate, with its bytes and requests counted already.
+      const lastState = states[states.length - 1]
+      this.#states = [{ ...lastState, bytesDownloaded: 0, requests: {} }]
+
       return {
         blocks: 0,
         bytes: 0,
@@ -180,8 +203,9 @@ class ProgressHistory {
     const initial = this.#lastCursorState?.initial || 0
     const current = this.#lastCursorState?.current?.number || 0
 
-    const blocksTotal = Math.max(last - initial, 0)
-    const blocksProcessed = Math.max(current - initial, 0)
+    // Both ends are in the range, so a range of one block is 100% done at its first block.
+    const blocksTotal = Math.max(last - initial + 1, 0)
+    const blocksProcessed = Math.max(current - initial + 1, 0)
     const blocksRemaining = Math.max(last - current, 0)
 
     const secsDiff = this.#states[0] ? (Date.now() - this.#states[0].ts) / 1000 : 0
@@ -222,6 +246,7 @@ class ProgressHistory {
         current,
         percent: blocksTotal > 0 ? (blocksProcessed / blocksTotal) * 100 : 0,
         etaSeconds: blockPerSecond > 0 ? blocksRemaining / blockPerSecond : 0,
+        head: this.#head,
       },
       intervalStats,
     }
@@ -252,24 +277,49 @@ const DEFAULT_BYTES_BUCKETS = [
 const IN_SYNC_LOG_INTERVAL_MS = 60_000
 
 /** The default start log. The cursor is the last block the pipe processed, so the stream resumes after it. */
-export function defaultOnStart({ state, logger }: StartEvent) {
-  if (state.current) {
-    logger.info(`Resuming indexing from block ${formatBlock(state.current.number + 1)}`)
+export function defaultOnStart({ state, logger }: StartEvent, unit: BlockUnit = 'block') {
+  if (state.current && state.rangeComplete) {
+    logger.info(`Nothing to index: an earlier run indexed the range to ${unit} ${formatBlock(state.current.number)}`)
     return
   }
 
-  logger.info(`Start indexing from block ${formatBlock(state.initial)}`)
+  if (state.current) {
+    logger.info(`Resuming indexing from ${unit} ${formatBlock(state.current.number + 1)}`)
+    return
+  }
+
+  logger.info(`Start indexing from ${unit} ${formatBlock(state.initial)}`)
 }
 
 /** The default end log. The interval log can stop below 100%, so this line shows that the range is complete. */
-export function defaultOnComplete({ state, logger }: CompleteEvent) {
-  const at = state.current === undefined ? '' : ` at block ${formatBlock(state.current)}`
+export function defaultOnComplete({ state, logger }: CompleteEvent, unit: BlockUnit = 'block') {
+  const at = state.current === undefined ? '' : ` at ${unit} ${formatBlock(state.current)}`
 
   logger.info(`Indexing complete${at}, the end of the range. This run took ${formatDuration(state.elapsedMs)}`)
 }
 
+/** The ETA part of the progress line, or undefined when the line needs none. */
+function etaOf(state: ProgressEvent['progress']['state'], rate: number, inSync: boolean) {
+  if (inSync) {
+    return 'IN SYNC'
+  }
+
+  const remaining = Math.max(state.to - state.current, 0)
+  // The end of a range below the head: the end log follows.
+  if (remaining === 0) {
+    return undefined
+  }
+
+  if (rate <= 0) {
+    return 'ETA: unknown'
+  }
+
+  // `formatEta` calls a time under 1 second "IN SYNC", which is false below the end of a range.
+  return state.etaSeconds < 1 ? 'ETA: <1s' : formatEta(state.etaSeconds)
+}
+
 /** The default progress log. At the head it logs when it gets there, and then once a minute. */
-export function defaultProgressLog(now: () => number = () => performance.now()) {
+export function defaultProgressLog(now: () => number = () => performance.now(), unit: BlockUnit = 'block') {
   let lastInSyncLog: number | undefined
 
   return ({ progress: { state, intervalStats }, logger }: ProgressEvent) => {
@@ -281,8 +331,11 @@ export function defaultProgressLog(now: () => number = () => performance.now()) 
     const rate = intervalStats.processedBlocks.perSecond
     const remaining = Math.max(state.to - state.current, 0)
 
+    // Only a reported head makes the pipe "in sync". The end of a range below the head does not.
+    const atHead = state.head !== undefined && state.to >= state.head
+
     // A rate of 0 means that no batch arrived in the interval. It gives no ETA, so it does not mean "in sync".
-    const inSync = remaining === 0 || (rate > 0 && state.etaSeconds < 1)
+    const inSync = atHead && (remaining === 0 || (rate > 0 && state.etaSeconds < 1))
 
     if (inSync) {
       const repeat = lastInSyncLog !== undefined && now() - lastInSyncLog < IN_SYNC_LOG_INTERVAL_MS
@@ -295,12 +348,13 @@ export function defaultProgressLog(now: () => number = () => performance.now()) 
       lastInSyncLog = undefined
     }
 
-    const eta = inSync ? 'IN SYNC' : rate > 0 ? formatEta(state.etaSeconds) : 'ETA: unknown'
+    const eta = etaOf(state, rate, inSync)
     const bps = rate > 1 ? formatNumber(rate, 0) : rate.toFixed(2)
+    const position = `${formatNumber(state.current)} / ${formatNumber(state.to)} (${formatNumber(state.percent)}%)`
 
     const msg: Record<string, string> = {
-      message: `${formatNumber(state.current)} / ${formatNumber(state.to)} (${formatNumber(state.percent)}%), ${eta}`,
-      blocks: `${bps} blocks/second`,
+      message: eta ? `${position}, ${eta}` : position,
+      blocks: `${bps} ${unit}s/second`,
       bytes: `${humanBytes(intervalStats.bytesDownloaded.perSecond)}/second`,
     }
 
@@ -324,10 +378,16 @@ export function defaultProgressLog(now: () => number = () => performance.now()) 
   }
 }
 
-export function progressTracker<T>({ onProgress, onStart, onComplete, interval = 5000 }: ProgressTrackerOptions) {
+export function progressTracker<T>({
+  onProgress,
+  onStart,
+  onComplete,
+  interval = 5000,
+  unit = 'block',
+}: ProgressTrackerOptions & { unit?: BlockUnit }) {
   let ticker: NodeJS.Timeout | null = null
   let lastProgress: ProgressEvent['progress'] | null = null
-  let history = new ProgressHistory()
+  let history = new ProgressHistory(0)
   let startedAt = 0
   let startBlock: number | undefined
   // Set on each start, so the head-log throttle of the default log starts again.
@@ -345,8 +405,15 @@ export function progressTracker<T>({ onProgress, onStart, onComplete, interval =
   let batchSizeBlocks: Histogram<'id'> | null = null
   let batchSizeBytes: Histogram<'id'> | null = null
 
-  onStart ??= defaultOnStart
-  onComplete ??= defaultOnComplete
+  const logStart = onStart ?? ((event: StartEvent) => defaultOnStart(event, unit))
+  const logComplete = onComplete ?? ((event: CompleteEvent) => defaultOnComplete(event, unit))
+
+  const stopTicker = () => {
+    if (ticker) {
+      clearInterval(ticker)
+      ticker = null
+    }
+  }
 
   const countRequests = (id: string, requests: Record<number, number>) => {
     for (const [statusCode, count] of Object.entries(requests)) {
@@ -366,6 +433,7 @@ export function progressTracker<T>({ onProgress, onStart, onComplete, interval =
       state: ctx.stream.state,
       bytes: ctx.batch.bytesSize,
       requests: ctx.batch.requests,
+      head: ctx.stream.head.latest?.number,
     })
 
     countRequests(ctx.id, ctx.batch.requests)
@@ -387,26 +455,34 @@ export function progressTracker<T>({ onProgress, onStart, onComplete, interval =
 
   return createTransformer<T, T>({
     profiler: { name: 'track progress' },
-    start: ({ id, metrics, state, logger }) => {
+    start: ({ id, metrics, state, logger, signal }) => {
       pipeId = id
 
       // One stream can run `pipeTo` again, so nothing of the last run carries over.
       lastProgress = null
-      history = new ProgressHistory()
+      history = new ProgressHistory(state.current?.number ?? state.initial - 1)
       startedAt = performance.now()
       startBlock = state.current?.number
-      logProgress = onProgress ?? defaultProgressLog()
+      logProgress = onProgress ?? defaultProgressLog(undefined, unit)
 
       if (interval > 0) {
         ticker = setInterval(() => {
-          if (!lastProgress) return
+          // The pipe drains after a stop request. Its progress then is noise.
+          if (signal?.aborted) {
+            stopTicker()
+            return
+          }
+
+          if (!lastProgress) {
+            return
+          }
 
           // Calculate again: during a stall no batch updates `lastProgress`, so its rate gets old.
           logProgress({ progress: history.calculate(), logger })
         }, interval)
       }
 
-      onStart({ state, logger })
+      logStart({ state, logger })
 
       processedBlock = metrics.gauge({
         name: 'sqd_processed_block',
@@ -499,15 +575,13 @@ export function progressTracker<T>({ onProgress, onStart, onComplete, interval =
       reorgsTotal?.inc({ id: pipeId }, 1)
     },
     stop: () => {
-      if (ticker) {
-        clearInterval(ticker)
-      }
+      stopTicker()
     },
     complete: ({ logger }) => {
       // A resume onto a complete range reads no block, so the cursor of the start is the last block.
       const current = lastProgress?.state.current ?? startBlock
 
-      onComplete({ state: { current, elapsedMs: performance.now() - startedAt }, logger })
+      logComplete({ state: { current, elapsedMs: performance.now() - startedAt }, logger })
     },
   })
 }

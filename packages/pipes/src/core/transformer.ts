@@ -9,7 +9,12 @@ import { BlockCursor, HookContext } from './types.js'
 
 export type StartContext = {
   id: string
-  state: { current?: BlockCursor; initial: number }
+  state: {
+    current?: BlockCursor
+    initial: number
+    /** True when an earlier run indexed the whole range, so this run reads no block. */
+    rangeComplete?: boolean
+  }
   logger: Logger
   metrics: Metrics
   /**
