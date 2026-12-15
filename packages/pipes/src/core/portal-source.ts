@@ -20,6 +20,7 @@ import {
   MissingForkAncestorError,
   TargetForkNotSupportedError,
 } from './errors.js'
+import { unlessAborted } from './fallback/async.js'
 import { FinalizedWatermark } from './finalized-watermark.js'
 import { formatBlock, formatDuration } from './formatters.js'
 import { LogLevel, Logger, defaultLogger, formatWarning, pipeLogger } from './logger.js'
@@ -40,6 +41,29 @@ import { QueryAwareTransformer, StartContext, Transformer, TransformerArgs, Tran
 import { BlockCursor, HookContext } from './types.js'
 
 const WAITING_FOR_PORTAL = 'waiting for data from the portal'
+// The default body limit of the portal
+const MAX_QUERY_BODY = 256 * 1024
+
+/** The index of the largest answer that is not its fallback yet, or -1 when there is none. */
+function largestWithFallback(answers: unknown[], planned: PlannedRequest<unknown>[]): number {
+  let largest = -1
+  let largestSize = 0
+
+  for (let i = 0; i < answers.length; i++) {
+    const fallback = planned[i]!.fallback
+    if (fallback === undefined || answers[i] === fallback) {
+      continue
+    }
+
+    const size = JSON.stringify(answers[i]).length
+    if (size > largestSize) {
+      largest = i
+      largestSize = size
+    }
+  }
+
+  return largest
+}
 
 /**
  * How long the pipe may sit in one place before it is reported as stalled.
@@ -385,7 +409,11 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
 
       // One pass without planners. With planners, one segment per planned request.
       while (true) {
-        const segment = await this.planSegment({ from, range, request, planners, watchdog })
+        const segment = await this.planSegment({ from, range, request, planners, watchdog, signal: stop })
+        // A stop while the planners waited: the stop hooks of the transformers end them
+        if (!segment) {
+          return
+        }
 
         const query = {
           ...segment.request,
@@ -396,9 +424,11 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
           parentBlockHash,
         }
 
-        const source = this.#options.cache
+        // A cached batch is not cut at the `toBlock` of the query, so a planned segment reads the portal
+        const cache = planners?.length ? undefined : this.#options.cache
+        const source = cache
           ? // use cache if available
-            this.#options.cache.getStream({
+            cache.getStream({
               // The constructor rejects a cache over anything but a PortalClient.
               portal: portal as PortalClient,
               logger: this.#logger,
@@ -546,25 +576,36 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
     request,
     planners,
     watchdog,
-  }: PlannedRangeRequest<any> & { from: number; watchdog: StallWatchdog }): Promise<PlannedRequest<any>> {
+    signal,
+  }: PlannedRangeRequest<any> & {
+    from: number
+    watchdog: StallWatchdog
+    signal?: AbortSignal
+  }): Promise<PlannedRequest<any> | undefined> {
     if (!planners?.length) return { request, to: range.to }
 
     watchdog.begin(`planning the request from block ${formatBlock(from)}`)
 
-    let planned: PlannedRequest<any>[]
+    let planned: PlannedRequest<any>[] | undefined
     try {
-      planned = await Promise.all(
-        planners.map((planner) => planner({ from, to: range.to, portal: this.#portal, logger: this.#logger })),
+      const answers = Promise.all(
+        planners.map((planner) => planner({ from, to: range.to, portal: this.#portal, logger: this.#logger, signal })),
       )
+      planned = await unlessAborted(answers, signal)
     } catch (error) {
       watchdog.abort()
 
       throw error
     }
 
+    if (!planned) {
+      watchdog.abort()
+
+      return undefined
+    }
+
     watchdog.end()
 
-    let merged = request
     let to = range.to
     for (const answer of planned) {
       if (answer.to !== undefined) {
@@ -574,11 +615,33 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
 
         to = to === undefined ? answer.to : Math.min(to, answer.to)
       }
-
-      merged = this.#queryBuilder.mergeDataRequests(merged, answer.request)
     }
 
-    return { request: merged, to }
+    return { request: this.mergeWithinLimit(request, planned), to }
+  }
+
+  /**
+   * Each planner keeps its own answer under the body limit of the portal, but the answers together can
+   * go over it. Then the largest answers change to their fallback requests until the query fits.
+   */
+  private mergeWithinLimit(request: any, planned: PlannedRequest<any>[]): any {
+    const answers = planned.map((answer) => answer.request)
+    const fields = this.#queryBuilder.getFields()
+
+    while (true) {
+      const merged = this.#queryBuilder.mergeDataRequests(request, ...answers)
+
+      const fits = JSON.stringify({ ...merged, fields }).length <= MAX_QUERY_BODY
+      const largest = fits ? -1 : largestWithFallback(answers, planned)
+      if (largest === -1) {
+        return merged
+      }
+
+      this.#logger.warn(
+        `The planned query is over ${MAX_QUERY_BODY} bytes, so a planned request changes to its wider fallback`,
+      )
+      answers[largest] = planned[largest]!.fallback
+    }
   }
 
   /**

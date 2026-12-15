@@ -1,6 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
+import { PipelineStoppedError } from '~/core/errors.js'
+import type { PortalCache } from '~/core/portal-source.js'
 import { type PlanRequestArgs, type RequestPlanner } from '~/core/query-builder.js'
+import { createTarget } from '~/core/target.js'
 import { evmPortalStream, evmQuery } from '~/evm/index.js'
 import { readAll } from '~/testing/index.js'
 import { withPortal } from '~/testing/portal-fixture.js'
@@ -130,4 +133,86 @@ describe('Portal stream with request planners', () => {
 
     await expect(readAll(stream)).rejects.toThrow('planner is broken')
   })
+
+  withPortal('reads a planned range from the portal, not from the cache', async ({ portal: openPortal }) => {
+    const portal = await openPortal({ blocks: [], latest: 9 })
+    const cache: PortalCache = { getStream: vi.fn() }
+
+    const stream = evmPortalStream({
+      id: 'test',
+      portal: portal.url,
+      cache,
+      outputs: blockNumbers({ from: 0, to: 9 }, stretches(5)),
+    })
+
+    expect(await readAll(stream)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+    expect(cache.getStream).not.toHaveBeenCalled()
+  })
+
+  withPortal('stops to wait for a planner when the pipe shuts down', async ({ portal: openPortal }) => {
+    const portal = await openPortal({ blocks: [], latest: 9 })
+    const planner: RequestPlanner<any> = async ({ from }) => {
+      if (from === 0) {
+        return { request: { includeAllBlocks: true }, to: 3 }
+      }
+
+      process.emit('SIGTERM', 'SIGTERM')
+
+      return new Promise(() => {})
+    }
+
+    const blocks: number[] = []
+    const target = createTarget<number[]>({
+      write: async ({ read }) => {
+        for await (const { data } of read()) {
+          blocks.push(...data)
+        }
+      },
+    })
+
+    const run = evmPortalStream({
+      id: 'test',
+      portal: portal.url,
+      logger: 'silent',
+      outputs: blockNumbers({ from: 0, to: 9 }, planner),
+    })
+      .pipeTo(target, { shutdown: { timeout: '1s' } })
+      .catch((error) => error)
+
+    await expect(run).resolves.toBeInstanceOf(PipelineStoppedError)
+    expect(blocks).toEqual([0, 1, 2, 3])
+  })
+
+  withPortal(
+    'sends the fallback of the largest answer when the answers together are too large',
+    async ({ portal: openPortal }) => {
+      const portal = await openPortal({ blocks: [], latest: 3 })
+
+      // About 135 KB and 160 KB of addresses: each fits the limit alone, but not both
+      const addresses = (count: number, prefix: string) =>
+        Array.from({ length: count }, (_, i) => `0x${prefix}${i.toString(16).padStart(39, '0')}`)
+      const answer = (count: number, prefix: string, topic: string): RequestPlanner<any> => {
+        return async () => ({
+          request: { logs: [{ address: addresses(count, prefix), topic0: [topic] }] },
+          fallback: { logs: [{ topic0: [topic] }] },
+        })
+      }
+
+      const outputs = evmQuery()
+        .addFields({ block: { number: true, hash: true } })
+        .addPlannedRequest({ range: { from: 0, to: 3 }, planner: answer(3_000, 'a', '0xaa') })
+        .addPlannedRequest({ range: { from: 0, to: 3 }, planner: answer(3_500, 'b', '0xbb') })
+        .build()
+
+      await readAll(evmPortalStream({ id: 'test', portal: portal.url, outputs }))
+
+      const logs = portal.requests.map(({ query }) => query['logs'] as { address?: string[]; topic0: string[] }[])
+      expect(logs.map((requests) => requests.map((r) => [r.topic0[0], r.address?.length]))).toEqual([
+        [
+          ['0xaa', 3_000],
+          ['0xbb', undefined],
+        ],
+      ])
+    },
+  )
 })

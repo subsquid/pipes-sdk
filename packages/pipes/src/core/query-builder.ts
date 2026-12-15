@@ -61,12 +61,16 @@ export type PlanRequestArgs = {
   to?: number
   portal: BlockStreamClient
   logger: Logger
+  /** Aborts when the pipe stops. The stream then stops to wait for the answer. */
+  signal?: AbortSignal
 }
 
 export type PlannedRequest<R> = {
   request: R
   /** The last block the request holds for. Absent: it holds to the end of the range. */
   to?: number
+  /** A wider request for the same blocks. The stream sends it when the query with `request` is too large. */
+  fallback?: R
 }
 
 /**

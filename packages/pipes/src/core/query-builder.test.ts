@@ -9,8 +9,8 @@ import { TronQueryBuilder } from '~/tron/tron-query-builder.js'
 
 import { BlockRangeConfigurationError } from './errors.js'
 import {
-  QueryBuilder,
   type Portal,
+  QueryBuilder,
   type RangeRequest,
   type RequestFamilies,
   type RequestPlanner,

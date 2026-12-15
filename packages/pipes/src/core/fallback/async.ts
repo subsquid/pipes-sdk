@@ -38,8 +38,12 @@ export function delay(ms: number): { promise: Promise<void>; cancel: () => void 
   return { promise, cancel: () => cancel() }
 }
 
-/** Resolves after `ms`, or as soon as `signal` aborts. */
-export function abortableSleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
+/** Resolves after `ms`, or as soon as `signal` aborts. With `unref`, the timer does not keep the process alive. */
+export function abortableSleep(
+  ms: number,
+  signal: AbortSignal | undefined,
+  { unref = false }: { unref?: boolean } = {},
+): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted) {
       resolve()
@@ -52,6 +56,9 @@ export function abortableSleep(ms: number, signal: AbortSignal | undefined): Pro
       resolve()
     }
     const timer = setTimeout(done, ms)
+    if (unref) {
+      timer.unref?.()
+    }
     signal?.addEventListener('abort', done, { once: true })
   })
 }
