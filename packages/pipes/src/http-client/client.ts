@@ -648,6 +648,25 @@ const errorMessages = new Set([
   'terminated', // Undici (Node.js)
 ])
 
+const SOCKET_ERROR_CODES = new Set([
+  // The remote server ended the connection before Node finished reading the response body.
+  'ERR_STREAM_PREMATURE_CLOSE',
+  // The other side hung up unexpectedly.
+  'ECONNRESET',
+  // The TCP connection to the remote server failed or behaved unexpectedly.
+  'UND_ERR_SOCKET',
+])
+
+/** A socket that closed or failed under a request, by the code on the error or on its `cause`. */
+export function isSocketError(error: unknown): boolean {
+  const e = error as { code?: unknown; cause?: { code?: unknown } } | undefined
+  // A wrapper can carry a code of its own beside the socket code: neither hides the other.
+  const outer = SOCKET_ERROR_CODES.has(e?.code as string)
+  const nested = SOCKET_ERROR_CODES.has(e?.cause?.code as string)
+
+  return outer || nested
+}
+
 export function isHttpConnectionError(error: unknown) {
   if (error instanceof TypeError) {
     if (error.message === 'Load failed') {

@@ -1,7 +1,7 @@
 import { BlockStreamClient, PortalBlockStreamOptions, PortalQuery, isForkException } from '~/portal-client/index.js'
 
 import { BlockCursor } from '../types.js'
-import { abortableSleep, safeReturn, withTimeout } from './async.js'
+import { abortableSleep, safeReturn, unlessAborted } from './async.js'
 import { SourceErrorInfo, classifyError, isTransientError } from './diagnostics.js'
 
 export interface CapabilityProbeOptions {
@@ -12,17 +12,27 @@ export interface CapabilityProbeOptions {
 /** A capability probe's verdict: `ok`, plus *why* it failed (for logs + metrics) when it didn't. */
 export interface ProbeResult {
   ok: boolean
-  cause?: SourceErrorInfo
   /**
-   * The source could not answer, which says nothing about what it can serve: a rate limit or a
-   * failing gateway. It counts as a liveness failure, not as incapability.
+   * `check: 'liveness'` when the source could not answer, for example a rate limit or a failing
+   * gateway: that says nothing about what it can serve. The next probe then waits the cooldown.
    */
-  transient?: boolean
+  cause?: SourceErrorInfo
+}
+
+/**
+ * Confirms a source can serve the query at `atCursor`. `signal` ends when the verdict counts for
+ * nothing: with the stream, or when the stream's request aborts.
+ */
+export type Probe = (atCursor?: BlockCursor, signal?: AbortSignal) => Promise<ProbeResult>
+
+type ProbeSettings = CapabilityProbeOptions & {
+  /** The stream's own options, so a forced commitment is probed as the stream will read it. */
+  streamOptions?: PortalBlockStreamOptions
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000
 
-/** Pauses before each retry of a slice that failed transiently. */
+/** Pauses before each retry of a slice the source could not answer. */
 const TRANSIENT_RETRY_DELAYS_MS = [1000, 5000]
 
 /**
@@ -33,11 +43,9 @@ const TRANSIENT_RETRY_DELAYS_MS = [1000, 5000]
 export function makeCapabilityProbe(
   client: BlockStreamClient,
   query: PortalQuery,
-  options: CapabilityProbeOptions = {},
-  /** The stream's own options, so a forced commitment is probed as the stream will read it. */
-  streamOptions?: PortalBlockStreamOptions,
-): (atCursor?: BlockCursor, signal?: AbortSignal) => Promise<ProbeResult> {
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  settings: ProbeSettings = {},
+): Probe {
+  const timeoutMs = settings.timeoutMs ?? DEFAULT_TIMEOUT_MS
 
   return async (atCursor?: BlockCursor, signal?: AbortSignal): Promise<ProbeResult> => {
     // At the last delivered block, never past it: `atCursor + 1` parks the slice at the tip, where
@@ -45,54 +53,79 @@ export function makeCapabilityProbe(
     const from = atCursor ? atCursor.number : query.fromBlock
     // No `parentBlockHash`: a probe that faults on a reorg would misreport it as incapability.
     const probeQuery = { ...query, fromBlock: from, toBlock: from, parentBlockHash: undefined }
-    const sliceOptions = withSignal(streamOptions, signal)
+
+    // The time-box covers the retries and their pauses too (WP-65). Its end also aborts the slice
+    // request: a source whose `return()` waits for the read in flight would poll on.
+    const deadline = Date.now() + timeoutMs
+    const expired = new AbortController()
+    const timer = setTimeout(() => expired.abort(new Error(`probe timed out after ${timeoutMs}ms`)), timeoutMs)
+    const own = signal ?? settings.streamOptions?.request?.abort
+    const ends = own ? AbortSignal.any([own, expired.signal]) : expired.signal
+    const sliceOptions = { ...settings.streamOptions, request: { ...settings.streamOptions?.request, abort: ends } }
+
+    // A timeout is no transient failure; a probe stopped with its stream counts for nothing.
+    const ended = () => failure(ends.reason, !expired.signal.aborted)
 
     const readSlice = async (): Promise<ProbeResult> => {
-      const iterator = client.getStream(probeQuery as never, sliceOptions)[Symbol.asyncIterator]()
+      let iterator: AsyncIterator<unknown> | undefined
       try {
-        await withTimeout(iterator.next(), timeoutMs, () => new Error(`probe timed out after ${timeoutMs}ms`))
+        iterator = client.getStream(probeQuery as never, sliceOptions)[Symbol.asyncIterator]()
+        await unlessAborted(iterator.next(), ends)
+        // A source can end its read early on the signal, as if it served the slice.
+        if (ends.aborted) {
+          return ended()
+        }
 
         return { ok: true }
       } catch (e) {
+        if (ends.aborted) {
+          return ended()
+        }
+
         if (isForkException(e)) {
           return { ok: true }
         }
 
-        return { ok: false, cause: classifyError('capability', e), transient: isTransientError(e) }
+        return failure(e, isTransientError(e))
       } finally {
-        safeReturn(iterator)
+        if (iterator) {
+          safeReturn(iterator)
+        }
       }
     }
 
-    let result = await readSlice()
-    for (const pause of TRANSIENT_RETRY_DELAYS_MS) {
-      if (!result.transient) {
-        break
+    try {
+      // An RPC source sends its first request before it reads the signal.
+      if (ends.aborted) {
+        return ended()
       }
 
-      await abortableSleep(pause, signal)
-      if (signal?.aborted) {
-        break
+      let result = await readSlice()
+      for (const pause of TRANSIENT_RETRY_DELAYS_MS) {
+        const couldNotAnswer = result.cause?.check === 'liveness'
+        const pauseFits = Date.now() + pause < deadline
+        if (!couldNotAnswer || !pauseFits) {
+          break
+        }
+
+        await abortableSleep(pause, ends)
+        // A timer can fire late.
+        const pastDeadline = Date.now() >= deadline
+        if (ends.aborted || pastDeadline) {
+          break
+        }
+
+        result = await readSlice()
       }
 
-      result = await readSlice()
+      return result
+    } finally {
+      clearTimeout(timer)
     }
-
-    return result
   }
 }
 
-/** The stream's options, with a request that also aborts on `signal`. */
-function withSignal(
-  options: PortalBlockStreamOptions | undefined,
-  signal: AbortSignal | undefined,
-): PortalBlockStreamOptions | undefined {
-  if (!signal) {
-    return options
-  }
-
-  const own = options?.request?.abort
-  const abort = own ? AbortSignal.any([own, signal]) : signal
-
-  return { ...options, request: { ...options?.request, abort } }
+/** A source that could not answer failed liveness, not capability. */
+function failure(err: unknown, transient: boolean): ProbeResult {
+  return { ok: false, cause: classifyError(transient ? 'liveness' : 'capability', err) }
 }

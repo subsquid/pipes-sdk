@@ -1,5 +1,5 @@
 import { HttpResponse, HttpTimeoutError, HttpError as RpcHttpError } from '@subsquid/http-client'
-import { RetryError, RpcConnectionError } from '@subsquid/rpc-client'
+import { RetryError, RpcConnectionError, RpcError } from '@subsquid/rpc-client'
 import { describe, expect, it } from 'vitest'
 
 import { HttpError } from '~/http-client/index.js'
@@ -34,10 +34,83 @@ describe('isTransientError', () => {
     expect(isTransientError(rpcHttpError(500, JSON.stringify([rpcError])))).toBe(false)
   })
 
+  it('retries a 500 whose JSON-RPC errors are all rate limits', () => {
+    const limited = { jsonrpc: '2.0', id: 1, error: { code: -32005, message: 'limited' } }
+    const alsoLimited = { jsonrpc: '2.0', id: 2, error: { code: -32000, message: 'Too many requests' } }
+
+    expect(isTransientError(rpcHttpError(500, limited))).toBe(true)
+    expect(isTransientError(rpcHttpError(500, JSON.stringify([limited, alsoLimited])))).toBe(true)
+  })
+
+  it('does not retry a 500 with a JSON-RPC refusal or timeout beside a rate limit', () => {
+    const limited = { jsonrpc: '2.0', id: 1, error: { code: -32005, message: 'limited' } }
+    const refused = { jsonrpc: '2.0', id: 2, error: { code: -32601, message: 'the method does not exist' } }
+    const timedOut = { jsonrpc: '2.0', id: 3, error: { code: -32005, message: 'execution timeout' } }
+
+    expect(isTransientError(rpcHttpError(500, JSON.stringify([limited, refused])))).toBe(false)
+    expect(isTransientError(rpcHttpError(500, [limited, timedOut]))).toBe(false)
+  })
+
   it('retries a dropped connection', () => {
     expect(isTransientError(new RpcConnectionError('socket hang up'))).toBe(true)
     expect(isTransientError(new TypeError('fetch failed'))).toBe(true)
     expect(isTransientError(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }))).toBe(true)
+    expect(isTransientError(new TypeError('Failed to fetch'))).toBe(true)
+  })
+
+  it('retries a connection reset whose cause carries another code', () => {
+    const reset = Object.assign(new Error('socket hang up', { cause: { code: 'EPIPE' } }), { code: 'ECONNRESET' })
+
+    expect(isTransientError(reset)).toBe(true)
+  })
+
+  it.each(['ECONNRESET', 'UND_ERR_SOCKET'])('retries a dropped connection with %s on its cause', (code) => {
+    expect(isTransientError(new Error('stream failed', { cause: Object.assign(new Error(code), { code }) }))).toBe(true)
+  })
+
+  it('retries a response that the RPC transport received cut short', () => {
+    const prematureClose = Object.assign(new Error('Premature close'), {
+      name: 'FetchError',
+      type: 'system',
+      code: 'ERR_STREAM_PREMATURE_CLOSE',
+    })
+
+    expect(isTransientError(prematureClose)).toBe(true)
+  })
+
+  it.each([-32005, -32429, 429])('retries a JSON-RPC rate limit with code %i', (code) => {
+    expect(isTransientError(new RpcError({ code, message: 'limited' }))).toBe(true)
+  })
+
+  it('retries a JSON-RPC rate limit known by its message', () => {
+    expect(isTransientError(new RpcError({ code: -32000, message: 'Too many requests' }))).toBe(true)
+    expect(isTransientError(new RpcError({ code: -32000, message: 'exceeded the compute capacity' }))).toBe(true)
+  })
+
+  it('does not retry a JSON-RPC refusal or timeout', () => {
+    expect(isTransientError(new RpcError({ code: -32601, message: 'the method trace_block does not exist' }))).toBe(
+      false,
+    )
+    expect(isTransientError(new RpcError({ code: -32005, message: 'request timed out' }))).toBe(false)
+    expect(isTransientError(new RpcError({ code: -32005, message: 'execution timeout' }))).toBe(false)
+  })
+
+  it('does not retry a JSON-RPC rate limit whose nested cause is a timeout', () => {
+    const data = { cause: { code: 'ErrEndpointRequestTimeout', message: 'upstream did not answer' } }
+
+    expect(isTransientError(new RpcError({ code: -32005, message: 'limited', data }))).toBe(false)
+  })
+
+  it('finds a timeout cause behind a long field', () => {
+    const data = { padding: 'a'.repeat(1100), cause: { code: 'ErrEndpointRequestTimeout' } }
+
+    expect(isTransientError(new RpcError({ code: -32005, message: 'limited', data }))).toBe(false)
+  })
+
+  it('reads no timeout into a field name', () => {
+    const data = { timeoutMs: 1000 }
+
+    expect(isTransientError(new RpcError({ code: -32005, message: 'limited', data }))).toBe(true)
   })
 
   it('retries a RetryError', () => {

@@ -1,6 +1,8 @@
 import { EvmRpcDataSource, Rpc } from '@subsquid/evm-rpc'
+import { RpcClient } from '@subsquid/rpc-client'
 import { MockInstance, describe, expect, it, vi } from 'vitest'
 
+import { makeCapabilityProbe } from '~/core/fallback/capability.js'
 import { FallbackClient } from '~/core/index.js'
 import { BlockStreamClient, PortalClient } from '~/portal-client/index.js'
 import { withPortal } from '~/testing/portal-fixture.js'
@@ -370,5 +372,40 @@ describe('RPC source transport — in a list and alone', () => {
 
     await expect(client.getHead()).rejects.toThrow()
     expect(node.rpcCalls).toHaveLength(1)
+  })
+})
+
+/** Counts the JSON-RPC requests the client sends, when it sends them, not when the server parses them. */
+const withRpcDispatch = withPortal.extend<{ rpcDispatch: { count: () => number } }>({
+  rpcDispatch: async ({}, use) => {
+    const call = vi.spyOn(RpcClient.prototype, 'call')
+    const batchCall = vi.spyOn(RpcClient.prototype, 'batchCall')
+
+    await use({ count: () => call.mock.calls.length + batchCall.mock.calls.length })
+
+    call.mockRestore()
+    batchCall.mockRestore()
+  },
+})
+
+describe('lazy RPC source — capability probe', () => {
+  withRpcDispatch('sends no request after a probe slice times out', async ({ portal, rpcDispatch }) => {
+    // The finalized head stays below the slice, so the finalized stream polls for it.
+    const node = await portal({ latest: 20, finalized: 5 })
+    const client = resolveEvmSource({ type: 'rpc', url: node.rpcUrl, finalized: true }) as BlockStreamClient
+    const query = { type: 'evm', fields: { block: { number: true } }, fromBlock: 0 } as const
+    // The stream of the probe stays open.
+    const stream = new AbortController()
+
+    const result = await makeCapabilityProbe(client, query as never, { timeoutMs: 1000 })(
+      { number: 10, hash: '0xa' },
+      stream.signal,
+    )
+    const sentAtTimeout = rpcDispatch.count()
+    await new Promise((resolve) => setTimeout(resolve, 2000))
+
+    expect(result.cause?.reason).toBe('timeout')
+    expect(sentAtTimeout).toBeGreaterThan(0)
+    expect(rpcDispatch.count()).toBe(sentAtTimeout)
   })
 })

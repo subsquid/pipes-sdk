@@ -118,8 +118,122 @@ describe('makeCapabilityProbe', () => {
       return probe
     })
 
-    expect(result).toMatchObject({ ok: false, transient: true, cause: { reason: 'http', code: 503 } })
+    expect(result).toMatchObject({
+      ok: false,
+      cause: { check: 'liveness', reason: 'http', code: 503 },
+    })
+    expect(result.cause?.detail).toMatch(/^liveness check failed/)
     expect(c.reads).toHaveLength(3)
+  })
+
+  it('reads the slice again after a JSON-RPC rate limit', async () => {
+    let reads = 0
+    const c = new StubPortalClient(async function* () {
+      reads++
+      if (reads === 1) {
+        throw Object.assign(new Error('Too many requests'), { name: 'RpcError', code: -32005 })
+      }
+
+      yield batch(99)
+    })
+
+    const result = await withFakeTimers(async () => {
+      const probe = makeCapabilityProbe(c, QUERY)(cursor(99))
+      await vi.advanceTimersByTimeAsync(1000)
+
+      return probe
+    })
+
+    expect(result).toEqual({ ok: true })
+    expect(reads).toBe(2)
+  })
+
+  it('reads the slice again when the stream fails before it is read', async () => {
+    let calls = 0
+    const c = new StubPortalClient(async function* () {
+      yield batch(99)
+    })
+    const getStream = c.getStream.bind(c)
+    vi.spyOn(c, 'getStream').mockImplementation((query) => {
+      calls++
+      if (calls === 1) {
+        throw httpError(503)
+      }
+
+      return getStream(query)
+    })
+
+    const result = await withFakeTimers(async () => {
+      const probe = makeCapabilityProbe(c, QUERY)(cursor(99))
+      await vi.advanceTimersByTimeAsync(1000)
+
+      return probe
+    })
+
+    expect(result).toEqual({ ok: true })
+    expect(calls).toBe(2)
+  })
+
+  it('starts no retry that would end after the probe timeout', async () => {
+    const c = new StubPortalClient(async function* () {
+      throw httpError(429)
+    })
+
+    const result = await withFakeTimers(async () => {
+      const probe = makeCapabilityProbe(c, QUERY, { timeoutMs: 3000 })(cursor(99))
+      await vi.advanceTimersByTimeAsync(10_000)
+
+      return probe
+    })
+
+    expect(result).toMatchObject({ ok: false, cause: { check: 'liveness' } })
+    expect(c.reads).toHaveLength(2)
+  })
+
+  it('starts no retry when the pause timer fires after the probe timeout', async () => {
+    const c = new StubPortalClient(async function* () {
+      throw httpError(429)
+    })
+
+    const result = await withFakeTimers(async () => {
+      const probe = makeCapabilityProbe(c, QUERY, { timeoutMs: 1050 })(cursor(99))
+      await vi.advanceTimersByTimeAsync(0)
+      // The clock moves on while the 1 s pause timer has not fired yet.
+      vi.setSystemTime(Date.now() + 100)
+      await vi.advanceTimersByTimeAsync(1000)
+
+      return probe
+    })
+
+    expect(result).toMatchObject({ ok: false, cause: { check: 'liveness' } })
+    expect(c.reads).toHaveLength(1)
+  })
+
+  it('gives a retry only the time left of the probe timeout', async () => {
+    let reads = 0
+    const c = new StubPortalClient(async function* () {
+      reads++
+      if (reads === 1) {
+        throw httpError(429)
+      }
+
+      await new Promise<void>(() => {})
+    })
+
+    const settled = await withFakeTimers(async () => {
+      let done = false
+      void makeCapabilityProbe(c, QUERY, { timeoutMs: 3000 })(cursor(99)).then(() => {
+        done = true
+      })
+      await vi.advanceTimersByTimeAsync(2999)
+      const early = done
+      await vi.advanceTimersByTimeAsync(1)
+
+      return { early, done }
+    })
+
+    expect(settled).toEqual({ early: false, done: true })
+    expect(reads).toBe(2)
   })
 
   it('stops the retries when its signal ends', async () => {
@@ -137,8 +251,22 @@ describe('makeCapabilityProbe', () => {
       return probe
     })
 
-    expect(result).toMatchObject({ ok: false, transient: true })
+    expect(result).toMatchObject({ ok: false, cause: { check: 'liveness' } })
     expect(c.reads).toHaveLength(1)
+  })
+
+  it('reads no slice when its signal has already aborted', async () => {
+    const c = new StubPortalClient(async function* () {
+      yield batch(99)
+    })
+    const ended = new AbortController()
+    ended.abort()
+    // The signal replaces the request's own: the caller combines the two.
+    const streamOptions = { request: { abort: new AbortController().signal } }
+
+    await makeCapabilityProbe(c, QUERY, { streamOptions })(cursor(99), ended.signal)
+
+    expect(c.reads).toHaveLength(0)
   })
 
   withPortal('ends the request in flight when its signal ends', async ({ portal }) => {
@@ -173,7 +301,7 @@ describe('makeCapabilityProbe', () => {
 
     const result = await makeCapabilityProbe(c, QUERY)(cursor(99))
 
-    expect(result).toMatchObject({ ok: false, transient: false })
+    expect(result).toMatchObject({ ok: false, cause: { check: 'capability' } })
     expect(c.reads).toHaveLength(1)
   })
 
@@ -183,7 +311,7 @@ describe('makeCapabilityProbe', () => {
     })
     const r = await makeCapabilityProbe(c, QUERY, { timeoutMs: 20 })(cursor(99))
     expect(r.ok).toBe(false)
-    expect(r.transient).toBe(false)
+    expect(r.cause?.check).toBe('capability')
     expect(r.cause?.reason).toBe('timeout')
     expect(r.cause?.detail).toContain('timed out')
     expect(c.reads).toHaveLength(1)
