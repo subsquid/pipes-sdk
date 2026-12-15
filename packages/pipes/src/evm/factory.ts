@@ -331,6 +331,21 @@ export class Factory<T extends EventArgs> {
     return [...addresses]
   }
 
+  /**
+   * The last block up to which the store holds every child created from block `from` on. It is `from - 1`
+   * when the store does not record progress, or when its blocks do not reach `from`.
+   *
+   * @internal
+   */
+  async storedTo(from: number): Promise<number> {
+    const progress = await this.assertDb().progress?.(this.#key)
+    if (!progress || progress.from > from) {
+      return from - 1
+    }
+
+    return Math.max(progress.to, from - 1)
+  }
+
   private transform(event: InternalFactoryEvent<T>): FactoryEvent<DecodedAbiEvent<T>> {
     return {
       contract: event.factoryAddress,

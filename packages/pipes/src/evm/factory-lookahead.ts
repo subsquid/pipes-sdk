@@ -419,45 +419,77 @@ export class FactoryLookahead {
   plan = async ({ from, to, portal, logger }: PlanRequestArgs): Promise<PlannedRequest<DataRequest>> => {
     if (this.#fullScan) return this.#fullScanRequest()
 
-    const discovery = await this.#discoveryFrom({ from, to, portal, logger })
+    // Read once: the database only changes while the main stream runs, and it waits here
+    const storedTo = await this.#factory.storedTo(from)
+    const stored = (await this.#factory.storedChildAddresses()).filter(isAddress)
+
+    // An earlier pass stored every child of the rest of the range, so no scan is necessary
+    const storeCoversRange = to !== undefined && storedTo >= to
+    if (storeCoversRange) {
+      this.#stopDiscovery()
+
+      // The store is final up to `storedTo`, so the decision never waits
+      const decision = this.#decide({ from, to, frontier: storedTo, finalizedHead: storedTo, stored, discovered: [] })
+
+      return this.#answer(logger, from, decision)!
+    }
+
+    const discovery = await this.#discoveryFrom({ from, to, storedTo, portal, logger })
     if (!discovery) return this.#fullScanRequest()
 
     discovery.extend(to ?? Number.POSITIVE_INFINITY)
-
-    // Read once: the database only changes while the main stream runs, and it waits here
-    const stored = (await this.#factory.storedChildAddresses()).filter(isAddress)
 
     while (true) {
       if (discovery.error !== undefined) {
         return this.#switchToFullScan(logger, from, `the factory scan failed: ${String(discovery.error)}`)
       }
 
-      const decision = decideSegment({
+      const decision = this.#decide({
         from,
         to,
         frontier: discovery.frontier,
-        finalizedHead: discovery.finalizedHead,
+        // The stored children are final up to `storedTo`, also above the finalized head
+        finalizedHead: Math.max(discovery.finalizedHead, storedTo),
         stored,
         discovered: discovery.children,
-        // A set travels once per query, however many requests refer to it
-        requestsPerQuery: this.#sets ? 1 : this.#childRequests().length,
-        maxAddresses: this.#maxAddresses,
-        minBlocksPerFilter: this.#minBlocksPerFilter,
-        previousSegment: this.#previousSegment,
       })
 
-      if (decision.kind === 'full-scan') {
-        return this.#switchToFullScan(logger, from, decision.reason)
-      }
-
-      if (decision.kind === 'filter') {
-        this.#previousSegment = decision.to - from + 1
-
-        return { request: this.#filteredRequest(logger, from, decision.to, decision.addresses), to: decision.to }
-      }
+      const answer = this.#answer(logger, from, decision)
+      if (answer) return answer
 
       await discovery.changed()
     }
+  }
+
+  #decide(
+    args: Pick<
+      Parameters<typeof decideSegment>[0],
+      'from' | 'to' | 'frontier' | 'finalizedHead' | 'stored' | 'discovered'
+    >,
+  ): SegmentDecision {
+    return decideSegment({
+      ...args,
+      // A set travels once per query, however many requests refer to it
+      requestsPerQuery: this.#sets ? 1 : this.#childRequests().length,
+      maxAddresses: this.#maxAddresses,
+      minBlocksPerFilter: this.#minBlocksPerFilter,
+      previousSegment: this.#previousSegment,
+    })
+  }
+
+  /** The request for a decision, or `undefined` when the planner must wait for the scan. */
+  #answer(logger: Logger, from: number, decision: SegmentDecision): PlannedRequest<DataRequest> | undefined {
+    if (decision.kind === 'full-scan') {
+      return this.#switchToFullScan(logger, from, decision.reason)
+    }
+
+    if (decision.kind === 'wait') {
+      return undefined
+    }
+
+    this.#previousSegment = decision.to - from + 1
+
+    return { request: this.#filteredRequest(logger, from, decision.to, decision.addresses), to: decision.to }
   }
 
   #filteredRequest(logger: Logger, from: number, to: number, addresses: string[]): DataRequest {
@@ -491,9 +523,18 @@ export class FactoryLookahead {
     this.#stopDiscovery()
   }
 
-  async #discoveryFrom({ from, to, portal, logger }: PlanRequestArgs): Promise<FactoryDiscovery | null> {
-    // A scan that started above `from` has not seen the children created between them
-    if (this.#discovery && this.#discovery.start <= from) return this.#discovery
+  async #discoveryFrom({
+    from,
+    to,
+    storedTo,
+    portal,
+    logger,
+  }: PlanRequestArgs & { storedTo: number }): Promise<FactoryDiscovery | null> {
+    // The store holds the children up to `storedTo`, so the scan starts after it
+    const start = storedTo + 1
+
+    // A scan that started above `start` has not seen the children created between them
+    if (this.#discovery && this.#discovery.start <= start) return this.#discovery
 
     this.#stopDiscovery()
 
@@ -508,8 +549,8 @@ export class FactoryLookahead {
     const nearHead = decideSegment({
       from,
       to,
-      frontier: from - 1,
-      finalizedHead,
+      frontier: storedTo,
+      finalizedHead: Math.max(finalizedHead, storedTo),
       stored: [],
       discovered: [],
       requestsPerQuery: 1,
@@ -523,12 +564,12 @@ export class FactoryLookahead {
       return null
     }
 
-    logger.info(`factory lookahead: scanning factory events ahead of the stream from block ${from}`)
+    logger.info(`factory lookahead: scanning factory events ahead of the stream from block ${start}`)
 
     this.#discovery = new FactoryDiscovery({
       factory: this.#factory,
       portal,
-      start: from,
+      start,
       finalizedHead,
       until: to ?? Number.POSITIVE_INFINITY,
       maxChildren: this.#maxAddresses,

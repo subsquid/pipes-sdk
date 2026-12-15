@@ -758,6 +758,59 @@ describe('Factory lookahead', () => {
     ).toEqual([[51, 100, [pool(1), pool(2)]]])
   })
 
+  describe('a store that an earlier pass filled', () => {
+    const blocks = [
+      mockBlock({ number: 5, transactions: [{ logs: [poolCreated(pool(1))] }] }),
+      mockBlock({ number: 40, transactions: [{ logs: [poolCreated(pool(2))] }] }),
+      mockBlock({ number: 60, transactions: [{ logs: [poolCreated(pool(3))] }] }),
+      mockBlock({ number: 70, transactions: [{ logs: [swap(pool(1)), swap(pool(2)), swap(pool(3))] }] }),
+    ]
+    const options = { blocks, finalized: 100, latest: 100 }
+
+    function scans(portal: MockChainPortal) {
+      return portal.requests.filter((r) => r.endpoint === 'finalized-stream').map((r) => r.query.fromBlock)
+    }
+
+    withPortal('filters by the stored children without a scan when it holds the range', async ({ portal }) => {
+      const first = await runPipe(await portal(options), { range: { from: 0, to: 100 }, lookahead: false })
+
+      const second = await portal(options)
+      const { rows } = await runPipe(second, {
+        range: { from: 0, to: 100 },
+        lookahead: { minBlocksPerFilter: 10 },
+        database: first.database,
+      })
+
+      expect(rows.map((r) => [r.block, r.contract])).toEqual([
+        [70, pool(1)],
+        [70, pool(2)],
+        [70, pool(3)],
+      ])
+      expect(scans(second)).toEqual([])
+      expect(
+        mainRequests(second).map((r) => [r.query.fromBlock, r.query.toBlock, childRequestsOf(r)[0].address]),
+      ).toEqual([[0, 100, [pool(1), pool(2), pool(3)]]])
+    })
+
+    withPortal('scans only the blocks above the ones it holds', async ({ portal }) => {
+      const first = await runPipe(await portal(options), { range: { from: 0, to: 50 }, lookahead: false })
+
+      const second = await portal(options)
+      const { rows } = await runPipe(second, {
+        range: { from: 0, to: 100 },
+        lookahead: { minBlocksPerFilter: 10 },
+        database: first.database,
+      })
+
+      expect(rows.map((r) => [r.block, r.contract])).toEqual([
+        [70, pool(1)],
+        [70, pool(2)],
+        [70, pool(3)],
+      ])
+      expect(scans(second)[0]).toBe(51)
+    })
+  })
+
   withPortal('fetches by topic alone when the scan fails', async ({ portal: openPortal }) => {
     const blocks = [mockBlock({ number: 5, transactions: [{ logs: [poolCreated(pool(1)), swap(pool(1))] }] })]
     const portal = await openPortal({
