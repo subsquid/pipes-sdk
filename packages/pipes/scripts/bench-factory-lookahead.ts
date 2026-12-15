@@ -27,12 +27,11 @@
  * TIMELINE=<path> writes one JSON line per batch: the time since the start, the last block and the
  * bytes.
  *
- * The portal is PORTAL_URL (default: the internal portal for the scenario's dataset). The API key is
- * PORTAL_TOKEN, or else the content of ~/.portal-token.
+ * The portal is PORTAL_URL (default: the public portal for the scenario's dataset). PORTAL_TOKEN, when
+ * set, goes to it as the API key.
  */
 import { createHash } from 'node:crypto'
-import { appendFileSync, copyFileSync, existsSync, readFileSync, rmSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { appendFileSync, copyFileSync, existsSync, rmSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 
 import { event, indexed } from '@subsquid/evm-abi'
@@ -98,10 +97,8 @@ const Swap = event(
 const mode = process.env['MODE'] ?? 'topic'
 const from = Number(process.env['FROM'] ?? FACTORY_START)
 const to = Number(process.env['TO'] ?? FACTORY_START + 1_000_000)
-const url = process.env['PORTAL_URL'] ?? `https://internal.portal.sqd.dev/datasets/${scenario.dataset}`
-const tokenFile = `${homedir()}/.portal-token`
-const token =
-  process.env['PORTAL_TOKEN'] ?? (existsSync(tokenFile) ? readFileSync(tokenFile, 'utf8').trim() : undefined)
+const url = process.env['PORTAL_URL'] ?? `https://portal.sqd.dev/datasets/${scenario.dataset}`
+const token = process.env['PORTAL_TOKEN']
 const maxSet = process.env['MAX_SET'] ? Number(process.env['MAX_SET']) : undefined
 const maxList = process.env['MAX_LIST'] ? Number(process.env['MAX_LIST']) : undefined
 
@@ -153,9 +150,10 @@ async function main() {
   if (seedDb && mode !== 'prefill' && mode !== 'scan') {
     copyFileSync(seedDb, dbPath)
 
-    const db = new DatabaseSync(dbPath)
-    db.prepare('DELETE FROM factory WHERE block_number >= ?').run(from)
-    db.close()
+    // Removes the children and the progress of the blocks from FROM on, as a rollback does
+    const store = await contractFactorySqliteStore({ path: dbPath })
+    await store.migrate()
+    await store.remove(from - 1)
   } else if (mode !== 'prefill' && mode !== 'scan' && seed > FACTORY_START) {
     if (!existsSync(seedPath)) throw new Error(`run MODE=prefill FROM=${seed} first`)
 

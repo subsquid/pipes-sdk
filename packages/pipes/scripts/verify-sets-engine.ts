@@ -23,6 +23,16 @@ const windowBlocks = Number(env('WINDOW', '2000'))
 const from = Number(env('FROM', '12400000'))
 const to = Number(env('TO', '21000000'))
 const attempts = Number(env('ATTEMPTS', '3'))
+
+const counts = { WINDOWS: windows, WINDOW: windowBlocks, FROM: from, TO: to, ATTEMPTS: attempts }
+for (const [name, value] of Object.entries(counts)) {
+  if (!Number.isSafeInteger(value) || value < (name === 'FROM' ? 0 : 1)) {
+    throw new Error(`${name} must be a positive integer, not ${process.env[name]}`)
+  }
+}
+if (to - from + 1 < windowBlocks) {
+  throw new Error(`FROM…TO holds fewer blocks than one WINDOW of ${windowBlocks}`)
+}
 /** `stream` also reads blocks above the finalized head, which the real-time source serves */
 const endpoint = env('ENDPOINT', 'finalized-stream')
 
@@ -44,7 +54,7 @@ async function fetchLogs(query: object, first: number, last: number, sources: Se
   while (next <= last) {
     const res = await fetch(`${url}/${endpoint}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': token },
+      headers: { 'content-type': 'application/json', ...(token ? { 'x-api-key': token } : {}) },
       body: JSON.stringify({ ...query, fromBlock: next, toBlock: last }),
     })
     const text = await res.text()
@@ -99,6 +109,7 @@ async function verify(first: number) {
   const topicAll = new Set(byTopic)
   const expected = byTopic.filter(pool)
   const actual = bySet.filter(pool)
+  const actualSet = new Set(actual)
   const extra = bySet.filter((log) => !pool(log))
 
   const notInTopic = bySet.filter((log) => !topicAll.has(log)).length
@@ -110,7 +121,7 @@ async function verify(first: number) {
     status: same && notInTopic === 0 ? ('ok' as const) : ('MISMATCH' as const),
     children: children.length,
     poolSwaps: expected.length,
-    missing: expected.filter((log) => !new Set(actual).has(log)).length,
+    missing: expected.filter((log) => !actualSet.has(log)).length,
     notInTopic,
     otherSwaps: byTopic.length - expected.length,
     falsePositives: extra.length,
@@ -120,7 +131,8 @@ async function verify(first: number) {
 }
 
 async function main() {
-  const step = Math.floor((to - from - windowBlocks) / (windows - 1))
+  // One window starts at FROM; more spread evenly so that the last one ends at TO
+  const step = windows === 1 ? 0 : Math.floor((to - from + 1 - windowBlocks) / (windows - 1))
   const starts = Array.from({ length: windows }, (_, i) => from + i * step)
   const results: Awaited<ReturnType<typeof verify>>[] = []
 
@@ -153,6 +165,10 @@ async function main() {
       falsePositiveRate: other ? `1 in ${Math.round(other / fp)}` : 'n/a',
     }),
   )
+
+  if (results.some((r) => r.status === 'MISMATCH')) {
+    process.exitCode = 1
+  }
 }
 
 void main().catch((error) => {
