@@ -1,3 +1,4 @@
+import { abortableSleep } from '~/core/fallback/async.js'
 import { Logger } from '~/core/logger.js'
 import { PlanRequestArgs, PlannedRequest } from '~/core/query-builder.js'
 import { HttpError } from '~/http-client/index.js'
@@ -149,23 +150,6 @@ async function readFinalizedHead(portal: BlockStreamClient, abort?: AbortSignal)
   }
 }
 
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted) return resolve()
-
-    const timer = setTimeout(done, ms)
-    // Polling is never a reason to keep the process alive
-    timer.unref?.()
-    signal.addEventListener('abort', done, { once: true })
-
-    function done() {
-      clearTimeout(timer)
-      signal.removeEventListener('abort', done)
-      resolve()
-    }
-  })
-}
-
 /**
  * Scans the factory-creation events of finalized blocks from `start` on, ahead of the main stream.
  * A finalized block cannot be reorganized away, so a child found here is never taken back.
@@ -285,7 +269,8 @@ export class FactoryDiscovery {
         if (this.#frontier > before) continue
       }
 
-      await sleep(FINALIZED_HEAD_POLL_MS, signal)
+      // Polling is never a reason to keep the process alive
+      await abortableSleep(FINALIZED_HEAD_POLL_MS, signal, { unref: true })
       if (signal.aborted) return
 
       const head = await readFinalizedHead(this.#portal, signal)
@@ -416,11 +401,25 @@ export class FactoryLookahead {
     this.#minBlocksPerFilter = minBlocksPerFilter
   }
 
-  plan = async ({ from, to, portal, logger }: PlanRequestArgs): Promise<PlannedRequest<DataRequest>> => {
+  plan = async ({ from, to, portal, logger, signal }: PlanRequestArgs): Promise<PlannedRequest<DataRequest>> => {
     if (this.#fullScan) return this.#fullScanRequest()
 
-    // Read once: the database only changes while the main stream runs, and it waits here
-    const storedTo = await this.#factory.storedTo(from)
+    let finalizedHead: number | undefined
+    try {
+      finalizedHead = this.#discovery?.finalizedHead ?? (await readFinalizedHead(portal, signal))
+    } catch (error) {
+      if (signal?.aborted) throw error
+
+      return this.#switchToFullScan(logger, from, `the finalized head request failed: ${String(error)}`)
+    }
+
+    if (finalizedHead === undefined) {
+      return this.#switchToFullScan(logger, from, 'the dataset reports no finalized head')
+    }
+
+    // Read once: the database only changes while the main stream runs, and it waits here.
+    // A block above the finalized head can still change, and the store does not know about it.
+    const storedTo = Math.min(await this.#factory.storedTo(from), Math.max(finalizedHead, from - 1))
     const stored = (await this.#factory.storedChildAddresses()).filter(isAddress)
 
     // An earlier pass stored every child of the rest of the range, so no scan is necessary
@@ -434,7 +433,7 @@ export class FactoryLookahead {
       return this.#answer(logger, from, decision)!
     }
 
-    const discovery = await this.#discoveryFrom({ from, to, storedTo, portal, logger })
+    const discovery = this.#discoveryFrom({ from, to, storedTo, finalizedHead, portal, logger })
     if (!discovery) return this.#fullScanRequest()
 
     discovery.extend(to ?? Number.POSITIVE_INFINITY)
@@ -448,8 +447,7 @@ export class FactoryLookahead {
         from,
         to,
         frontier: discovery.frontier,
-        // The stored children are final up to `storedTo`, also above the finalized head
-        finalizedHead: Math.max(discovery.finalizedHead, storedTo),
+        finalizedHead: discovery.finalizedHead,
         stored,
         discovered: discovery.children,
       })
@@ -489,7 +487,11 @@ export class FactoryLookahead {
 
     this.#previousSegment = decision.to - from + 1
 
-    return { request: this.#filteredRequest(logger, from, decision.to, decision.addresses), to: decision.to }
+    return {
+      request: this.#filteredRequest(logger, from, decision.to, decision.addresses),
+      to: decision.to,
+      fallback: this.#fullScanRequest().request,
+    }
   }
 
   #filteredRequest(logger: Logger, from: number, to: number, addresses: string[]): DataRequest {
@@ -523,13 +525,14 @@ export class FactoryLookahead {
     this.#stopDiscovery()
   }
 
-  async #discoveryFrom({
+  #discoveryFrom({
     from,
     to,
     storedTo,
+    finalizedHead,
     portal,
     logger,
-  }: PlanRequestArgs & { storedTo: number }): Promise<FactoryDiscovery | null> {
+  }: PlanRequestArgs & { storedTo: number; finalizedHead: number }): FactoryDiscovery | null {
     // The store holds the children up to `storedTo`, so the scan starts after it
     const start = storedTo + 1
 
@@ -538,19 +541,12 @@ export class FactoryLookahead {
 
     this.#stopDiscovery()
 
-    const finalizedHead = await readFinalizedHead(portal)
-    if (finalizedHead === undefined) {
-      this.#switchToFullScan(logger, from, 'the dataset reports no finalized head')
-
-      return null
-    }
-
     // Avoids starting a scan just to learn that the stream is already too close to the head
     const nearHead = decideSegment({
       from,
       to,
       frontier: storedTo,
-      finalizedHead: Math.max(finalizedHead, storedTo),
+      finalizedHead,
       stored: [],
       discovered: [],
       requestsPerQuery: 1,

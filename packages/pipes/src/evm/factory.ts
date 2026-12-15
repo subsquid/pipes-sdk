@@ -333,11 +333,17 @@ export class Factory<T extends EventArgs> {
 
   /**
    * The last block up to which the store holds every child created from block `from` on. It is `from - 1`
-   * when the store does not record progress, or when its blocks do not reach `from`.
+   * when the store does not record progress, when its blocks do not reach `from`, or when a function
+   * extracts the child address.
    *
    * @internal
    */
   async storedTo(from: number): Promise<number> {
+    // The factory key cannot tell two extractor functions apart, so the progress can belong to another one
+    if (typeof this.options.childAddressField === 'function') {
+      return from - 1
+    }
+
     const progress = await this.assertDb().progress?.(this.#key)
     if (!progress || progress.from > from) {
       return from - 1

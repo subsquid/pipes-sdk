@@ -225,6 +225,8 @@ type RunOptions = {
   range: { from: number; to: number }
   lookahead: false | FactoryLookaheadOptions
   withParams?: boolean
+  /** Reads the child address with a function instead of a field name */
+  extractor?: boolean
   /** Shared between runs to resume with the children an earlier run stored */
   database?: Awaited<ReturnType<typeof contractFactorySqliteStore>>
   resumeAt?: number
@@ -249,7 +251,7 @@ async function runPipe(portal: MockChainPortal, options: RunOptions) {
   const factory = contractFactory({
     address: FACTORY,
     event: options.withParams ? { event: factoryAbi.PoolCreated, params: { token0: WETH } } : factoryAbi.PoolCreated,
-    childAddressField: 'pool',
+    childAddressField: options.extractor ? (event) => event.pool : 'pool',
     database,
     lookahead: options.lookahead === false ? false : options.lookahead,
   })
@@ -809,6 +811,64 @@ describe('Factory lookahead', () => {
       ])
       expect(scans(second)[0]).toBe(51)
     })
+
+    withPortal('does not take the stored blocks above the finalized head', async ({ portal }) => {
+      const first = await runPipe(await portal(options), { range: { from: 0, to: 100 }, lookahead: false })
+
+      // These blocks can still change, and the store would not know it
+      const second = await portal({ ...options, finalized: 60 })
+      const { rows } = await runPipe(second, {
+        range: { from: 0, to: 100 },
+        lookahead: { minBlocksPerFilter: 10 },
+        database: first.database,
+      })
+
+      expect(rows).toHaveLength(3)
+      expect(
+        mainRequests(second).map((r) => [r.query.fromBlock, r.query.toBlock, childRequestsOf(r)[0].address]),
+      ).toEqual([
+        [0, 60, [pool(1), pool(2), pool(3)]],
+        [61, 100, undefined],
+      ])
+    })
+
+    withPortal('scans all blocks when a function reads the child address', async ({ portal }) => {
+      const run = { range: { from: 0, to: 100 }, extractor: true }
+      const first = await runPipe(await portal(options), { ...run, lookahead: false })
+
+      const second = await portal(options)
+      const { rows } = await runPipe(second, {
+        ...run,
+        lookahead: { minBlocksPerFilter: 10 },
+        database: first.database,
+      })
+
+      expect(rows).toHaveLength(3)
+      expect(scans(second)[0]).toBe(0)
+    })
+  })
+
+  withPortal('fetches by topic alone when the finalized head request fails', async ({ portal: openPortal }) => {
+    const blocks = [mockBlock({ number: 5, transactions: [{ logs: [poolCreated(pool(1)), swap(pool(1))] }] })]
+    const portal = await openPortal({
+      blocks,
+      finalized: 100,
+      latest: 100,
+      headDelay: (endpoint) => {
+        if (endpoint === 'finalized-head') throw new Error('head is broken')
+      },
+    })
+
+    // A client without retries, so that the first failure reaches the planner
+    const { rows, messages } = await runPipe(portal, {
+      range: { from: 0, to: 100 },
+      lookahead: { minBlocksPerFilter: 1 },
+      unbuffered: true,
+    })
+
+    expect(rows.map((r) => r.block)).toEqual([5])
+    expect(mainRequests(portal).every((r) => !isFiltered(r))).toBe(true)
+    expect(messages.some((m) => m.includes('as the finalized head request failed'))).toBe(true)
   })
 
   withPortal('fetches by topic alone when the scan fails', async ({ portal: openPortal }) => {
