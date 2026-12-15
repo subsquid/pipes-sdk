@@ -64,6 +64,15 @@ function mix(x: bigint) {
  * @internal
  */
 export function fuse8Contains(set: Pick<Fuse8Set, 'fuse8'>, value: string): boolean {
+  return fuse8Matcher(set)(value)
+}
+
+/**
+ * {@link fuse8Contains} for many values: it decodes the structure once.
+ *
+ * @internal
+ */
+export function fuse8Matcher(set: Pick<Fuse8Set, 'fuse8'>): (value: string) => boolean {
   const bytes = Buffer.from(set.fuse8, 'base64')
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
 
@@ -73,14 +82,16 @@ export function fuse8Contains(set: Pick<Fuse8Set, 'fuse8'>, value: string): bool
   const N = BigInt(view.getUint32(16, true))
   const F = bytes.subarray(20)
 
-  xxh3(value)
-  const k = (BigInt(R[0]!) << 32n) | BigInt(R[1]!)
+  return (value) => {
+    xxh3(value)
+    const k = (BigInt(R[0]!) << 32n) | BigInt(R[1]!)
 
-  const h = mix((k + seed) & MASK_64)
-  const f = Number((h ^ (h >> 32n)) & 0xffn)
-  const i0 = (h * N) >> 64n
-  const i1 = (i0 + L) ^ ((h >> 18n) & M)
-  const i2 = (i0 + 2n * L) ^ (h & M)
+    const h = mix((k + seed) & MASK_64)
+    const f = Number((h ^ (h >> 32n)) & 0xffn)
+    const i0 = (h * N) >> 64n
+    const i1 = (i0 + L) ^ ((h >> 18n) & M)
+    const i2 = (i0 + 2n * L) ^ (h & M)
 
-  return (f ^ F[Number(i0)]! ^ F[Number(i1)]! ^ F[Number(i2)]!) === 0
+    return (f ^ F[Number(i0)]! ^ F[Number(i1)]! ^ F[Number(i2)]!) === 0
+  }
 }
