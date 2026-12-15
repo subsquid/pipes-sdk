@@ -13,7 +13,7 @@ import { Logger, defaultLogger } from '../logger.js'
 import { cursorFromHeader } from '../portal-source.js'
 import { BlockCursor } from '../types.js'
 import { abortableSleep, delay, safeReturn, withTimeout } from './async.js'
-import { ProbeResult, makeCapabilityProbe } from './capability.js'
+import { Probe, makeCapabilityProbe } from './capability.js'
 import { SourceErrorInfo, capabilityFailure, classifyError, freshnessFailure } from './diagnostics.js'
 import {
   AllSourcesDownError,
@@ -40,10 +40,12 @@ export interface FallbackClientSource {
   /**
    * Custom capability probe for this source, replacing the generic one built from the stream's
    * query. It should confirm the source can serve the configured data at `atCursor` and
-   * resolve not-`ok` (with a cause) when it cannot. `signal` ends with the stream: the verdict then
-   * counts for nothing, so a probe should stop sending requests.
+   * resolve not-`ok` (with a cause) when it cannot. `signal` ends with the stream or when its read
+   * is aborted: the verdict then counts for nothing, so a probe should stop sending requests.
+   * A cause with `check: 'liveness'` says the source could not answer: it counts against liveness,
+   * and the next probe waits the cooldown. Any retry inside one probe is the probe's own.
    */
-  probeCapability?: (atCursor?: BlockCursor, signal?: AbortSignal) => Promise<ProbeResult>
+  probeCapability?: Probe
 }
 
 export interface FallbackClientOptions {
@@ -77,15 +79,11 @@ export interface FallbackMetrics {
 /** Blocks of ordinary ingestion jitter tolerated when `maxLagBlocks` is disabled (see `#isBehind`). */
 const DEFAULT_BEHIND_ALLOWANCE = 10
 
-type Probe = (atCursor?: BlockCursor, signal?: AbortSignal) => Promise<ProbeResult>
-
 /** One source's probe state for the stream in flight: a probe is built from that stream's query. */
 type SourceRun = {
   probe: Probe | undefined
   /** A probe is in flight; one source never has two. */
   probing: boolean
-  /** Throttles the full-query standby probe. */
-  nextProbeAt: number
 }
 
 /** A head poll, with the clock, the pipe position and the forced commitment it was sampled at. */
@@ -100,16 +98,22 @@ type Source = {
   readonly health: SourceHealth
   head: HeadSample | undefined
   /**
-   * A head request is out, possibly for a poll that timed out: a timeout stops the wait, not the
-   * request. A source gets one at a time; a poll that finds one out sends none and records nothing.
+   * Head requests out, possibly for a poll that timed out: a timeout stops the wait, not the
+   * request. A poll that finds one out sends none and records nothing. A count, not a flag: the
+   * startup lookup can send a second request before the first settles.
    */
-  headInFlight: boolean
+  headsInFlight: number
   /**
    * Left for not making progress: it must be level with the pipe before it is driven again
    * (ADR-25 §4). It outlives the stream, so a stream restarted after a fork does not select an
    * exhausted finalized-only source straight back into the stall.
    */
   leftUnproductive: boolean
+  /**
+   * Throttles the full-query standby probe. It outlives the stream, so a restart after a fork does
+   * not end the cooldown after a source could not answer.
+   */
+  nextProbeAt: number
   run: SourceRun
 }
 
@@ -146,6 +150,8 @@ type StreamRun = {
   exhausted: Set<Source>
   /** Aborts when the stream ends, so work started for it, such as a probe, stops. */
   ended: AbortController
+  /** Aborts when the stream ends or its consumer aborts the read: a probe verdict then counts for nothing. */
+  stopped: AbortSignal
 }
 
 /** How a read of one source ended while the stream goes on. */
@@ -155,7 +161,7 @@ type Handoff = { type: 'fail'; cause: SourceErrorInfo } | { type: 'use'; source:
 type Fetched = IteratorResult<StreamData<any>> | { error: unknown } | { failover: SourceErrorInfo }
 
 function idleRun(probe?: Probe): SourceRun {
-  return { probe, probing: false, nextProbeAt: 0 }
+  return { probe, probing: false }
 }
 
 /**
@@ -199,8 +205,9 @@ export class FallbackClient implements BlockStreamClient {
       probeCapability: s.probeCapability,
       health: new SourceHealth(this.#detection, probed(s)),
       head: undefined,
-      headInFlight: false,
+      headsInFlight: 0,
       leftUnproductive: false,
+      nextProbeAt: 0,
       run: idleRun(),
     }))
   }
@@ -222,7 +229,9 @@ export class FallbackClient implements BlockStreamClient {
    * After it, the other sources get `headPollTimeoutMs`, so one hung endpoint cannot block startup.
    */
   async getHead(options?: PortalRequestOptions & { finalized?: boolean }): Promise<BlockRef | undefined> {
-    const polls = this.#sources.map((s) => s.client.getHead(options))
+    // Every source, busy or not: one that missed the finalized lookup can still have the hot head.
+    // Each lookup is the source's head request in flight, so a poll does not send a second one.
+    const polls = this.#sources.map((s) => this.#trackHead(s, s.client.getHead(options)))
     const heads: (PromiseSettledResult<BlockRef | undefined> | undefined)[] = polls.map(() => undefined)
     const allSettled = Promise.all(
       polls.map((poll, i) =>
@@ -317,7 +326,7 @@ export class FallbackClient implements BlockStreamClient {
       let probe = source.probeCapability
       if (!probe && probeOptions !== false) {
         const tuning = probeOptions === true ? undefined : probeOptions
-        probe = makeCapabilityProbe(source.client, query, tuning, sourceOptions)
+        probe = makeCapabilityProbe(source.client, query, { ...tuning, streamOptions: sourceOptions })
       }
 
       source.run = idleRun(probe)
@@ -328,6 +337,8 @@ export class FallbackClient implements BlockStreamClient {
     }
 
     const fromBlock = query.fromBlock ?? 0
+    const ended = new AbortController()
+    const abort = options?.request?.abort
 
     return {
       finalized,
@@ -340,7 +351,8 @@ export class FallbackClient implements BlockStreamClient {
       reference: undefined,
       allDownSince: undefined,
       exhausted: new Set(),
-      ended: new AbortController(),
+      ended,
+      stopped: abort ? AbortSignal.any([ended.signal, abort]) : ended.signal,
     }
   }
 
@@ -643,7 +655,7 @@ export class FallbackClient implements BlockStreamClient {
 
     // The request in flight answers for this poll too (`#recordLateHead`). It already counted as
     // a failure if it timed out, so this poll records nothing.
-    if (source.headInFlight) {
+    if (source.headsInFlight > 0) {
       return cached?.value
     }
 
@@ -682,13 +694,17 @@ export class FallbackClient implements BlockStreamClient {
       return (await client.getHead(headOptions))?.number
     })()
 
-    source.headInFlight = true
+    return this.#trackHead(source, request)
+  }
+
+  #trackHead<T>(source: Source, request: Promise<T>): Promise<T> {
+    source.headsInFlight++
     request.then(
       () => {
-        source.headInFlight = false
+        source.headsInFlight--
       },
       () => {
-        source.headInFlight = false
+        source.headsInFlight--
       },
     )
 
@@ -721,16 +737,16 @@ export class FallbackClient implements BlockStreamClient {
     const run = this.#current!
     const sourceRun = source.run
     const probe = sourceRun.probe
-    if (!probe || source.health.capabilityConfirmed || sourceRun.probing) {
+    if (!probe || source.health.capabilityConfirmed || sourceRun.probing || run.stopped.aborted) {
       return
     }
 
     const now = this.#detection.clock()
-    if (now < sourceRun.nextProbeAt) {
+    if (now < source.nextProbeAt) {
       return
     }
 
-    sourceRun.nextProbeAt = now + this.#detection.capabilityProbeIntervalMs
+    source.nextProbeAt = now + this.#detection.capabilityProbeIntervalMs
     sourceRun.probing = true
     void this.#probeCapability(source, probe, run)
   }
@@ -741,12 +757,10 @@ export class FallbackClient implements BlockStreamClient {
     const cursor = run.cursor
 
     let cause: SourceErrorInfo | undefined
-    let transient = false
     try {
-      const result = await probe(cursor, run.ended.signal)
+      const result = await probe(cursor, run.stopped)
       if (!result.ok) {
         cause = result.cause ?? capabilityFailure('probe reported not-capable')
-        transient = result.transient === true
       }
     } catch (e) {
       cause = classifyError('capability', e)
@@ -755,7 +769,7 @@ export class FallbackClient implements BlockStreamClient {
     }
 
     // A probe can outlive its stream; its verdict then describes a query nothing serves (INV-66).
-    if (this.#current !== run) {
+    if (this.#current !== run || run.stopped.aborted) {
       return
     }
 
@@ -765,13 +779,10 @@ export class FallbackClient implements BlockStreamClient {
       return
     }
 
-    if (transient) {
+    if (cause.check === 'liveness') {
       // A source that could not answer says nothing about what it can serve: ask it again later.
-      const afterCooldown = this.#detection.clock() + this.#detection.cooldownMs
-      sourceRun.nextProbeAt = Math.max(sourceRun.nextProbeAt, afterCooldown)
-      this.#failSource(source, { ...cause, check: 'liveness' })
-
-      return
+      const pauseMs = Math.max(this.#detection.cooldownMs, this.#detection.capabilityProbeIntervalMs)
+      source.nextProbeAt = this.#detection.clock() + pauseMs
     }
 
     this.#failSource(source, cause)

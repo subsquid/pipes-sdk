@@ -102,7 +102,7 @@ function portalHttp(options: EvmFallbackOptions, http: PortalClientOptions['http
 /** Build a {@link FallbackClient} over an ordered list of EVM source specs. */
 export function createEvmFallbackClient(specs: EvmSourceSpec[], options: EvmFallbackOptions = {}): FallbackClient {
   return new FallbackClient({
-    sources: specs.map((spec, i) => createSource(spec, i, { options, listed: true })),
+    sources: specs.map((spec, i) => createSource(spec, i, options)),
     detection: options.detection,
     strategy: options.strategy,
     logger: options.logger,
@@ -121,7 +121,7 @@ export function resolveEvmSource(
   }
 
   if (source.type === 'rpc' || source.type === 'custom') {
-    return createSource(source, 0, { options: {}, listed: false }).client
+    return createSource(source, 0).client
   }
 
   const { type: _type, name: _name, ...portalOptions } = source
@@ -129,12 +129,8 @@ export function resolveEvmSource(
   return portalOptions
 }
 
-/** `listed`: the source is one entry of a fallback list, not a lone source. */
-function createSource(
-  spec: EvmSourceSpec,
-  i: number,
-  { options, listed }: { options: EvmFallbackOptions; listed: boolean },
-): FallbackClientSource {
+/** `options` are the list's: a lone source has none. */
+function createSource(spec: EvmSourceSpec, i: number, options?: EvmFallbackOptions): FallbackClientSource {
   if (typeof spec === 'string') {
     spec = { url: spec }
   }
@@ -149,14 +145,14 @@ function createSource(
 
   if (spec.type === 'rpc') {
     const { type: _type, name = `rpc-${i}`, method, strideSize, strideConcurrency, finalized, ...connection } = spec
-    const rpc = listed ? listedRpcConnection(connection, options) : connection
+    const rpc = options ? listedRpcConnection(connection, options) : connection
 
     return {
       name,
       client: lazyEvmRpcBlockClient({
         rpc,
         name,
-        finalized: finalized ?? options.finalized ?? false,
+        finalized: finalized ?? options?.finalized ?? false,
         method,
         strideSize,
         strideConcurrency,
@@ -165,13 +161,14 @@ function createSource(
   }
 
   const { type: _type, name, ...portalOptions } = spec
+  const listOptions = options ?? {}
 
   return {
     name: name ?? `portal-${i}`,
     client: new PortalClient({
-      finalized: options.finalized,
+      finalized: listOptions.finalized,
       ...portalOptions,
-      http: portalHttp(options, portalOptions.http),
+      http: portalHttp(listOptions, portalOptions.http),
     }),
   }
 }
@@ -181,14 +178,13 @@ export function listedRpcConnection(
   connection: EvmRpcConnectionOptions,
   options: EvmFallbackOptions,
 ): EvmRpcConnectionOptions {
-  const retryAttempts = options.sourceRetries ?? LISTED_RPC_DEFAULTS.retryAttempts
-
-  return { ...LISTED_RPC_DEFAULTS, retryAttempts, ...withoutUndefined(connection), url: connection.url }
-}
-
-/** `{ requestTimeout: undefined }` means "not set" and keeps the default. */
-function withoutUndefined<T extends object>(value: T): Partial<T> {
-  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as Partial<T>
+  return {
+    ...connection,
+    requestTimeout: connection.requestTimeout ?? LISTED_RPC_DEFAULTS.requestTimeout,
+    retryAttempts: connection.retryAttempts ?? options.sourceRetries ?? LISTED_RPC_DEFAULTS.retryAttempts,
+    retryTimeouts: connection.retryTimeouts ?? LISTED_RPC_DEFAULTS.retryTimeouts,
+    retrySchedule: connection.retrySchedule ?? LISTED_RPC_DEFAULTS.retrySchedule,
+  }
 }
 
 // evm-rpc's own peers are listed too: a consumer who installs only the first two still misses them.

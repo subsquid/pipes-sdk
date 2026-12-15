@@ -12,6 +12,7 @@ import {
   HttpError,
   HttpResponse,
   RequestOptions,
+  isSocketError,
 } from '~/http-client/index.js'
 import { npmVersion } from '~/version.js'
 
@@ -587,25 +588,12 @@ function withoutCredentials(url: URL): string {
 }
 
 function isStreamAbortedError(err: unknown) {
-  if (!(err instanceof Error)) return false
-
-  const code = (err.cause as any)?.code || (err as any).code
-  if (!code) return false
-
-  switch (code) {
-    // Explicitly canceled via AbortController
-    case 'ABORT_ERR':
-    // The remote server ended the connection
-    // before Node finished reading the response body.
-    case 'ERR_STREAM_PREMATURE_CLOSE':
-    // The other side hung up unexpectedly
-    case 'ECONNRESET':
-    // A low-level socket problem —
-    // the TCP connection between your app and the remote server failed
-    // or behaved unexpectedly.
-    case 'UND_ERR_SOCKET':
-      return true
-    default:
-      return false
+  if (!(err instanceof Error)) {
+    return false
   }
+
+  // Explicitly canceled via AbortController
+  const canceled = ((err.cause as any)?.code || (err as any).code) === 'ABORT_ERR'
+
+  return canceled || isSocketError(err)
 }

@@ -30,7 +30,7 @@ Detection thresholds (16). All configurable per pipe; observed values are the de
 | P-FB-LIVENESS-FAIL | consecutive liveness failures that flip a source unhealthy (WP-67) | 2 | same |
 | P-FB-LIVENESS-RECOVER | consecutive liveness passes required for `healthy` (WP-67) | 3 | same |
 | P-FB-PROBE-INTERVAL-MS | minimum gap between capability probes of one standby (WP-65) | 5000 ms | same |
-| P-FB-PROBE-TIMEOUT-MS | capability probe time-box (WP-65) | 30000 ms | same |
+| P-FB-PROBE-TIMEOUT-MS | capability probe time-box, retries included (WP-65) | 30000 ms | same |
 | P-FB-HEAD-TTL-MS | head-poll cache lifetime (WP-66) | 5000 ms | same |
 | P-FB-HEAD-TIMEOUT-MS | head-poll time-box, including the aggregate lookup (WP-66, FM-64) | 500 ms | same |
 | P-FB-ALLDOWN-POLL-MS | gap between re-selections while every source is unhealthy (WP-60, LIV-64) | 1000 ms | same |

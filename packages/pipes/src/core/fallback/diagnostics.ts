@@ -4,6 +4,8 @@
  * `check`, `reason` and `code` are bounded and safe as metric labels; `detail` is for logs only.
  */
 
+import { isHttpConnectionError, isSocketError } from '~/http-client/client.js'
+
 /** Which health check tripped — the leading "<…> failed" in the message. */
 export type FailedCheck = 'stream' | 'liveness' | 'capability'
 
@@ -122,43 +124,99 @@ export function classifyError(check: FailedCheck, err: unknown): SourceErrorInfo
 /** Statuses of a rate limit or of an overloaded or failing gateway. A gateway timeout is not one. */
 const TRANSIENT_HTTP_STATUSES = new Set([429, 502, 503, 520, 521, 522, 523, 529])
 
-/** Messages of a dropped connection, as `fetch` implementations word them. */
-const DROPPED_CONNECTION_MESSAGES = new Set(['fetch failed', 'terminated', 'socket hang up'])
-
 /**
- * Whether a failure can go away on retry: a rate limit, an overloaded or failing gateway, a dropped
- * connection, or a `RetryError`. A timeout is not: each retry costs the full timeout again. Judged
- * by name and shape, as {@link classifyError} is, because the error classes come from other packages.
+ * Whether a failure can go away on retry: a rate limit (HTTP or JSON-RPC), an overloaded or failing
+ * gateway, a dropped connection, or a `RetryError`. A timeout is not: each retry costs the full
+ * timeout again. Judged by name and shape, as {@link classifyError} is, because the error classes
+ * come from other packages.
  */
 export function isTransientError(err: unknown): boolean {
   const e = err as any
-  const message = typeof e?.message === 'string' ? e.message : ''
 
   if (e?.name === 'HttpError' && typeof e?.response?.status === 'number') {
     const status: number = e.response.status
-    // A node answers some JSON-RPC errors with a 500; any other 500 body comes from a failing proxy.
-    const proxyFailure = status === 500 && !isJsonRpcBody(e.response.body)
+    if (status !== 500) {
+      return TRANSIENT_HTTP_STATUSES.has(status)
+    }
 
-    return TRANSIENT_HTTP_STATUSES.has(status) || proxyFailure
+    // A node answers some JSON-RPC errors with a 500; any other 500 body comes from a failing proxy.
+    const answers = jsonRpcErrors(e.response.body)
+    if (answers === undefined) {
+      return true
+    }
+
+    return answers.length > 0 && answers.every(isRateLimitAnswer)
   }
 
-  if (/timed out/i.test(message)) {
+  if (e?.name === 'RpcError') {
+    if (isRateLimitAnswer(e)) {
+      return true
+    }
+  } else if (SAYS_TIMEOUT.test(messageOf(e))) {
     return false
   }
 
-  const dropped =
-    e?.name === 'RpcConnectionError' ||
-    e?.code === 'ECONNRESET' ||
-    (e instanceof TypeError && DROPPED_CONNECTION_MESSAGES.has(message.toLowerCase()))
+  const dropped = e?.name === 'RpcConnectionError' || isSocketError(e) || isHttpConnectionError(e)
 
   return dropped || e?.constructor?.name === 'RetryError'
 }
 
-function isJsonRpcBody(body: unknown): boolean {
+/** How `@subsquid/evm-rpc` knows a timeout: by the text, or by a proxy's cause code. */
+const SAYS_TIMEOUT = /timeout|timed out|time out/i
+const TIMEOUT_CAUSES = new Set(['ErrEndpointRequestTimeout', 'ErrFailsafeTimeoutExceeded'])
+
+/** Codes and texts that `@subsquid/evm-rpc` retries as a rate limit. */
+const RPC_RATE_LIMIT_CODES = new Set([-32005, -32429, 429])
+const SAYS_RATE_LIMIT = /rate limit|too many requests|throughput limit|exceeded .*capacity/i
+
+/** A JSON-RPC error that is a rate limit. A timeout is not, even under a rate-limit code. */
+function isRateLimitAnswer(error: any): boolean {
+  const message = messageOf(error)
+  const rateLimit = RPC_RATE_LIMIT_CODES.has(error?.code) || SAYS_RATE_LIMIT.test(message)
+
+  return rateLimit && !isTimeoutReport(message, error?.data)
+}
+
+/** A JSON-RPC error can carry the timeout in its nested causes. */
+function isTimeoutReport(message: string, data: unknown): boolean {
+  if (SAYS_TIMEOUT.test(message)) {
+    return true
+  }
+
+  return errorCauses(data).some((c) => TIMEOUT_CAUSES.has(c.code as string) || SAYS_TIMEOUT.test(c.message ?? ''))
+}
+
+/** The `code` and `message` of each cause in an RPC error's `data`, along `cause` and through arrays. */
+function errorCauses(data: unknown, depth = 0): { code?: unknown; message?: string }[] {
+  if (data == null || typeof data !== 'object' || depth > 16) {
+    return []
+  }
+
+  if (Array.isArray(data)) {
+    return data.flatMap((item) => errorCauses(item, depth + 1))
+  }
+
+  const { code, message, cause } = data as { code?: unknown; message?: unknown; cause?: unknown }
+  const self = { code, message: typeof message === 'string' ? message : undefined }
+
+  return [self, ...errorCauses(cause, depth + 1)]
+}
+
+function messageOf(e: any): string {
+  return typeof e?.message === 'string' ? e.message : ''
+}
+
+/** The `error` of each answer in a JSON-RPC body, or `undefined` for a body that is no JSON-RPC answer. */
+function jsonRpcErrors(body: unknown): unknown[] | undefined {
   const parsed = typeof body === 'string' ? safeParse(body) : body
   const items = Array.isArray(parsed) ? parsed : [parsed]
+  const jsonRpc =
+    items.length > 0 && items.every((item) => item != null && typeof item === 'object' && 'jsonrpc' in item)
+  if (!jsonRpc) {
+    return undefined
+  }
 
-  return items.length > 0 && items.every((item) => item != null && typeof item === 'object' && 'jsonrpc' in item)
+  return items.map((item) => item.error).filter((error) => error != null)
 }
 
 function safeParse(text: string): unknown {

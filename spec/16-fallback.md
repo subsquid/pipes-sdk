@@ -105,13 +105,15 @@ resets on an empty answer does not satisfy this (ADR-25).
 
 **WP-65 — Probing.** A standby's capability is re-tested no more often than
 `P-FB-PROBE-INTERVAL-MS`, never concurrently with itself, and time-boxed by
-`P-FB-PROBE-TIMEOUT-MS`. A probe is fire-and-forget: it MUST NOT block a batch boundary. A
+`P-FB-PROBE-TIMEOUT-MS`, its retries and their pauses included. A probe is fire-and-forget: it MUST NOT block a batch boundary. A
 probe verdict that arrives after the read it was issued for has ended MUST be discarded
 (INV-66). A probe slice that fails transiently — a rate limit, an overloaded or failing gateway,
 a dropped connection — says nothing about capability: it is read again after each pause of
 `P-FB-PROBE-RETRY-MS`, and if it still fails, the failure counts as a liveness failure and the
-next probe waits `P-FB-COOLDOWN-MS`, and never less than `P-FB-PROBE-INTERVAL-MS`. A timeout is not transient here, and a refusal to serve the
-query is a capability failure. When its read ends, a probe stops its request in flight and sends no new one.
+next probe waits `P-FB-COOLDOWN-MS`, and never less than `P-FB-PROBE-INTERVAL-MS`, also in a stream restarted after a fork. A timeout is not transient here, and a refusal to serve the
+query is a capability failure. When its read ends or its time-box expires, a probe sends no new request and stops its request in flight.
+A JSON-RPC transport cannot stop a request it has sent: that request ends within its own request
+timeout and retry budget (`P-FB-RPC-REQUEST-TIMEOUT-MS`, `P-FB-RPC-RETRY-SCHEDULE-MS`).
 
 **WP-66 — Head polling.** Each source's head is polled at *its own* commitment unless the
 read has a forced commitment, in which case that one applies to every source. Polls are
@@ -120,7 +122,9 @@ as a liveness failure and contributes no head. An answer that arrives after its 
 replaces that poll's failure, unless a newer sample replaced it first, proves no liveness, and is
 cached from when it arrived. A timed-out poll does not cancel its request, so a source has at most
 one head request in flight: a poll that finds one sends none and records nothing, neither a
-sample nor a liveness failure. A head and the pipe position it is
+sample nor a liveness failure. The aggregate lookup is the exception: it asks every source, busy or
+not, because a source that missed the finalized lookup can still answer the hot one, and a lookup
+with no head starts the pipe at block 0. A head and the pipe position it is
 compared against MUST be sampled at the same instant. Only the head *number* is consumed,
 so a source offering a number-only poll (`eth_blockNumber` on an RPC source) MUST be
 polled through it rather than through a full block-reference lookup.
@@ -258,7 +262,8 @@ changes and delivery resumes.
 
 **LIV-61 — Reclaim.** A preferred source that recovers and can serve the pipe's position
 is eventually read again, without operator action.
-*Precondition:* `preferPrimary` is eager; the source is `healthy` and not `behind`.
+*Precondition:* `preferPrimary` is eager; the source is `healthy`, not `behind`, and has not
+failed while read since the last batch that carried blocks (WP-60).
 *Bound:* one batch boundary after those hold. *Witness:* the active source index
 decreases.
 
