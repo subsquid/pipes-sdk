@@ -12,6 +12,7 @@ import { withPortal } from '~/testing/portal-fixture.js'
 import { type MockChainPortal, type MockPortalRequest } from '~/testing/test-portal.js'
 
 import { evmEventDecoder } from './evm-decoder.js'
+import { createEvmFallbackClient } from './evm-fallback.js'
 import { evmPortalStream } from './evm-portal-source.js'
 import { FactoryLookaheadOptions, contractFactory } from './factory.js'
 import { contractFactorySqliteStore } from './factory-adapters/sqlite.js'
@@ -227,6 +228,8 @@ type RunOptions = {
   withParams?: boolean
   /** Reads the child address with a function instead of a field name */
   extractor?: boolean
+  /** Reads through a source list of one portal */
+  sourceList?: boolean
   /** Shared between runs to resume with the children an earlier run stored */
   database?: Awaited<ReturnType<typeof contractFactorySqliteStore>>
   resumeAt?: number
@@ -283,7 +286,11 @@ async function runPipe(portal: MockChainPortal, options: RunOptions) {
       ? undefined
       : { latest: { number: resumeAt, hash: `0x${resumeAt.toString(16).padStart(64, '0')}` }, finalized: null }
 
-  const client = options.unbuffered ? new PortalClient({ url: portal.url, maxIdleTimeMs: 1 }) : portal.url
+  const client = options.sourceList
+    ? createEvmFallbackClient([portal.url])
+    : options.unbuffered
+      ? new PortalClient({ url: portal.url, maxIdleTimeMs: 1 })
+      : portal.url
 
   await evmPortalStream({ id: 'test', portal: client, logger, outputs: decoder }).pipeTo(
     createTarget({
@@ -832,6 +839,24 @@ describe('Factory lookahead', () => {
       ])
     })
 
+    withPortal('scans the stored blocks that were not final when the store took them', async ({ portal }) => {
+      // A crash can leave the store ahead of the target, and a fork can then replace these blocks
+      const first = await runPipe(await portal({ ...options, finalized: 50 }), {
+        range: { from: 0, to: 100 },
+        lookahead: false,
+      })
+
+      const second = await portal(options)
+      const { rows } = await runPipe(second, {
+        range: { from: 0, to: 100 },
+        lookahead: { minBlocksPerFilter: 10 },
+        database: first.database,
+      })
+
+      expect(rows).toHaveLength(3)
+      expect(scans(second)[0]).toBe(51)
+    })
+
     withPortal('scans all blocks when a function reads the child address', async ({ portal }) => {
       const run = { range: { from: 0, to: 100 }, extractor: true }
       const first = await runPipe(await portal(options), { ...run, lookahead: false })
@@ -988,6 +1013,58 @@ describe('Factory lookahead', () => {
     expect(portal.requests.filter((r) => r.endpoint === 'finalized-stream').map((r) => r.query.fromBlock)).toEqual([
       0, 0,
     ])
+  })
+
+  withPortal('starts no scan for a plan that the pipe stopped to wait for', async ({ portal: openPortal }) => {
+    const portal = await openPortal({ blocks: [], finalized: 1_000, latest: 1_000 })
+    const factory = contractFactory({
+      address: FACTORY,
+      event: factoryAbi.PoolCreated,
+      childAddressField: 'pool',
+      database: await contractFactorySqliteStore({ path: ':memory:' }),
+    })
+    await factory.migrate()
+
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const read = vi.spyOn(factory, 'storedChildAddresses').mockImplementation(async () => {
+      await held
+
+      return []
+    })
+
+    const lookahead = new FactoryLookahead({
+      factory,
+      childRequests: (address) => [{ address, topic0: [SWAP_TOPIC] }],
+      maxAddresses: 100,
+      minBlocksPerFilter: 10,
+    })
+    const args = { from: 0, to: 500, portal: new PortalClient({ url: portal.url }), logger: captureLogger().logger }
+
+    const plan = lookahead.plan(args)
+    await vi.waitFor(() => expect(read).toHaveBeenCalled())
+    lookahead.stop()
+    release()
+
+    await expect(plan).resolves.not.toHaveProperty('to')
+    expect(portal.requests.filter((r) => r.endpoint === 'finalized-stream')).toEqual([])
+  })
+
+  withPortal('fetches by topic alone through a source list', async ({ portal: openPortal }) => {
+    const blocks = [mockBlock({ number: 5, transactions: [{ logs: [poolCreated(pool(1)), swap(pool(1))] }] })]
+    const portal = await openPortal({ blocks, finalized: 100, latest: 100 })
+
+    const { rows, messages } = await runPipe(portal, {
+      range: { from: 0, to: 100 },
+      lookahead: { minBlocksPerFilter: 1 },
+      sourceList: true,
+    })
+
+    expect(rows.map((r) => r.block)).toEqual([5])
+    expect(portal.requests.filter((r) => r.endpoint === 'finalized-stream')).toEqual([])
+    expect(messages.some((m) => m.includes('as a source list serves one stream at a time'))).toBe(true)
   })
 
   describe('gives the same events as topic-only queries on random chains', () => {

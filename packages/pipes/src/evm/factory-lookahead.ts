@@ -1,4 +1,5 @@
-import { abortableSleep } from '~/core/fallback/async.js'
+import { abortableSleep, safeReturn } from '~/core/fallback/async.js'
+import { FallbackClient } from '~/core/fallback/client.js'
 import { Logger } from '~/core/logger.js'
 import { PlanRequestArgs, PlannedRequest } from '~/core/query-builder.js'
 import { HttpError } from '~/http-client/index.js'
@@ -299,11 +300,10 @@ export class FactoryDiscovery {
         finalized: true,
         headPollIntervalMs: FINALIZED_HEAD_POLL_MS,
         maxWaitTimeMs: DISCOVERY_MAX_WAIT_MS,
+        request: { abort: this.#abort.signal },
       })
       [Symbol.asyncIterator]()
-    this.#closeScan = () => {
-      iterator.return?.().catch(() => {})
-    }
+    this.#closeScan = () => safeReturn(iterator)
 
     try {
       while (true) {
@@ -378,6 +378,8 @@ export class FactoryLookahead {
   #discovery?: FactoryDiscovery
   #previousSegment = 0
   #fullScan = false
+  // Changes on stop, so that a plan that outlived the pipe starts no scan
+  #generation = 0
 
   constructor({
     factory,
@@ -404,6 +406,13 @@ export class FactoryLookahead {
   plan = async ({ from, to, portal, logger, signal }: PlanRequestArgs): Promise<PlannedRequest<DataRequest>> => {
     if (this.#fullScan) return this.#fullScanRequest()
 
+    // The scan would be a second stream that the client refuses while the main stream runs
+    if (portal instanceof FallbackClient) {
+      return this.#switchToFullScan(logger, from, 'a source list serves one stream at a time')
+    }
+
+    const generation = this.#generation
+
     let finalizedHead: number | undefined
     try {
       finalizedHead = this.#discovery?.finalizedHead ?? (await readFinalizedHead(portal, signal))
@@ -421,6 +430,11 @@ export class FactoryLookahead {
     // A block above the finalized head can still change, and the store does not know about it.
     const storedTo = Math.min(await this.#factory.storedTo(from), Math.max(finalizedHead, from - 1))
     const stored = (await this.#factory.storedChildAddresses()).filter(isAddress)
+
+    // The pipe stopped while this plan waited, and nobody reads the answer
+    if (generation !== this.#generation || signal?.aborted) {
+      return this.#fullScanRequest()
+    }
 
     // An earlier pass stored every child of the rest of the range, so no scan is necessary
     const storeCoversRange = to !== undefined && storedTo >= to
@@ -522,6 +536,7 @@ export class FactoryLookahead {
   }
 
   stop() {
+    this.#generation++
     this.#stopDiscovery()
   }
 

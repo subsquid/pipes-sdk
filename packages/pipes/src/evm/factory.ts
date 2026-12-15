@@ -39,6 +39,11 @@ export type FactoryProgress = {
   factory: string
   from: number
   to: number
+  /**
+   * The last block that was final when the store took it. A fork cannot change the children up to here,
+   * but it can change the ones above it, also after a crash. Absent: the store does not know.
+   */
+  finalizedTo?: number
 }
 
 export interface FactoryPersistentAdapter<T extends InternalFactoryEvent<any>> {
@@ -332,9 +337,9 @@ export class Factory<T extends EventArgs> {
   }
 
   /**
-   * The last block up to which the store holds every child created from block `from` on. It is `from - 1`
-   * when the store does not record progress, when its blocks do not reach `from`, or when a function
-   * extracts the child address.
+   * The last block up to which the store holds every child created from block `from` on, and a fork cannot
+   * change them. It is `from - 1` when the store does not record final progress, when its blocks do not
+   * reach `from`, or when a function extracts the child address.
    *
    * @internal
    */
@@ -345,11 +350,11 @@ export class Factory<T extends EventArgs> {
     }
 
     const progress = await this.assertDb().progress?.(this.#key)
-    if (!progress || progress.from > from) {
+    if (!progress || progress.finalizedTo === undefined || progress.from > from) {
       return from - 1
     }
 
-    return Math.max(progress.to, from - 1)
+    return Math.max(Math.min(progress.to, progress.finalizedTo), from - 1)
   }
 
   private transform(event: InternalFactoryEvent<T>): FactoryEvent<DecodedAbiEvent<T>> {
@@ -487,13 +492,16 @@ export class Factory<T extends EventArgs> {
     return this.assertDb().all(this.#params)
   }
 
-  /** Stores the queued factory events. `processedTo` is the last block of the batch that the decoder processed. */
-  async persist(processedTo?: number) {
-    await this.assertDb().save(this.#batch, this.progressTo(processedTo))
+  /**
+   * Stores the queued factory events. `processedTo` is the last block of the batch that the decoder processed,
+   * and `finalizedHead` the finalized head of that batch.
+   */
+  async persist(processedTo?: number, finalizedHead?: number) {
+    await this.assertDb().save(this.#batch, this.progressTo(processedTo, finalizedHead))
     this.#batch = []
   }
 
-  private progressTo(processedTo: number | undefined): FactoryProgress | undefined {
+  private progressTo(processedTo: number | undefined, finalizedHead: number | undefined): FactoryProgress | undefined {
     if (processedTo === undefined || this.#from === undefined) {
       return undefined
     }
@@ -504,7 +512,10 @@ export class Factory<T extends EventArgs> {
       return undefined
     }
 
-    return { factory: this.#key, from: this.#from, to }
+    // The stream reads one chain from its start, so every block up to the finalized head is final
+    const finalizedTo = finalizedHead === undefined ? undefined : Math.min(to, finalizedHead)
+
+    return { factory: this.#key, from: this.#from, to, finalizedTo }
   }
 
   async rollback(cursor: BlockCursor) {

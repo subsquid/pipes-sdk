@@ -528,7 +528,7 @@ export function evmEventDecoder<T extends Events, C extends Contracts>({
 
         if (Factory.isFactory(contracts)) {
           const span = ctx.profiler.start('persist factory state')
-          await contracts.persist(ctx.stream.state.current.number)
+          await contracts.persist(ctx.stream.state.current.number, ctx.stream.head.finalized?.number)
           span.end()
         }
 

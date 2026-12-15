@@ -20,6 +20,8 @@ const VERSION = '1.0.0'
 const TRACKS_PROGRESS = 'tracks_progress'
 // The new blocks overlap or touch the stored blocks, so the two join into one range. A gap replaces them.
 const JOINS = 'excluded.from_block <= to_block + 1 AND excluded.to_block >= from_block - 1'
+// SQLite's MAX() is NULL when one value is NULL, and a save without a finalized head keeps the stored one.
+const MAX_FINALIZED = 'MAX(IFNULL(finalized_to, excluded.finalized_to), IFNULL(excluded.finalized_to, finalized_to))'
 
 class SqliteFactoryAdapter<T extends EventArgs> implements FactoryPersistentAdapter<InternalFactoryEvent<T>> {
   #db: SqliteSync
@@ -82,8 +84,13 @@ class SqliteFactoryAdapter<T extends EventArgs> implements FactoryPersistentAdap
       `)
       this.#db.exec(`CREATE INDEX IF NOT EXISTS factory_block_number_idx ON factory (block_number)`)
       this.#db.exec(
-        `CREATE TABLE IF NOT EXISTS factory_progress (factory TEXT, from_block INTEGER, to_block INTEGER, PRIMARY KEY (factory))`,
+        `CREATE TABLE IF NOT EXISTS factory_progress (factory TEXT, from_block INTEGER, to_block INTEGER, finalized_to INTEGER, PRIMARY KEY (factory))`,
       )
+
+      const columns = this.#db.all<{ name: string }>(`PRAGMA table_info(factory_progress)`)
+      if (!columns.some((column) => column.name === 'finalized_to')) {
+        this.#db.exec(`ALTER TABLE factory_progress ADD COLUMN finalized_to INTEGER`)
+      }
     })
   }
 
@@ -160,11 +167,12 @@ class SqliteFactoryAdapter<T extends EventArgs> implements FactoryPersistentAdap
     this.#transaction(() => {
       if (progress) {
         this.#db.exec(
-          `INSERT INTO factory_progress (factory, from_block, to_block) VALUES (?, ?, ?)
+          `INSERT INTO factory_progress (factory, from_block, to_block, finalized_to) VALUES (?, ?, ?, ?)
            ON CONFLICT (factory) DO UPDATE SET
              from_block = CASE WHEN ${JOINS} THEN MIN(from_block, excluded.from_block) ELSE excluded.from_block END,
-             to_block = CASE WHEN ${JOINS} THEN MAX(to_block, excluded.to_block) ELSE excluded.to_block END`,
-          [progress.factory, progress.from, progress.to],
+             to_block = CASE WHEN ${JOINS} THEN MAX(to_block, excluded.to_block) ELSE excluded.to_block END,
+             finalized_to = CASE WHEN ${JOINS} THEN ${MAX_FINALIZED} ELSE excluded.finalized_to END`,
+          [progress.factory, progress.from, progress.to, progress.finalizedTo ?? null],
         )
       }
 
@@ -190,17 +198,18 @@ class SqliteFactoryAdapter<T extends EventArgs> implements FactoryPersistentAdap
     this.#transaction(() => {
       this.#db.exec(`DELETE FROM factory WHERE block_number > ?`, [blockNumber])
       this.#db.exec(`UPDATE factory_progress SET to_block = ? WHERE to_block > ?`, [blockNumber, blockNumber])
+      this.#db.exec(`UPDATE factory_progress SET finalized_to = ? WHERE finalized_to > ?`, [blockNumber, blockNumber])
     })
     this.clearCache()
   }
 
-  async progress(factory: string): Promise<{ from: number; to: number } | null | undefined> {
-    const row = this.#db.get<{ from_block: number; to_block: number }>(
-      `SELECT from_block, to_block FROM factory_progress WHERE factory = ?`,
+  async progress(factory: string): Promise<Omit<FactoryProgress, 'factory'> | null | undefined> {
+    const row = this.#db.get<{ from_block: number; to_block: number; finalized_to: number | null }>(
+      `SELECT from_block, to_block, finalized_to FROM factory_progress WHERE factory = ?`,
       [factory],
     )
     if (row) {
-      return { from: row.from_block, to: row.to_block }
+      return { from: row.from_block, to: row.to_block, finalizedTo: row.finalized_to ?? undefined }
     }
 
     // A store of an earlier version has no progress, so a resumed pipe does not check it.
