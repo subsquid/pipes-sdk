@@ -5,6 +5,7 @@ import type { PortalCache } from '~/core/portal-source.js'
 import { type PlanRequestArgs, type RequestPlanner } from '~/core/query-builder.js'
 import { createTarget } from '~/core/target.js'
 import { evmPortalStream, evmQuery } from '~/evm/index.js'
+import { PortalClient } from '~/portal-client/client.js'
 import { readAll } from '~/testing/index.js'
 import { withPortal } from '~/testing/portal-fixture.js'
 
@@ -215,4 +216,51 @@ describe('Portal stream with request planners', () => {
       ])
     },
   )
+
+  withPortal('continues a segment that the source ended early from its last block', async ({ portal: openPortal }) => {
+    const portal = await openPortal({ blocks: [], latest: 9, blocksPerResponse: 2 })
+
+    // The first stream ends after its first response, as a source that has no more data for the range
+    const getStream = PortalClient.prototype.getStream
+    vi.spyOn(PortalClient.prototype, 'getStream').mockImplementationOnce(async function* (
+      this: PortalClient,
+      ...args: Parameters<PortalClient['getStream']>
+    ) {
+      for await (const batch of getStream.apply(this, args)) {
+        yield batch
+
+        return
+      }
+    } as PortalClient['getStream'])
+
+    const calls: PlanRequestArgs[] = []
+    const stream = evmPortalStream({
+      id: 'test',
+      portal: { url: portal.url, maxBytes: 1 },
+      outputs: blockNumbers({ from: 0, to: 9 }, stretches(5, calls)),
+    })
+
+    expect(await readAll(stream)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+    expect(calls.map(({ from }) => from)).toEqual([0, 2, 7])
+    expect(portal.requests.map(({ query }) => [query.fromBlock, query.parentBlockHash])).toContainEqual([2, hashOf(1)])
+  })
+
+  withPortal('counts the type, the bounds and the parent hash against the limit', async ({ portal: openPortal }) => {
+    const portal = await openPortal({ blocks: [], latest: 3 })
+
+    // Just under the limit with the fields alone
+    const fields = { block: { number: true, hash: true } }
+    const request = (length: number) => ({ logs: [{ topic0: [`0x${'a'.repeat(length)}`] }] })
+    const base = JSON.stringify({ ...request(0), fields }).length
+    const fallback = { logs: [{ topic0: ['0xbb'] }] }
+    const planner: RequestPlanner<any> = async () => ({ request: request(256 * 1024 - base - 10), fallback })
+
+    const outputs = evmQuery()
+      .addFields(fields)
+      .addPlannedRequest({ range: { from: 0, to: 3 }, planner })
+      .build()
+    await readAll(evmPortalStream({ id: 'test', portal: portal.url, outputs }))
+
+    expect(portal.requests.map(({ query }) => query['logs'])).toEqual([fallback.logs])
+  })
 })

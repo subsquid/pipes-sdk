@@ -551,7 +551,25 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
           // stops the clock without claiming the phase recovered.
           watchdog.abort()
         }
+        if (stop?.aborted) {
+          return
+        }
+
         const segmentEnd = segment.to
+
+        // A source can end a stream early. The next request of a planned range starts where it stopped,
+        // because a new plan from a later block would skip the blocks between them.
+        const reached = lastDelivered?.number ?? from - 1
+        if (planners?.length && segmentEnd !== undefined && reached < segmentEnd) {
+          if (!lastDelivered) {
+            throw new Error(`The source ended the stream for blocks ${from}-${segmentEnd} without a block`)
+          }
+
+          parentBlockHash = lastDelivered.hash
+          from = reached + 1
+          continue
+        }
+
         if (segmentEnd === undefined || segmentEnd === range.to) break
 
         // Adjacent segments border each other, so the next one is anchored to the last block of this
@@ -617,21 +635,39 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
       }
     }
 
-    return { request: this.mergeWithinLimit(request, planned), to }
+    return { request: this.mergeWithinLimit({ request, planned, from, to }), to }
   }
 
   /**
    * Each planner keeps its own answer under the body limit of the portal, but the answers together can
    * go over it. Then the largest answers change to their fallback requests until the query fits.
    */
-  private mergeWithinLimit(request: any, planned: PlannedRequest<any>[]): any {
+  private mergeWithinLimit({
+    request,
+    planned,
+    from,
+    to,
+  }: {
+    request: any
+    planned: PlannedRequest<any>[]
+    from: number
+    to?: number
+  }): any {
     const answers = planned.map((answer) => answer.request)
-    const fields = this.#queryBuilder.getFields()
+    const envelope = {
+      type: this.#queryBuilder.getType(),
+      fields: this.#queryBuilder.getFields(),
+      fromBlock: from,
+      toBlock: to,
+      // The client adds the hash of the block before each request that continues the stream
+      parentBlockHash: `0x${'0'.repeat(64)}`,
+    }
 
     while (true) {
       const merged = this.#queryBuilder.mergeDataRequests(request, ...answers)
 
-      const fits = JSON.stringify({ ...merged, fields }).length <= MAX_QUERY_BODY
+      const body = JSON.stringify({ ...merged, ...envelope })
+      const fits = new TextEncoder().encode(body).length <= MAX_QUERY_BODY
       const largest = fits ? -1 : largestWithFallback(answers, planned)
       if (largest === -1) {
         return merged
