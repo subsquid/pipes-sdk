@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { buildFuse8 } from './fuse8.js'
 import { buildFuse8Set, fuse8Contains } from './index.js'
@@ -32,6 +32,15 @@ function fuse8Bytes(values: string[]) {
 
   return buildFuse8(hi, lo)
 }
+
+// The browser has no `Buffer`
+const withoutBuffer = it.extend<{ noBuffer: void }>({
+  noBuffer: async ({}, use) => {
+    vi.stubGlobal('Buffer', undefined)
+    await use()
+    vi.unstubAllGlobals()
+  },
+})
 
 describe('fuse8', () => {
   it('hashes every length up to 128 as XXH3-64 does', () => {
@@ -67,6 +76,17 @@ describe('fuse8', () => {
 
     expect(passed / others.length).toBeGreaterThan(1 / 512)
     expect(passed / others.length).toBeLessThan(1 / 128)
+  })
+
+  const browserValues = addresses(1_000)
+  const nodeBase64 = Buffer.from(fuse8Bytes(browserValues)).toString('base64')
+
+  withoutBuffer('encodes and reads the set without Buffer', ({ noBuffer }) => {
+    void noBuffer
+    const set = buildFuse8Set(browserValues)
+
+    expect(set.fuse8).toBe(nodeBase64)
+    expect(browserValues.every((value) => fuse8Contains(set, value))).toBe(true)
   })
 
   it('uses every value as a canary when there are few', () => {

@@ -1,4 +1,4 @@
-import { fuse8Contains } from '~/internal/fuse8/index.js'
+import { fuse8Matcher } from '~/internal/fuse8/index.js'
 
 type EvmLog = { address: string; topics: string[]; transactionIndex: number }
 
@@ -87,6 +87,19 @@ function matches(values: string[] | undefined, value: string | null | undefined)
   return values.some((v) => v.toLowerCase() === value.toLowerCase())
 }
 
+// The query object lives for one request, and each block of it asks the same sets again
+const matchers = new WeakMap<ValueSet, (value: string) => boolean>()
+
+function setContains(set: ValueSet, value: string): boolean {
+  let matcher = matchers.get(set)
+  if (!matcher) {
+    matcher = fuse8Matcher(set)
+    matchers.set(set, matcher)
+  }
+
+  return matcher(value)
+}
+
 function matchesAddress(values: (string | SetReference)[] | undefined, address: string, sets: ValueSets): boolean {
   if (values === undefined) {
     return true
@@ -94,16 +107,16 @@ function matchesAddress(values: (string | SetReference)[] | undefined, address: 
 
   const text = address.toLowerCase()
 
-  return values.some((v) => (typeof v === 'string' ? v.toLowerCase() === text : fuse8Contains(sets[v.set]!, text)))
+  return values.some((v) => (typeof v === 'string' ? v.toLowerCase() === text : setContains(sets[v.set]!, text)))
 }
 
 function matchesLog(request: LogRequest, log: EvmLog, sets: ValueSets): boolean {
   return (
-    matchesAddress(request.address, log.address, sets) &&
     matches(request.topic0, log.topics[0]) &&
     matches(request.topic1, log.topics[1]) &&
     matches(request.topic2, log.topics[2]) &&
-    matches(request.topic3, log.topics[3])
+    matches(request.topic3, log.topics[3]) &&
+    matchesAddress(request.address, log.address, sets)
   )
 }
 
@@ -311,7 +324,7 @@ export function checkEvmSets(query: Record<string, unknown>): string | undefined
       return `InvalidSet: ${name} has no canaries`
     }
 
-    const holdsCanaries = set.canaries.every((canary) => fuse8Contains(set, canary.toLowerCase()))
+    const holdsCanaries = set.canaries.every((canary) => setContains(set, canary.toLowerCase()))
     if (!holdsCanaries) {
       return `SetCanaryMismatch: ${name}`
     }

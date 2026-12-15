@@ -32,7 +32,7 @@ export function buildFuse8Set(values: readonly string[], canaryCount = DEFAULT_C
   const bytes = buildFuse8(hi, lo)
 
   return {
-    fuse8: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).toString('base64'),
+    fuse8: toBase64(bytes),
     canaries: pickCanaries(values, canaryCount),
   }
 }
@@ -73,7 +73,7 @@ export function fuse8Contains(set: Pick<Fuse8Set, 'fuse8'>, value: string): bool
  * @internal
  */
 export function fuse8Matcher(set: Pick<Fuse8Set, 'fuse8'>): (value: string) => boolean {
-  const bytes = Buffer.from(set.fuse8, 'base64')
+  const bytes = fromBase64(set.fuse8)
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
 
   const seed = view.getBigUint64(0, true)
@@ -94,4 +94,25 @@ export function fuse8Matcher(set: Pick<Fuse8Set, 'fuse8'>): (value: string) => b
 
     return (f ^ F[Number(i0)]! ^ F[Number(i1)]! ^ F[Number(i2)]!) === 0
   }
+}
+
+// The browser entry exports the factory, so this code cannot use `Buffer`.
+function toBase64(bytes: Uint8Array): string {
+  let binary = ''
+  // `String.fromCharCode` takes its arguments on the stack, so it gets the bytes in chunks
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+  }
+
+  return btoa(binary)
+}
+
+function fromBase64(text: string): Uint8Array {
+  const binary = atob(text)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+
+  return bytes
 }
