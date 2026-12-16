@@ -1,12 +1,5 @@
 # Project: @subsquid/pipes SDK
 
-## Key conventions
-
-- Package manager: **pnpm** (v10)
-- Test runner: **vitest** (run from `packages/pipes/`)
-- Linter/formatter: **Biome**
-- Build: **tsup** via **turbo**
-
 ## Testing
 
 - Tests sit next to the source (`feature.ts` → `feature.test.ts`) and use `~/testing/`, never ad-hoc HTTP mocks: `mockPortal`, `readAll`, `testLogger`; `mockBlock`, `encodeEvent`, `resetMockBlockCounter` from `~/testing/evm/`; `stubPortal` from `~/testing/stub-portal.js` for the `Portal` interface
@@ -28,6 +21,17 @@ Before creating any PR, the agent MUST follow the `pr-quality-gate` skill:
 Group code into logical sections with blank lines between them.
 Prefer to add a blank line before return statements / breaks/ continues for readability
 
+### Comments
+
+Public API doc comments are required: every exported type, option, and metric that users read
+has a doc comment that says what it means, its unit, and its default.
+
+Write an inline comment, or a doc comment on internal code, only when it is really needed: when
+it states what the code cannot show, such as a non-obvious constraint, an invariant, or why the
+obvious approach is wrong.
+- Do not repeat what the next line, a name, or an error message already says.
+- If a better name or a named variable can carry the meaning, use it and drop the comment.
+- If you are not sure that an internal comment is needed, leave it out.
 
 ### Commits
 
