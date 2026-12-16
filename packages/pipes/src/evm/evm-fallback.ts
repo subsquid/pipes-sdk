@@ -1,3 +1,5 @@
+import { createRequire } from 'node:module'
+
 import { redactUrl } from '~/core/fallback/diagnostics.js'
 import {
   FallbackClient,
@@ -146,6 +148,7 @@ function createSource(spec: EvmSourceSpec, i: number, options?: EvmFallbackOptio
   if (spec.type === 'rpc') {
     const { type: _type, name = `rpc-${i}`, method, strideSize, strideConcurrency, finalized, ...connection } = spec
     const rpc = options ? listedRpcConnection(connection, options) : connection
+    assertRpcPeers(name)
 
     return {
       name,
@@ -206,6 +209,26 @@ export function translateMissingRpcPeer(e: unknown, sourceName = 'rpc'): unknown
   }
 
   return err
+}
+
+const requireHere = createRequire(typeof __filename !== 'undefined' ? __filename : import.meta.url)
+
+/**
+ * Throws the missing-peer error when the source list is built. On first use, the fallback would take
+ * it for a source fault and fail the source over again and again. Any other resolve failure is left
+ * to the lazy import.
+ */
+function assertRpcPeers(sourceName: string): void {
+  for (const peer of RPC_PEERS) {
+    try {
+      requireHere.resolve(peer)
+    } catch (e) {
+      const missing = translateMissingRpcPeer(e, sourceName)
+      if (missing !== e) {
+        throw missing
+      }
+    }
+  }
 }
 
 /**
