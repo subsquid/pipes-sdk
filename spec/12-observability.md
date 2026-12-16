@@ -37,8 +37,9 @@ Bands: 1–9 progress, 10–19 pressure & errors, 20–29 lifecycle, 30–39 ala
 - **OB-14 — Fork counter.** Increments exactly once per resolved fork (T-FORK);
   reason-coded fatal fork errors are distinguishable from resolved forks.
 - **OB-15 — Slowdown warning.** While the portal slows the streams of a client (IB-12), the
-  client logs a warning with the usage, the allowance, the slowed speed and the reset time:
-  when the slowdown starts, then at most once per hour. It logs the return to full speed once.
+  client logs a warning with a link to the portal app: when the slowdown starts, then at most
+  once per hour. It logs the return to full speed once. The lines carry no figures: those are
+  in the portal app, which changes without an SDK release.
 
 ## Lifecycle & stage timing
 

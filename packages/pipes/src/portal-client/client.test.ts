@@ -549,8 +549,8 @@ describe('PortalClient slowed by the portal', () => {
     expect((await batchShapes(client)).flat()).toEqual([0, 1, 2, 3])
     expect((await batchShapes(client)).flat()).toEqual([0, 1, 2, 3])
     expect(warn).toHaveBeenCalledExactlyOnceWith(
-      'data allowance used up (412 GB of 400 GB): the portal slows each historical stream to 0.5 MB/s ' +
-        'until 2027-01-08 00:00 UTC. See your options at https://portal.sqd.dev/app',
+      'data allowance used up: the portal slows down historical streams. ' +
+        'See your usage and options at https://portal.sqd.dev/app',
     )
   })
 })
