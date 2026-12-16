@@ -1,6 +1,8 @@
+import Module from 'node:module'
+
 import { EvmRpcDataSource, Rpc } from '@subsquid/evm-rpc'
 import { RpcClient } from '@subsquid/rpc-client'
-import { MockInstance, describe, expect, it, vi } from 'vitest'
+import { MockInstance, describe, expect, it, test, vi } from 'vitest'
 
 import { makeCapabilityProbe } from '~/core/fallback/capability.js'
 import { FallbackClient } from '~/core/index.js'
@@ -15,6 +17,25 @@ import {
   resolveEvmSource,
   translateMissingRpcPeer,
 } from './evm-fallback.js'
+
+const withoutPeer = test.extend<{ missingPeer: (peer: string) => void }>({
+  missingPeer: async ({}, use) => {
+    const missing = new Set<string>()
+    // `require.resolve` goes through it, also when another test file loaded the module under test.
+    const modules = Module as unknown as { _resolveFilename: (request: string, ...rest: unknown[]) => string }
+    const resolve = modules._resolveFilename
+    const spy = vi.spyOn(modules, '_resolveFilename').mockImplementation(function (this: unknown, request, ...rest) {
+      if (missing.has(request)) {
+        throw Object.assign(new Error(`Cannot find module '${request}'`), { code: 'MODULE_NOT_FOUND' })
+      }
+
+      return resolve.call(this, request, ...rest)
+    })
+
+    await use((peer) => missing.add(peer))
+    spy.mockRestore()
+  },
+})
 
 describe('public ./evm exports', () => {
   it('surfaces the fallback + facade through the evm barrel (reachable by consumers)', () => {
@@ -104,6 +125,17 @@ describe('createEvmFallbackClient — source specs', () => {
 
     const names = fb.metrics().sources.map((s) => s.name)
     expect(names).toEqual(['portal-0', 'rpc-1'])
+  })
+
+  withoutPeer('throws the missing-peer error when the list is built, not on first use', ({ missingPeer }) => {
+    missingPeer('@subsquid/rpc-client')
+
+    expect(() =>
+      createEvmFallbackClient([
+        'http://localhost:1/datasets/eth',
+        { type: 'rpc', name: 'standby', url: 'http://localhost:2' },
+      ]),
+    ).toThrow(/RPC fallback source "standby" requires the optional peer dependencies/)
   })
 
   it('redacts credentials in the lazy RPC source URL', async () => {

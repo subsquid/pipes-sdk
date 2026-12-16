@@ -204,7 +204,10 @@ client is used as given. A JSON-RPC source in a list also bounds each request
 timeout again; it retries other transport failures after the pauses of
 `P-FB-RPC-RETRY-SCHEDULE-MS`, the first long enough to outlast a rate limiter. Without a
 request timeout a stuck request never reaches the machinery, and each poll the machinery stops
-waiting for keeps a slot of the client's request capacity.
+waiting for keeps a slot of the client's request capacity. A JSON-RPC source needs optional
+peer packages: when one is missing, building the source list fails with an error that names
+them. Found at the first read instead, the missing package would look like a source fault and
+fail the source over again and again.
 
 **WP-71 — Pace check.** A head claim is unverified, so `lagging` alone keeps a source that
 claims the tip but does not deliver it. While the last delivered block stays more than
