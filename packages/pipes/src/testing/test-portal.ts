@@ -46,6 +46,8 @@ export type MockResponse =
         finalized?: { number: number; hash: string }
         latest?: { number: number }
       }
+      /** Headers to send in addition to those of `head`. */
+      headers?: Record<string, string>
       validateRequest?: ValidateRequest
     }
   | {
@@ -435,6 +437,7 @@ async function scriptedPortal(
 
         switch (mockResp.statusCode) {
           case 200:
+            res.setHeaders(new Map(Object.entries(mockResp.headers ?? {})))
             writeBlocks(res, mockResp.data, mockResp.head)
             break
 

@@ -77,6 +77,15 @@ mode, not merely the configured one. Overriding configured full mode emits one w
 already-finalized mode is quiet. A target without the capability keeps the configured
 mode. Decision: ADR-22.
 
+**IB-12 — Usage headers.** A portal that enforces a data allowance adds these to each stream
+response, 204 included: `x-sqd-usage-state` (`within` · `over` · `unmetered`),
+`x-sqd-usage-used-bytes`, `x-sqd-usage-limit-bytes`, `x-sqd-usage-floor-bytes-per-sec` (the
+speed of each slowed stream), and `x-sqd-usage-reset` and `x-sqd-usage-as-of` (RFC 3339). A
+header with no value is omitted. A stream is slowed only when the state is `over`, the floor
+is present, and `x-sqd-data-source` is `network`: a `real_time` response carries `over` too,
+at full speed. Replicas answer with usage of different ages, which `x-sqd-usage-as-of` orders.
+The headers never change what is read.
+
 ## Persisted state formats
 
 Cross-implementation contract: any conforming implementation MUST read and write these

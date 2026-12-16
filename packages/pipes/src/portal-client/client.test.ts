@@ -527,6 +527,34 @@ describe('PortalClient stalled response', () => {
   })
 })
 
+describe('PortalClient slowed by the portal', () => {
+  // A source opens a stream for each range and after each fork, and each response reports the usage.
+  withPortal('warns once for all the streams of a client', async ({ portal: open }) => {
+    const headers = {
+      'x-sqd-data-source': 'network',
+      'x-sqd-usage-state': 'over',
+      'x-sqd-usage-limit-bytes': '400000000000',
+      'x-sqd-usage-used-bytes': '412000000000',
+      'x-sqd-usage-reset': '2027-01-08T00:00:00Z',
+      'x-sqd-usage-floor-bytes-per-sec': '500000',
+      'x-sqd-usage-as-of': '2026-12-16T12:00:00Z',
+    }
+    const slowed = (...numbers: number[]) => ({ statusCode: 200 as const, data: numbers.map(block), headers })
+    const portal = await open([slowed(0, 1), slowed(2, 3), slowed(0, 1, 2, 3)])
+
+    const logger = defaultLogger({ level: 'silent' })
+    const warn = vi.spyOn(logger, 'warn')
+    const client = new PortalClient({ url: portal.url, http: { logger } })
+
+    expect((await batchShapes(client)).flat()).toEqual([0, 1, 2, 3])
+    expect((await batchShapes(client)).flat()).toEqual([0, 1, 2, 3])
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      'data allowance used up (412 GB of 400 GB): the portal slows each historical stream to 0.5 MB/s ' +
+        'until 2027-01-08 00:00 UTC. See your options at https://portal.sqd.dev/app',
+    )
+  })
+})
+
 describe('PortalClient bounded range above the finalized head', () => {
   // A finalized stream's blocks are final by definition, so delivering `toBlock` is the exit
   // condition — not the current finalized head. The hot stream has no counterpart contract: there
