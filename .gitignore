@@ -31,6 +31,8 @@ yarn-error.log*
 .DS_Store
 .yarn
 local/
+# Scratch scripts at a package root
+/packages/*/_*
 
 # SQLite files used for pipes
 **/*.sqlite
