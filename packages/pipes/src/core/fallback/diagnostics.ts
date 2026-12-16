@@ -108,8 +108,9 @@ export function classifyError(check: FailedCheck, err: unknown): SourceErrorInfo
   let code: number | undefined
 
   if (e?.name === 'HttpError' && typeof e?.response?.status === 'number') {
-    reason = 'http'
-    code = e.response.status
+    const status: number = e.response.status
+    code = status
+    reason = GATEWAY_TIMEOUT_STATUSES.has(status) ? 'timeout' : 'http'
   } else if (e?.name === 'HttpTimeoutError' || /timed out/i.test(message)) {
     reason = 'timeout'
   } else if (e?.name === 'RpcConnectionError') {
@@ -131,6 +132,28 @@ export function classifyError(check: FailedCheck, err: unknown): SourceErrorInfo
   // so scrub credentials from the whole detail before it reaches a log line.
   return { check, reason, code, endpoint, detail: redactText(detail) }
 }
+
+const REFUSAL_HTTP_STATUSES = new Set([401, 403, 429])
+/** JSON-RPC codes of a request the node refuses: over a limit, or a method it does not serve. */
+const REFUSAL_RPC_CODES = new Set([-32005, -32601])
+
+/**
+ * A data request the source refuses to serve: it is not authorised, it is rate-limited, or it does
+ * not serve the method. A source that keeps refusing needs its key, plan or node fixed.
+ */
+export function isRefusal(cause: SourceErrorInfo): boolean {
+  if (cause.code == null) {
+    return false
+  }
+
+  const httpRefusal = cause.reason === 'http' && REFUSAL_HTTP_STATUSES.has(cause.code)
+  const rpcRefusal = cause.reason === 'rpc' && REFUSAL_RPC_CODES.has(cause.code)
+
+  return httpRefusal || rpcRefusal
+}
+
+/** Statuses of a request or gateway timeout. */
+const GATEWAY_TIMEOUT_STATUSES = new Set([408, 504, 524])
 
 /** Statuses of a rate limit or of an overloaded or failing gateway. A gateway timeout is not one. */
 const TRANSIENT_HTTP_STATUSES = new Set([429, 502, 503, 520, 521, 522, 523, 529])

@@ -125,6 +125,11 @@ export function registerFallbackMetrics(metrics: Metrics, source: FallbackMetric
     "Active source's unproductive wait: accumulated time spent answering without delivering a block, excluding time the consumer holds the stream (ms)",
     (m) => m.staleness,
   )
+  perSource(
+    'source_refusals',
+    'Data requests each source refused in a row (HTTP 401, 403 or 429, JSON-RPC -32005 or -32601); a delivered batch sets it to 0',
+    (s) => s.refusals,
+  )
   perSource('source_served_height', 'Highest block each source delivered on the current stream', (s) => s.servedHeight)
   perSource(
     'source_claimed_height',

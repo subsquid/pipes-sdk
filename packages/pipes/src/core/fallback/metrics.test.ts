@@ -49,8 +49,9 @@ function snapshot(overrides: Partial<FallbackMetrics> = {}): FallbackMetrics {
         health: 'unhealthy',
         active: false,
         cause: { check: 'capability', reason: 'http', code: 400, detail: 'capability check failed: http 400, …' },
+        refusals: 4,
       },
-      { name: 'rpc', health: 'unknown', active: true, servedHeight: 93, claimedHeight: 96 },
+      { name: 'rpc', health: 'unknown', active: true, servedHeight: 93, claimedHeight: 96, refusals: 0 },
     ],
     pace: undefined,
     ...overrides,
@@ -101,6 +102,17 @@ describe('registerFallbackMetrics', () => {
     ])
     expect(m.calls('sqd_fallback_source_claimed_height')).toEqual([
       { labels: { id: 'my-pipe', source: 'rpc' }, value: 96 },
+    ])
+  })
+
+  it('exports the refusals of each source in a row', () => {
+    const m = mockMetrics()
+    registerFallbackMetrics(m.metrics, { metrics: () => snapshot() }, 'my-pipe')
+    m.scrape()
+
+    expect(m.calls('sqd_fallback_source_refusals')).toEqual([
+      { labels: { id: 'my-pipe', source: 'portal' }, value: 4 },
+      { labels: { id: 'my-pipe', source: 'rpc' }, value: 0 },
     ])
   })
 

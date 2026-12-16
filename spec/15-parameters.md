@@ -1,6 +1,6 @@
 # 15 — Parameter registry — MUTABLE
 
-Last updated: 2026-12-03. Observed = current reference-implementation value.
+Last updated: 2026-12-16. Observed = current reference-implementation value.
 Target = ratified contract value; ⚠ = proposed, pending ADR-14.
 
 ## Stream assembly & transport
@@ -37,12 +37,18 @@ Detection thresholds (16). All configurable per pipe; observed values are the de
 | P-FB-PROBE-INTERVAL-MS | minimum gap between capability probes of one standby (WP-65) | 5000 ms | same |
 | P-FB-PROBE-TIMEOUT-MS | capability probe time-box, retries included (WP-65) | 30000 ms | same |
 | P-FB-HEAD-TTL-MS | head-poll cache lifetime (WP-66) | 5000 ms | same |
-| P-FB-HEAD-TIMEOUT-MS | head-poll time-box, including the aggregate lookup (WP-66, FM-64) | 500 ms | same |
+| P-FB-HEAD-TIMEOUT-MS | standby head-poll time-box, including the aggregate lookup (WP-66, FM-64) | 500 ms | same |
+| P-FB-ACTIVE-HEAD-TIMEOUT-MS | time-box of a request for the active source's own head (WP-63, WP-66) | 60000 ms | same |
+| P-FB-FINALIZED-LAG-GRACE-MS | how long `lagging` must hold on a finalized read before it fails the source over (WP-63) | 60000 ms | same |
+| P-FB-SWITCH-UP-PROBATION-MS | how long a recovered more-preferred source stays healthy and able to continue the read before a switch-up to it (WP-60, LIV-61) | 180000 ms | same |
+| P-FB-PROBE-LOOKAHEAD | blocks past the pipe position that a capability probe reads (DEF-65, WP-65) | 16 blocks | same |
+| P-FB-PROBE-TIP-MARGIN | blocks below the probed source's head that a capability probe stays (DEF-65, WP-65) | 16 blocks | same |
 | P-FB-ALLDOWN-POLL-MS | gap between re-selections while every source is unhealthy (WP-60, LIV-64) | 1000 ms | same |
-| P-FB-SOURCE-RETRIES | transport retry budget for a source in a list, before the failure reaches the machinery (WP-70, ADR-25) | 3 attempts (portal), 2 (JSON-RPC) | same |
+| P-FB-SOURCE-RETRIES | transport retry budget for a source in a list, before the failure reaches the machinery (WP-70, ADR-25) | 5 attempts (portal), 2 (JSON-RPC) | same |
 | P-FB-RPC-REQUEST-TIMEOUT-MS | request timeout of a JSON-RPC source in a list (WP-70) | 30000 ms | same |
 | P-FB-RPC-RETRY-SCHEDULE-MS | pauses before the retries of a JSON-RPC source in a list (WP-70) | 1000, 3000 | same |
 | P-FB-PROBE-RETRY-MS | pauses before a probe slice is read again after a transient failure (WP-65); not configurable | 1000, 5000 | same |
+| P-FB-REFUSAL-WARN-AFTER | refused data requests in a row after which a source is reported (OB-69); not configurable | 3 | same |
 | P-FB-ALLDOWN-TIMEOUT-MS | how long an all-down gap is tolerated before the read fails (LIV-64) | unbounded | same |
 | P-FB-RPC-FORK-WINDOW | canonical blocks that a JSON-RPC source reads below a fork for the fork signal (ADR-25 §6); not configurable | 32 blocks | same |
 

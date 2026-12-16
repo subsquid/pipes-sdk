@@ -13,9 +13,9 @@ import {
 import { Logger, defaultLogger } from '../logger.js'
 import { cursorFromHeader } from '../portal-source.js'
 import { BlockCursor } from '../types.js'
-import { abortableSleep, delay, safeReturn, withTimeout } from './async.js'
+import { abortableSleep, delay, nextUnlessAborted, safeReturn, unlessAborted, withTimeout } from './async.js'
 import { Probe, makeCapabilityProbe } from './capability.js'
-import { SourceErrorInfo, capabilityFailure, classifyError, freshnessFailure } from './diagnostics.js'
+import { SourceErrorInfo, capabilityFailure, classifyError, freshnessFailure, isRefusal } from './diagnostics.js'
 import {
   AllSourcesDownError,
   FallbackDetectionOptions,
@@ -31,6 +31,7 @@ import { StarvationWindow, WindowJudgement, WindowPoint } from './starvation.js'
 import {
   DEFAULT_MAX_RECLAIM_BACKOFF_MS,
   DEFAULT_RECLAIM_BACKOFF_MS,
+  DEFAULT_SWITCH_UP_PROBATION_MS,
   FallbackCommand,
   FallbackEvent,
   FallbackStrategy,
@@ -46,7 +47,8 @@ export interface FallbackClientSource {
   client: BlockStreamClient
   /**
    * Custom capability probe for this source, replacing the generic one built from the stream's
-   * query. It should confirm the source can serve the configured data at `atCursor` and
+   * query. It should confirm the source can serve the configured data at `atCursor`, the blocks the
+   * pipe reads next (`detection.capabilityLookahead`), and
    * resolve not-`ok` (with a cause) when it cannot. `signal` ends with the stream or when its read
    * is aborted: the verdict then counts for nothing, so a probe should stop sending requests.
    * A cause with `check: 'liveness'` says the source could not answer: it counts against liveness,
@@ -88,10 +90,15 @@ export interface FallbackMetrics {
     cause?: SourceErrorInfo
     servedHeight?: number
     claimedHeight?: number
+    /** Data requests the source refused in a row: HTTP 401, 403 or 429, or JSON-RPC -32005 or -32601. */
+    refusals: number
   }[]
   /** The last judged pace window (WP-71); absent near the tip. */
   pace: PaceReport | undefined
 }
+
+/** Refusals in a row after which a source is reported in a warning. */
+const REFUSAL_WARN_AFTER = 3
 
 /** Blocks of ordinary ingestion jitter tolerated when `maxLagBlocks` is disabled (see `#isBehind`). */
 const DEFAULT_BEHIND_ALLOWANCE = 10
@@ -130,6 +137,13 @@ type Source = {
   /** The last head the source answered with: a failed poll replaces `head`, not this. */
   answeredHead: number | undefined
   served: number | undefined
+  /** Data requests refused in a row; a delivered batch ends the run (`isRefusal`). */
+  refusals: number
+  /**
+   * Since when switch-up has found the source a candidate able to continue the stream. It starts
+   * over when a boundary finds it unable, when it goes `unhealthy`, and when it becomes active.
+   */
+  probationSince: number | undefined
   /**
    * Head requests out, possibly for a poll that timed out: a timeout stops the wait, not the
    * request. A poll that finds one out sends none and records nothing. A count, not a flag: the
@@ -174,8 +188,8 @@ type StreamRun = {
    */
   allDownSince: number | undefined
   /**
-   * Sources failed while driven since the last batch. Selection passes over them until every other
-   * source was tried: a failure slower than `cooldownMs`, such as a timeout, lets the first one cool
+   * Sources failed while driven since the last batch, and the sources a switch-up passed over.
+   * Selection passes over them until every other source was tried: a failure slower than `cooldownMs`, such as a timeout, lets the first one cool
    * down while the next one fails, and selection would go back and forth between the two.
    */
   exhausted: Set<Source>
@@ -186,7 +200,11 @@ type StreamRun = {
   starvation: Starvation | undefined
   /** A window on this read found the active source fast enough. */
   paceShown: boolean
+  /** When the active source started to lag on a finalized stream (`finalizedLagGraceMs`). */
+  lagSince: number | undefined
   pace: PaceReport | undefined
+  /** The client's commitment epoch when the stream started (`#countsFor`). */
+  epoch: number
 }
 
 /** A standby head and when it was requested. */
@@ -217,8 +235,8 @@ type HeadRole = 'standby' | 'active'
 /** How a read of one source ended while the stream goes on. */
 type Handoff = { type: 'fail'; cause: SourceErrorInfo } | { type: 'use'; source: Source }
 
-/** The stall-aware fetch: a batch, a source error, or a failover decided mid-request. */
-type Fetched = IteratorResult<StreamData<any>> | { error: unknown } | { failover: SourceErrorInfo }
+/** The stall-aware fetch: a batch, a source error, a failover decided mid-request, or the stream ended. */
+type Fetched = IteratorResult<StreamData<any>> | { error: unknown } | { failover: SourceErrorInfo } | { released: true }
 
 function idleRun(probe?: Probe): SourceRun {
   return { probe, probing: false }
@@ -237,6 +255,7 @@ export class FallbackClient implements BlockStreamClient {
   readonly #detection: ResolvedFallbackDetection
   readonly #strategy: FallbackStrategy
   readonly #reclaims: boolean
+  readonly #switchUpProbationMs: number
   readonly #logger: Logger
   readonly finalized: boolean
 
@@ -248,6 +267,10 @@ export class FallbackClient implements BlockStreamClient {
   #boundaries = 0
   /** The stream in flight. Every method below `getStream` runs inside one. */
   #current: StreamRun | undefined
+  /** The forced commitment of the latest stream. It stays after the stream ends. */
+  #commitment: boolean | undefined
+  /** Goes up each time a stream starts at another commitment than the stream before it. */
+  #epoch = 0
 
   constructor(options: FallbackClientOptions) {
     if (options.sources.length === 0) {
@@ -260,6 +283,7 @@ export class FallbackClient implements BlockStreamClient {
     this.#detection = resolveFallbackDetection(options.detection)
     this.#strategy = fallbackStrategy(options.strategy)
     this.#reclaims = (options.strategy?.preferPrimary ?? 'eager') === 'eager'
+    this.#switchUpProbationMs = options.strategy?.switchUpProbationMs ?? DEFAULT_SWITCH_UP_PROBATION_MS
     this.#logger = options.logger ?? defaultLogger({ id: 'fallback' })
 
     const reclaimBackoffMs = options.strategy?.reclaimBackoffMs ?? DEFAULT_RECLAIM_BACKOFF_MS
@@ -275,6 +299,8 @@ export class FallbackClient implements BlockStreamClient {
       head: undefined,
       answeredHead: undefined,
       served: undefined,
+      refusals: 0,
+      probationSince: undefined,
       headsInFlight: 0,
       leftUnproductive: false,
       nextProbeAt: 0,
@@ -361,8 +387,37 @@ export class FallbackClient implements BlockStreamClient {
     throw lastError
   }
 
+  /**
+   * `return()` and `throw()` end the stream at once, also while it waits for a source that does not
+   * answer: they abort the stream's waits first, and a generator's own `return()` would wait for
+   * the step in progress.
+   */
   getStream<Q extends Query>(query: Q, options?: PortalBlockStreamOptions): PortalBlockStream<GetBlock<Q>> {
-    return this.#run(query, options)
+    const release = new AbortController()
+    const consumerAbort = options?.request?.abort
+    const abort = consumerAbort ? AbortSignal.any([consumerAbort, release.signal]) : release.signal
+    const inner = this.#run(query, { ...options, request: { ...options?.request, abort } })
+
+    const stream: AsyncIterableIterator<StreamData<GetBlock<Q>>> = {
+      next: () => inner.next(),
+      return: async (value?: any) => {
+        release.abort()
+        await inner.return(value)
+
+        return { done: true, value }
+      },
+      throw: async (error?: unknown) => {
+        release.abort()
+        await inner.return(undefined)
+
+        throw error
+      },
+      [Symbol.asyncIterator]() {
+        return this
+      },
+    }
+
+    return stream
   }
 
   /** The supervisor: switches sources internally; only `ForkException` (and completion) escape. */
@@ -408,6 +463,11 @@ export class FallbackClient implements BlockStreamClient {
       }
     }
 
+    if (finalized !== this.#commitment) {
+      this.#commitment = finalized
+      this.#epoch++
+    }
+
     const fromBlock = query.fromBlock ?? 0
     const ended = new AbortController()
     const abort = options?.request?.abort
@@ -426,7 +486,9 @@ export class FallbackClient implements BlockStreamClient {
       stopped: abort ? AbortSignal.any([ended.signal, abort]) : ended.signal,
       starvation: undefined,
       paceShown: false,
+      lagSince: undefined,
       pace: undefined,
+      epoch: this.#epoch,
     }
   }
 
@@ -441,7 +503,7 @@ export class FallbackClient implements BlockStreamClient {
       }
 
       const active = forced ?? (await this.#selectSource(abort))
-      if (active === undefined) {
+      if (active === undefined || this.#current!.stopped.aborted) {
         return
       }
 
@@ -454,16 +516,23 @@ export class FallbackClient implements BlockStreamClient {
       } finally {
         active.reclaim.paused(this.#detection.clock())
       }
-      if (handoff === undefined) {
+      // The return from `yield*` takes microtasks: the stream can end after the handoff was decided.
+      if (handoff === undefined || this.#current!.stopped.aborted) {
         return
       }
 
       if (handoff.type === 'use') {
         forced = handoff.source
+        // Passed over for the target: if the target fails at once, the round goes back to the
+        // source it left, not to one of these.
+        for (const passedOver of this.#sources.slice(0, forced.index)) {
+          this.#current!.exhausted.add(passedOver)
+        }
         continue
       }
 
       this.#current!.exhausted.add(active)
+      this.#countRefusal(active, handoff.cause)
       this.#failSource(active, handoff.cause)
     }
   }
@@ -494,6 +563,10 @@ export class FallbackClient implements BlockStreamClient {
         const asked = this.#detection.clock()
         const next = await this.#nextWithStallTicks(iterator, active)
         const waitedMs = this.#detection.clock() - asked
+        // A result that settled just before the stream ended changes nothing either.
+        if ('released' in next || run.stopped.aborted) {
+          return undefined
+        }
         if ('error' in next) {
           return this.#asFault(next.error, abort)
         }
@@ -509,6 +582,7 @@ export class FallbackClient implements BlockStreamClient {
         // The standby probe never runs for the active source, so without this a cold-start primary
         // would never leave `unknown`.
         active.health.onServed()
+        active.refusals = 0
         run.allDownSince = undefined
 
         if (batch.blocks.length > 0) {
@@ -530,6 +604,12 @@ export class FallbackClient implements BlockStreamClient {
 
         const timing: BatchTiming = { empty: batch.blocks.length === 0, waitedMs, consumerMs }
         const boundary = await this.#observeBoundary(active, timing)
+        // An ended stream changes nothing that the next stream shares.
+        if (run.stopped.aborted) {
+          return undefined
+        }
+
+        this.#recordProbation(active)
         const command = this.#decide(boundary.event)
         if (command.action === 'use' && command.index !== active.index) {
           return { type: 'use', source: this.#sources[command.index] }
@@ -543,6 +623,27 @@ export class FallbackClient implements BlockStreamClient {
       }
     } finally {
       safeReturn(iterator)
+    }
+  }
+
+  /** Each switch-up candidate notes whether it can continue the stream, from the heads just polled. */
+  #recordProbation(active: Source): void {
+    if (!this.#reclaims) {
+      return
+    }
+
+    const now = this.#detection.clock()
+    for (const s of this.#sources.slice(0, active.index)) {
+      const candidate = s.health.state === 'healthy' && !s.reclaim.keptAway(now)
+      if (!candidate) {
+        continue
+      }
+
+      if (this.#isBehind(s)) {
+        s.probationSince = undefined
+      } else {
+        s.probationSince ??= now
+      }
     }
   }
 
@@ -627,6 +728,8 @@ export class FallbackClient implements BlockStreamClient {
       exhausted: exhausted?.has(s) ?? false,
       keptAway: s.reclaim.keptAway(now),
       supplyRate: s.reclaim.supplyRate,
+      lastDriven: s === this.#lastActive,
+      probationServed: s.probationSince != null && now - s.probationSince >= this.#switchUpProbationMs,
     }))
   }
 
@@ -695,7 +798,8 @@ export class FallbackClient implements BlockStreamClient {
     const input: BoundaryInput = { ...claimInput, others: this.#bestEligible(heads) }
     run.reference = { head: input.others, cursor: run.cursor?.number }
     const lagging = isLagging({ ...input, activeClaim: claim.value })
-    if (lagging) {
+    const claimUnknown = needsActiveClaim(input) && claim.value == null
+    if (this.#lagOutlastsGrace(lagging, claimUnknown)) {
       return { event: { type: 'batch', lagging: true, stale } }
     }
 
@@ -705,6 +809,33 @@ export class FallbackClient implements BlockStreamClient {
     const tooSlow = slow ? { supplyRate: slow.judgement.pace.rates.source } : undefined
 
     return { event: { type: 'batch', lagging: false, stale, tooSlow }, slow }
+  }
+
+  /**
+   * On a finalized stream the lag must hold for `finalizedLagGraceMs`: finality moves in steps, and
+   * one source can report a step before the others. A boundary that does not know the active head
+   * keeps the timer; any other boundary without lag stops it.
+   */
+  #lagOutlastsGrace(lagging: boolean, claimUnknown: boolean): boolean {
+    const run = this.#current!
+    const graceMs = this.#detection.finalizedLagGraceMs
+    const finalizedStream = run.finalized === true || this.finalized
+    if (!finalizedStream || graceMs <= 0) {
+      return lagging
+    }
+
+    if (!lagging) {
+      if (!claimUnknown) {
+        run.lagSince = undefined
+      }
+
+      return false
+    }
+
+    const now = this.#detection.clock()
+    run.lagSince ??= now
+
+    return now - run.lagSince >= graceMs
   }
 
   #frontier(): number {
@@ -761,7 +892,7 @@ export class FallbackClient implements BlockStreamClient {
     const run = this.#current!
     const { maxLag } = input
     const maxWaitMs = this.#detection.paceWindowMs
-    if (maxWaitMs == null) {
+    if (maxWaitMs == null || run.stopped.aborted) {
       return undefined
     }
 
@@ -1076,11 +1207,20 @@ export class FallbackClient implements BlockStreamClient {
     return known
   }
 
-  /** A head poll, time-boxed by `headPollTimeoutMs` so a hung standby cannot stall the active source (FM-64). */
-  #headWithTimeout<T>(p: Promise<T>): Promise<T> {
-    const timeoutMs = this.#detection.headPollTimeoutMs
+  /**
+   * A head request, time-boxed so that a hung source cannot stall the active one (FM-64): a standby
+   * by `headPollTimeoutMs`, the active source by `activeHeadTimeoutMs`. The active source's head
+   * request waits behind its own data requests, so the short limit would fail a busy, healthy source.
+   */
+  /** `detached` is the signal of the stream that owns the request, if any. */
+  #headWithTimeout<T>(p: Promise<T>, role: HeadRole = 'standby', detached?: AbortSignal): Promise<T> {
+    const timeoutMs = role === 'active' ? this.#detection.activeHeadTimeoutMs : this.#detection.headPollTimeoutMs
 
-    return withTimeout(p, timeoutMs, () => new Error(`head poll timed out after ${timeoutMs}ms`))
+    return withTimeout(p, {
+      ms: timeoutMs,
+      error: () => new Error(`head poll timed out after ${timeoutMs}ms`),
+      detached,
+    })
   }
 
   /**
@@ -1119,43 +1259,70 @@ export class FallbackClient implements BlockStreamClient {
       return since == null ? cached?.value : undefined
     }
 
+    // An ended stream sends no new request.
+    if (run.stopped.aborted) {
+      return undefined
+    }
+
     // Each source at its own commitment unless the stream forces one (WP-66).
     const headOptions = run.finalized != null ? { finalized: run.finalized } : undefined
     const request = this.#requestHead(source, headOptions)
+    const sample = (value: number | undefined): HeadSample => ({
+      value,
+      at: now,
+      askedIn,
+      cursorAt,
+      finalized: run.finalized,
+    })
 
-    try {
-      const value = await this.#headWithTimeout(request)
-      // A background request can outlive its stream.
-      if (this.#current !== run) {
-        return value
-      }
-
-      source.head = { value, at: now, askedIn, cursorAt, finalized: run.finalized }
-      if (value != null) {
-        source.answeredHead = value
-      }
-      if (role === 'standby') {
-        if (value != null) {
-          source.health.onLivenessPass()
+    // Recorded to the end, also after the stream ends: what a request sent finds out about the
+    // source still counts. The stream itself stops its wait at once.
+    const settled = (async () => {
+      try {
+        const value = await this.#headWithTimeout(request, role, run.stopped)
+        if (!this.#countsFor(run)) {
+          return value
         }
-        this.#maybeProbeCapability(source)
-      }
 
-      return value
-    } catch (e) {
-      if (this.#current !== run) {
+        source.head = sample(value)
+        if (value != null) {
+          source.answeredHead = value
+        }
+        if (role === 'standby') {
+          if (value != null) {
+            source.health.onLivenessPass()
+          }
+          if (this.#current === run) {
+            this.#maybeProbeCapability(source)
+          }
+        }
+
+        return value
+      } catch (e) {
+        if (!this.#countsFor(run)) {
+          return undefined
+        }
+
+        const failed = sample(undefined)
+        source.head = failed
+        this.#recordLateHead(source, request, failed)
+        if (role === 'standby') {
+          this.#failSource(source, classifyError('liveness', e))
+        }
+
         return undefined
       }
+    })()
 
-      const failed: HeadSample = { value: undefined, at: now, askedIn, cursorAt, finalized: run.finalized }
-      source.head = failed
-      this.#recordLateHead(source, request, failed)
-      if (role === 'standby') {
-        this.#failSource(source, classifyError('liveness', e))
-      }
+    return unlessAborted(settled, run.stopped)
+  }
 
-      return undefined
-    }
+  /**
+   * A head requested by `run` counts for the source until a stream at another commitment starts,
+   * also when a later stream goes back to the commitment of `run` (WP-66).
+   */
+  #countsFor(run: StreamRun): boolean {
+    return this.#epoch === run.epoch
   }
 
   /** The cheaper number-only poll when the client has it (WP-66). */
@@ -1217,7 +1384,8 @@ export class FallbackClient implements BlockStreamClient {
     const run = this.#current!
     const sourceRun = source.run
     const probe = sourceRun.probe
-    if (!probe || source.health.capabilityConfirmed || sourceRun.probing || run.stopped.aborted) {
+    const claim = source.head?.value
+    if (!probe || claim == null || source.health.capabilityConfirmed || sourceRun.probing || run.stopped.aborted) {
       return
     }
 
@@ -1228,17 +1396,28 @@ export class FallbackClient implements BlockStreamClient {
 
     source.nextProbeAt = now + this.#detection.capabilityProbeIntervalMs
     sourceRun.probing = true
-    void this.#probeCapability(source, probe, run)
+    void this.#probeCapability(source, probe, this.#probeHeight(claim))
   }
 
-  async #probeCapability(source: Source, probe: Probe, run: StreamRun): Promise<void> {
+  /**
+   * The blocks the pipe reads next, but far enough below the source's head that the probe does not
+   * wait for a block that is not there yet.
+   */
+  #probeHeight(claim: number): number {
+    const ahead = this.#frontier() + this.#detection.capabilityLookahead
+    const belowTip = claim - this.#detection.capabilityTipMargin
+
+    return Math.max(0, Math.min(ahead, belowTip))
+  }
+
+  async #probeCapability(source: Source, probe: Probe, height: number): Promise<void> {
     // Read before the first await: a later stream replaces both.
+    const run = this.#current!
     const sourceRun = source.run
-    const cursor = run.cursor
 
     let cause: SourceErrorInfo | undefined
     try {
-      const result = await probe(cursor, run.stopped)
+      const result = await probe({ number: height }, run.stopped)
       if (!result.ok) {
         cause = result.cause ?? capabilityFailure('probe reported not-capable')
       }
@@ -1259,6 +1438,7 @@ export class FallbackClient implements BlockStreamClient {
       return
     }
 
+    this.#countRefusal(source, cause)
     if (cause.check === 'liveness') {
       // A source that could not answer says nothing about what it can serve: ask it again later.
       const pauseMs = Math.max(this.#detection.cooldownMs, this.#detection.capabilityProbeIntervalMs)
@@ -1270,11 +1450,14 @@ export class FallbackClient implements BlockStreamClient {
 
   /** `iterator.next()` under the stall clock. A source error comes back as a value, never a throw. */
   async #nextWithStallTicks(iterator: AsyncIterator<StreamData<any>>, active: Source): Promise<Fetched> {
-    if (this.#detection.maxStalenessMs == null) {
-      return iterator.next().catch((error: unknown) => ({ error }))
-    }
-
     const run = this.#current!
+    const released = { released: true } as const
+
+    if (this.#detection.maxStalenessMs == null) {
+      const next = await nextUnlessAborted(iterator, run.stopped).catch((error: unknown) => ({ error }))
+
+      return next ?? released
+    }
 
     // The clock runs only while the request is out, so the consumer's time between yields is
     // never counted against the source.
@@ -1288,8 +1471,14 @@ export class FallbackClient implements BlockStreamClient {
     try {
       while (true) {
         const tick = delay(this.#detection.freshnessTickMs)
-        const r = await Promise.race([settled, tick.promise.then(() => ({ type: 'tick' as const }))])
+        const r = await unlessAborted(
+          Promise.race([settled, tick.promise.then(() => ({ type: 'tick' as const }))]),
+          run.stopped,
+        )
         tick.cancel()
+        if (r === undefined) {
+          return released
+        }
 
         if (r.type === 'next') {
           // An empty batch is an answer, not progress: the wait stays on the clock, so a source
@@ -1309,6 +1498,9 @@ export class FallbackClient implements BlockStreamClient {
         if (stale) {
           await this.#standbyHeads(active)
         }
+        if (run.stopped.aborted) {
+          return released
+        }
 
         const command = this.#decide({ type: 'stall', stale })
         if (command.action === 'failover') {
@@ -1317,6 +1509,21 @@ export class FallbackClient implements BlockStreamClient {
       }
     } finally {
       run.requestSince = undefined
+    }
+  }
+
+  /** Only a failed data request counts: a head request is not what the stream needs. */
+  #countRefusal(source: Source, cause: SourceErrorInfo): void {
+    if (!isRefusal(cause)) {
+      return
+    }
+
+    source.refusals++
+    if (source.refusals === REFUSAL_WARN_AFTER) {
+      this.#logger.warn(
+        { source: source.name, check: cause.check, reason: cause.reason, code: cause.code },
+        `fallback source "${source.name}" refused ${REFUSAL_WARN_AFTER} data requests in a row: ${cause.detail}`,
+      )
     }
   }
 
@@ -1341,6 +1548,11 @@ export class FallbackClient implements BlockStreamClient {
         break
     }
 
+    // Not `=== 'unhealthy'`: a zero cooldown ends at once, and the source reads as `unknown`.
+    if (source.health.state !== 'healthy') {
+      source.probationSince = undefined
+    }
+
     if (before !== 'unhealthy' && source.health.state === 'unhealthy') {
       this.#logger.warn(
         { source: source.name, check: cause.check, reason: cause.reason, code: cause.code },
@@ -1357,6 +1569,7 @@ export class FallbackClient implements BlockStreamClient {
     }
 
     source.reclaim.driven(this.#detection.clock())
+    source.probationSince = undefined
 
     this.#lastActive = source
     this.#active = source
@@ -1369,6 +1582,7 @@ export class FallbackClient implements BlockStreamClient {
     run.reference = undefined
     run.starvation = undefined
     run.paceShown = false
+    run.lagSince = undefined
     source.leftUnproductive = false
   }
 
@@ -1404,6 +1618,7 @@ export class FallbackClient implements BlockStreamClient {
         cause: s.health.cause,
         servedHeight: s.served,
         claimedHeight: s.head?.value,
+        refusals: s.refusals,
       })),
       pace: active ? this.#current?.pace : undefined,
     }

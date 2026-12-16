@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 
 import { HttpError } from '~/http-client/index.js'
 
-import { capabilityFailure, classifyError, isTransientError, redactText, redactUrl } from './diagnostics.js'
+import { capabilityFailure, classifyError, isRefusal, isTransientError, redactText, redactUrl } from './diagnostics.js'
 
 function rpcHttpError(status: number, body: unknown = ''): RpcHttpError {
   const headers = new Headers() as unknown as ConstructorParameters<typeof HttpResponse>[3]
@@ -199,6 +199,16 @@ describe('classifyError', () => {
     expect(info.detail).toContain('callTracer')
   })
 
+  it.each([
+    { status: 408, reason: 'timeout' },
+    { status: 504, reason: 'timeout' },
+    { status: 524, reason: 'timeout' },
+    { status: 502, reason: 'http' },
+  ])('classifies an HttpError of status $status as $reason, with the status as the code', ({ status, reason }) => {
+    const err = Object.assign(new Error(`Got ${status}`), { name: 'HttpError', response: { status } })
+    expect(classifyError('stream', err)).toMatchObject({ reason, code: status })
+  })
+
   it('classifies transport timeouts and connection errors', () => {
     expect(classifyError('liveness', Object.assign(new Error('x'), { name: 'HttpTimeoutError' })).reason).toBe(
       'timeout',
@@ -213,6 +223,23 @@ describe('classifyError', () => {
     expect(info.reason).toBe('unknown')
     expect(info.code).toBeUndefined()
     expect(info.detail).toContain('something odd')
+  })
+})
+
+describe('isRefusal', () => {
+  it.each([
+    { reason: 'http', code: 401, refusal: true },
+    { reason: 'http', code: 403, refusal: true },
+    { reason: 'http', code: 429, refusal: true },
+    { reason: 'http', code: 400, refusal: false },
+    { reason: 'http', code: 503, refusal: false },
+    { reason: 'rpc', code: -32005, refusal: true },
+    { reason: 'rpc', code: -32601, refusal: true },
+    { reason: 'rpc', code: -32000, refusal: false },
+    { reason: 'timeout', code: 504, refusal: false },
+    { reason: 'http', code: undefined, refusal: false },
+  ] as const)('is $refusal for $reason $code', ({ reason, code, refusal }) => {
+    expect(isRefusal({ check: 'stream', reason, code, detail: '' })).toBe(refusal)
   })
 })
 

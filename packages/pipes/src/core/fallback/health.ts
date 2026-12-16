@@ -88,6 +88,27 @@ export interface FallbackDetectionOptions {
    * own request timeout.
    */
   headPollTimeoutMs?: number | null
+  /**
+   * Time-box of a request for the active source's own head, which the lag check needs. A failure of
+   * it is not a liveness failure. Default 60s; `null` waits as long as the source takes.
+   */
+  activeHeadTimeoutMs?: number | null
+  /**
+   * On a finalized stream, how long the active source must stay `lagging` before it fails over.
+   * Finality moves in steps, and one source can report a step before the others. Default 60s; `0`
+   * fails over at the first boundary.
+   */
+  finalizedLagGraceMs?: number
+  /**
+   * How far past the pipe's position a capability probe reads, in blocks: the probe checks the
+   * blocks the pipe reads next. Default 16.
+   */
+  capabilityLookahead?: number
+  /**
+   * How far below the probed source's head a capability probe stays, in blocks, so that the probe
+   * never waits for a block that is not there yet. Default 16.
+   */
+  capabilityTipMargin?: number
   /** Injectable clock (ms) for deterministic tests. Defaults to `Date.now`. */
   clock?: () => number
 }
@@ -109,6 +130,10 @@ const DEFAULTS: ResolvedFallbackDetection = {
   freshnessTickMs: 1000,
   headTtlMs: 5000,
   headPollTimeoutMs: 500,
+  activeHeadTimeoutMs: 60_000,
+  finalizedLagGraceMs: 60_000,
+  capabilityLookahead: 16,
+  capabilityTipMargin: 16,
   clock: () => Date.now(),
 }
 
@@ -138,6 +163,10 @@ export function resolveFallbackDetection(p?: FallbackDetectionOptions): Resolved
     freshnessTickMs: p?.freshnessTickMs ?? DEFAULTS.freshnessTickMs,
     headTtlMs: p?.headTtlMs ?? DEFAULTS.headTtlMs,
     headPollTimeoutMs: orDefault(p?.headPollTimeoutMs, DEFAULTS.headPollTimeoutMs),
+    activeHeadTimeoutMs: orDefault(p?.activeHeadTimeoutMs, DEFAULTS.activeHeadTimeoutMs),
+    finalizedLagGraceMs: p?.finalizedLagGraceMs ?? DEFAULTS.finalizedLagGraceMs,
+    capabilityLookahead: p?.capabilityLookahead ?? DEFAULTS.capabilityLookahead,
+    capabilityTipMargin: p?.capabilityTipMargin ?? DEFAULTS.capabilityTipMargin,
     clock: p?.clock ?? DEFAULTS.clock,
   }
 }

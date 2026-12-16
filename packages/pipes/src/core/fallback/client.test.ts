@@ -62,15 +62,28 @@ function fallback(
 ): FallbackClient {
   // Probes default off in these tests — the generic probe issues real `getStream` slices, which
   // would pollute the mocks' read records. Probe behavior is exercised via per-source overrides.
-  return new FallbackClient({ sources, detection: { capabilityProbe: false, ...detection }, logger: silent, ...extra })
+  // Probation is off too: the reclaim tests do not wait for it. The probation tests set it.
+  return new FallbackClient({
+    sources,
+    detection: { capabilityProbe: false, ...detection },
+    logger: silent,
+    ...extra,
+    strategy: { switchUpProbationMs: 0, ...extra?.strategy },
+  })
 }
 
 /** The active source when each batch arrived, by client: the client reports none once the stream ends. */
 const activeAtBatch = new WeakMap<FallbackClient, number | undefined>()
 
-async function collect(fb: FallbackClient, query: any = QUERY, abort?: AbortSignal): Promise<number[]> {
+async function collect(
+  fb: FallbackClient,
+  query: any = QUERY,
+  options?: { abort?: AbortSignal; finalized?: boolean },
+): Promise<number[]> {
   const out: number[] = []
-  for await (const b of fb.getStream(query, abort ? { request: { abort } } : undefined)) {
+  const abort = options?.abort
+  const streamOptions = options ? { finalized: options.finalized, request: abort ? { abort } : undefined } : undefined
+  for await (const b of fb.getStream(query, streamOptions)) {
     out.push(...b.blocks.map((x: any) => x.header.number))
     activeAtBatch.set(fb, fb.metrics().activeIndex)
   }
@@ -214,13 +227,17 @@ describe('FallbackClient — supervisor', () => {
     let s0reads = 0
     let probes = 0
     const s0 = {
-      ...source('s0', async function* () {
-        s0reads++
-        if (s0reads === 1) {
-          throw new Error('s0 down') // initial failure → fail over to s1
-        }
-        yield batch(50) // reclaimed after the probe confirms capability
-      }),
+      ...source(
+        's0',
+        async function* () {
+          s0reads++
+          if (s0reads === 1) {
+            throw new Error('s0 down') // initial failure → fail over to s1
+          }
+          yield batch(50) // reclaimed after the probe confirms capability
+        },
+        async () => cursor(100),
+      ),
       probeCapability: async () => {
         probes++
         return { ok: true }
@@ -323,9 +340,13 @@ describe('FallbackClient — supervisor', () => {
     let now = 0
     let probes = 0
     const s0 = {
-      ...source('s0', async function* () {
-        throw new Error('s0 down') // always fails the real query
-      }),
+      ...source(
+        's0',
+        async function* () {
+          throw new Error('s0 down') // always fails the real query
+        },
+        async () => cursor(100),
+      ),
       probeCapability: async () => {
         probes++
         // reachable-but-incapable: never confirms, and reports a classified cause
@@ -358,9 +379,13 @@ describe('FallbackClient — supervisor', () => {
     let now = 0
     let probes = 0
     const s0 = {
-      ...source('s0', async function* () {
-        throw new Error('s0 down') // always fails the real query
-      }),
+      ...source(
+        's0',
+        async function* () {
+          throw new Error('s0 down') // always fails the real query
+        },
+        async () => cursor(100),
+      ),
       // A misbehaving custom probe that throws *synchronously*, before returning a Promise.
       probeCapability: (() => {
         probes++
@@ -417,7 +442,7 @@ describe('FallbackClient — supervisor', () => {
     const stop = new AbortController()
     const backstop = setTimeout(() => stop.abort(), 1000)
 
-    const read = collect(fb, QUERY, stop.signal)
+    const read = collect(fb, QUERY, { abort: stop.signal })
 
     await expect(read).rejects.toThrowError(/all fallback data sources/)
     clearTimeout(backstop)
@@ -431,7 +456,7 @@ describe('FallbackClient — supervisor', () => {
     const stop = new AbortController()
 
     const started = Date.now()
-    const ended = collect(fb, QUERY, stop.signal)
+    const ended = collect(fb, QUERY, { abort: stop.signal })
     await wait(50)
     stop.abort()
 
@@ -703,6 +728,127 @@ describe('FallbackClient — freshness', () => {
     expect(await collect(fb)).toEqual([90, 91, 92, 93])
     expect(servedLast(fb)).toBe(1)
     expect(s1.reads[0]).toMatchObject({ fromBlock: 92, parentBlockHash: '0x91' }) // resumed after last delivered
+  })
+
+  it('fails over a lagging source whose own head answers slower than the standby poll limit', async () => {
+    // A busy source answers its head behind its own data requests: the standby limit would make
+    // its head unknown, and an unknown head never fails a source over.
+    const s0 = source(
+      's0',
+      async function* () {
+        yield batch(90)
+        yield batch(91) // not reached
+      },
+      async () => {
+        await wait(30)
+
+        return cursor(91)
+      },
+    )
+    const s1 = source(
+      's1',
+      async function* () {
+        yield batch(91)
+      },
+      async () => cursor(110),
+    )
+    const fb = fallback([s0, s1], { maxStalenessMs: null, headTtlMs: 0, headPollTimeoutMs: 10 })
+
+    expect(await collect(fb)).toEqual([90, 91])
+    expect(servedLast(fb)).toBe(1)
+    expect(fb.metrics().sources[0].cause).toMatchObject({ check: 'stream', reason: 'lag' })
+  })
+
+  it('keeps a finalized source through a finality step that another source reports first', async () => {
+    const t: TestClock = { now: 0 }
+    const s0heads = [91, 91, 115]
+    const s0 = source(
+      's0',
+      async function* () {
+        for (const n of [90, 91, 92, 93]) {
+          t.now += 10_000
+          yield batch(n)
+        }
+      },
+      async () => cursor(s0heads.shift() ?? 115),
+    )
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => cursor(110),
+    )
+    const fb = fallback([s0, s1], { maxStalenessMs: null, paceWindowMs: null, headTtlMs: 0, clock: () => t.now })
+
+    expect(await collect(fb, QUERY, { finalized: true })).toEqual([90, 91, 92, 93])
+    expect(fb.metrics().switchCount).toBe(0)
+  })
+
+  it.each([
+    { finalized: true, leftAt: 60_000 },
+    { finalized: undefined, leftAt: 0 },
+  ])(
+    'fails a lagging source over once the lag outlasts the grace of a finalized stream ($finalized)',
+    async ({ finalized, leftAt }) => {
+      const t: TestClock = { now: 0 }
+      const s0 = source(
+        's0',
+        async function* () {
+          yield batch(90)
+          while (true) {
+            t.now += 20_000
+            yield emptyBatch()
+          }
+        },
+        async () => cursor(91),
+      )
+      let left: number | undefined
+      const s1 = source(
+        's1',
+        async function* () {
+          left = t.now
+          yield batch(91)
+        },
+        async () => cursor(110),
+      )
+      const fb = fallback([s0, s1], { maxStalenessMs: null, paceWindowMs: null, headTtlMs: 0, clock: () => t.now })
+
+      expect(await collect(fb, QUERY, { finalized })).toEqual([90, 91])
+      expect(left).toBe(leftAt)
+    },
+  )
+
+  it('keeps the finalized lag grace running through a boundary that does not know the active head', async () => {
+    const t: TestClock = { now: 0 }
+    const s0 = source(
+      's0',
+      async function* () {
+        yield batch(90)
+        while (true) {
+          t.now += 20_000
+          yield emptyBatch()
+        }
+      },
+      async () => {
+        if (t.now === 40_000) {
+          throw new Error('head unavailable')
+        }
+
+        return cursor(91)
+      },
+    )
+    let left: number | undefined
+    const s1 = source(
+      's1',
+      async function* () {
+        left = t.now
+        yield batch(91)
+      },
+      async () => cursor(110),
+    )
+    const fb = fallback([s0, s1], { maxStalenessMs: null, paceWindowMs: null, headTtlMs: 0, clock: () => t.now })
+
+    expect(await collect(fb, QUERY, { finalized: true })).toEqual([90, 91])
+    expect(left).toBe(60_000)
   })
 
   it('(b) historical sync: a huge lag during backfill never fails over (the source has a backlog)', async () => {
@@ -2894,6 +3040,230 @@ describe('FallbackClient — head-poll timeout (robustness)', () => {
   }, 5000)
 })
 
+describe('FallbackClient — switch-up', () => {
+  it.each([
+    { switchUpProbationMs: 180_000, behindAt: undefined, failAt: undefined, back: 360_000 },
+    { switchUpProbationMs: 0, behindAt: undefined, failAt: undefined, back: 180_000 },
+    { switchUpProbationMs: 180_000, behindAt: 240_000, failAt: undefined, back: 480_000 },
+    { switchUpProbationMs: 180_000, behindAt: undefined, failAt: 240_000, back: 600_000 },
+  ])(
+    'switches back after a probation of $switchUpProbationMs, the head behind at $behindAt, failed at $failAt',
+    async ({ switchUpProbationMs, behindAt, failAt, back }) => {
+      // s0 is healthy after 3 polls, at 180 s. Its probation starts there, and starts over if its
+      // head falls behind the pipe or fails.
+      const t: TestClock = { now: 0 }
+      let backAt: number | undefined
+      const s0 = source(
+        's0',
+        async function* (query) {
+          if (s0.reads.length === 1) {
+            throw new Error('s0 down')
+          }
+
+          backAt = t.now
+          yield batch(query.fromBlock)
+        },
+        async () => {
+          if (t.now === failAt) {
+            throw new Error('s0 head failed')
+          }
+
+          return cursor(t.now === behindAt ? 50 : 1000)
+        },
+      )
+      const s1 = source(
+        's1',
+        async function* (query) {
+          for (let n = query.fromBlock; n < 120; n++) {
+            t.now += 60_000
+            yield batch(n)
+          }
+        },
+        async () => cursor(1000),
+      )
+      const detection = {
+        cooldownMs: 0,
+        headTtlMs: 0,
+        maxStalenessMs: null,
+        paceWindowMs: null,
+        livenessFailThreshold: 1,
+        clock: () => t.now,
+      }
+      const fb = fallback([s0, s1], detection, { strategy: { switchUpProbationMs } })
+
+      await collect(fb, { ...QUERY, fromBlock: 100 })
+
+      expect(backAt).toBe(back)
+    },
+  )
+
+  it.each([
+    { switchUpProbationMs: 180_000, reads: 1 },
+    { switchUpProbationMs: 0, reads: 2 },
+  ])(
+    'starts a new stream on the source the last one drove while the primary is on probation ($switchUpProbationMs)',
+    async ({ switchUpProbationMs, reads }) => {
+      const s0 = source(
+        's0',
+        async function* (query) {
+          if (s0.reads.length === 1) {
+            throw new Error('s0 down')
+          }
+
+          yield batch(query.fromBlock)
+        },
+        async () => cursor(1000),
+      )
+      const s1 = source(
+        's1',
+        async function* (query) {
+          yield batch(query.fromBlock)
+        },
+        async () => cursor(1000),
+      )
+      const fb = fallback([s0, s1], { cooldownMs: 0 }, { strategy: { switchUpProbationMs } })
+
+      await collect(fb, { ...QUERY, fromBlock: 1 })
+      await collect(fb, { ...QUERY, fromBlock: 2 })
+
+      expect(s0.reads).toHaveLength(reads)
+    },
+  )
+
+  it('goes back to the source it left when the switch-up target fails at once', async () => {
+    // s0 comes back from its cooldown but never shows liveness, so switch-up passes over it for s1.
+    const s0 = source('s0', async function* (query) {
+      if (s0.reads.length === 1) {
+        throw new Error('s0 down')
+      }
+
+      yield batch(query.fromBlock)
+    })
+    const s1 = source(
+      's1',
+      async function* () {
+        throw new Error('s1 down')
+      },
+      async () => cursor(100),
+    )
+    const s2 = source(
+      's2',
+      async function* (query) {
+        for (let n = query.fromBlock; n <= 8; n++) {
+          yield batch(n)
+        }
+      },
+      async () => cursor(100),
+    )
+    const fb = fallback([s0, s1, s2], {
+      cooldownMs: 0,
+      headTtlMs: 0,
+      maxStalenessMs: null,
+      paceWindowMs: null,
+    })
+
+    expect(await collect(fb, { ...QUERY, fromBlock: 1 })).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+    expect(s1.reads.length).toBeGreaterThan(1)
+    expect(s0.reads).toHaveLength(1)
+  })
+})
+
+describe('FallbackClient — refusals', () => {
+  const httpError = (status: number) =>
+    Object.assign(new Error(`Got ${status}`), { name: 'HttpError', response: { status, body: '' } })
+
+  it('reports a source that refuses 3 data requests in a row, and counts no other failure', async () => {
+    // s0's head is rate-limited too: a head request is not a data request.
+    const s0errors = [httpError(403), new Error('boom'), httpError(403), httpError(403)]
+    const s0 = source(
+      's0',
+      async function* () {
+        throw s0errors.shift()
+      },
+      async () => {
+        throw httpError(429)
+      },
+    )
+    const s1errors = [httpError(401), httpError(401), new Error('boom')]
+    const s1 = source(
+      's1',
+      async function* () {
+        const error = s1errors.shift()
+        if (error) {
+          throw error
+        }
+
+        yield batch(1)
+        yield batch(2)
+      },
+      async () => cursor(2),
+    )
+    const logger = defaultLogger({ level: 'silent' })
+    const warn = vi.spyOn(logger, 'warn')
+    const fb = fallback([s0, s1], { cooldownMs: 0, headTtlMs: 0 }, { logger })
+
+    expect(await collect(fb)).toEqual([1, 2])
+
+    const refusalWarnings = warn.mock.calls.filter(([, message]) => /refused/.test(String(message)))
+    expect(fb.metrics().sources.map((s) => s.refusals)).toEqual([3, 0])
+    expect(refusalWarnings).toEqual([[expect.objectContaining({ source: 's0', code: 403 }), expect.any(String)]])
+  })
+
+  it('counts a rate-limited capability probe as a refused data request', async () => {
+    const s0 = source('s0', async function* () {
+      yield batch(1)
+      await wait(20)
+      yield batch(2)
+    })
+    const s1: FallbackClientSource = {
+      ...source(
+        's1',
+        async function* () {},
+        async () => cursor(10),
+      ),
+      probeCapability: async () => RATE_LIMITED,
+    }
+    const fb = fallback([s0, s1], { headTtlMs: 0 })
+
+    expect(await collect(fb)).toEqual([1, 2])
+    expect(fb.metrics().sources[1].refusals).toBe(1)
+  })
+})
+
+describe('FallbackClient — capability probe height', () => {
+  it.each([
+    { case: 'in a backfill', frontier: 10, claim: 1000, probed: 26 },
+    { case: 'near the tip', frontier: 990, claim: 1000, probed: 984 },
+    { case: 'below the tip margin', frontier: 1, claim: 5, probed: 0 },
+  ])(
+    'probes the blocks the pipe reads next, below the head of the source, $case',
+    async ({ frontier, claim, probed }) => {
+      const s0 = source('s0', async function* () {
+        yield batch(frontier)
+        await wait(20)
+      })
+      const heights: number[] = []
+      const s1: FallbackClientSource = {
+        ...source(
+          's1',
+          async function* () {},
+          async () => cursor(claim),
+        ),
+        probeCapability: async (at) => {
+          heights.push(at!.number)
+
+          return { ok: true }
+        },
+      }
+      const fb = fallback([s0, s1], { headTtlMs: 0 })
+
+      await collect(fb, { ...QUERY, fromBlock: frontier })
+
+      expect(heights).toEqual([probed])
+    },
+  )
+})
+
 describe('FallbackClient — transient probe failures', () => {
   it('reports a rate-limited probe as a liveness failure', async () => {
     const s0 = source('s0', async function* () {
@@ -2975,7 +3345,7 @@ describe('FallbackClient — transient probe failures', () => {
     }
     const fb = fallback([s0, s1], { livenessFailThreshold: 1 })
 
-    await collect(fb, QUERY, abort.signal)
+    await collect(fb, QUERY, { abort: abort.signal })
 
     expect(probes).toBe(0)
     expect(fb.metrics().sources[1].health).not.toBe('unhealthy')
@@ -3684,4 +4054,322 @@ describe('FallbackClient — abort', () => {
     // The error that the abort caused is not the source's fault.
     expect(fb.metrics().sources[0].health).not.toBe('unhealthy')
   })
+})
+
+/** A test that records each timer set while it runs, by its delay, and clears them when it ends. */
+const withTimers = it.extend<{ timersSet: Map<number, NodeJS.Timeout[]> }>({
+  timersSet: async ({}, use) => {
+    const realSetTimeout = globalThis.setTimeout
+    const set = new Map<number, NodeJS.Timeout[]>()
+    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms = 0, ...args: unknown[]) => {
+      const timer = realSetTimeout(fn, ms, ...args) as NodeJS.Timeout
+      set.set(ms, [...(set.get(ms) ?? []), timer])
+
+      return timer
+    }) as typeof setTimeout)
+
+    await use(set)
+    spy.mockRestore()
+    for (const timers of set.values()) {
+      timers.forEach((timer) => clearTimeout(timer))
+    }
+  },
+})
+
+describe('FallbackClient — return() of a stream', () => {
+  it.each([{ maxStalenessMs: 180_000 }, { maxStalenessMs: null }])(
+    'ends the stream at once while the source does not answer (maxStalenessMs $maxStalenessMs)',
+    async ({ maxStalenessMs }) => {
+      const s0 = source('s0', async function* (query) {
+        yield batch(query.fromBlock)
+        if (s0.reads.length === 1) {
+          await hang()
+        }
+      })
+      const fb = fallback([s0], { maxStalenessMs })
+      const stream = fb.getStream({ ...QUERY, fromBlock: 1 })[Symbol.asyncIterator]()
+
+      await stream.next()
+      const pending = stream.next()
+      await wait(10)
+
+      expect(await stream.return!()).toEqual({ done: true, value: undefined })
+      expect(await pending).toEqual({ done: true, value: undefined })
+      expect(await collect(fb, { ...QUERY, fromBlock: 2 })).toEqual([2])
+      expect(fb.metrics().sources[0].health).not.toBe('unhealthy')
+    },
+    2000,
+  )
+
+  it('ends the stream at once while the boundary waits for the head of the active source', async () => {
+    const s0 = source(
+      's0',
+      async function* () {
+        yield batch(90)
+        yield batch(91)
+      },
+      hang,
+    )
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => cursor(110),
+    )
+    const fb = fallback([s0, s1], { maxStalenessMs: null, headTtlMs: 0 })
+    const stream = fb.getStream({ ...QUERY, fromBlock: 90 })[Symbol.asyncIterator]()
+
+    await stream.next()
+    const pending = stream.next()
+    await wait(10)
+
+    expect(await stream.return!()).toEqual({ done: true, value: undefined })
+    expect(await pending).toEqual({ done: true, value: undefined })
+    expect(fb.metrics().switchCount).toBe(0)
+  }, 2000)
+
+  it('records the answer of a standby poll that comes after the stream ended', async () => {
+    const s0 = source('s0', async function* () {
+      yield batch(1)
+      yield batch(2)
+    })
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => {
+        await wait(30)
+
+        return cursor(100)
+      },
+    )
+    const fb = fallback([s0, s1], { maxStalenessMs: null })
+    const stream = fb.getStream({ ...QUERY, fromBlock: 1 })[Symbol.asyncIterator]()
+
+    await stream.next()
+    const pending = stream.next()
+    await wait(10)
+    await stream.return!()
+    await pending
+
+    expect(fb.metrics().sources[1].claimedHeight).toBeUndefined()
+    await wait(40)
+    expect(fb.metrics().sources[1].claimedHeight).toBe(100)
+  }, 2000)
+
+  it('asks no head of the active source once the stream ended during the standby polls', async () => {
+    let activeHeads = 0
+    const s0 = source(
+      's0',
+      async function* () {
+        yield batch(90)
+        yield batch(91)
+      },
+      async () => {
+        activeHeads++
+
+        return cursor(91)
+      },
+    )
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => cursor(110),
+    )
+    const s2 = source('s2', async function* () {}, hang)
+    const fb = fallback([s0, s1, s2], { maxStalenessMs: null, headTtlMs: 0 })
+    const stream = fb.getStream({ ...QUERY, fromBlock: 90 })[Symbol.asyncIterator]()
+
+    await stream.next()
+    const pending = stream.next()
+    await wait(10)
+    await stream.return!()
+    await pending
+
+    expect(activeHeads).toBe(0)
+  }, 2000)
+
+  it('does not fail over a stalled source once the stream ended during the standby polls', async () => {
+    const s0 = source('s0', async function* () {
+      yield batch(1)
+      await hang()
+    })
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => cursor(100),
+    )
+    const s2 = source('s2', async function* () {}, hang)
+    const fb = fallback([s0, s1, s2], { maxStalenessMs: 30, freshnessTickMs: 5, headTtlMs: 0, maxLagBlocks: null })
+    const stream = fb.getStream(QUERY)[Symbol.asyncIterator]()
+
+    await stream.next()
+    const pending = stream.next()
+    await wait(60)
+    await stream.return!()
+    await pending
+
+    expect(fb.metrics().sources[0].health).toBe('unknown')
+  }, 2000)
+
+  it.each([
+    { next: [undefined], health: 'unhealthy' },
+    { next: [true], health: 'unknown' },
+    { next: [true, undefined], health: 'unknown' },
+  ])(
+    'counts a standby poll that fails after its stream ended for next streams with finalized $next',
+    async ({ next, health }) => {
+      const s0 = source('s0', async function* (query) {
+        yield batch(query.fromBlock)
+        yield batch(query.fromBlock + 1)
+      })
+      const s1 = source(
+        's1',
+        async function* () {},
+        async () => {
+          await wait(30)
+          throw new Error('s1 head failed')
+        },
+      )
+      const fb = fallback([s0, s1], { maxStalenessMs: null, livenessFailThreshold: 1 })
+      const stream = fb.getStream({ ...QUERY, fromBlock: 1 })[Symbol.asyncIterator]()
+
+      await stream.next()
+      const pending = stream.next()
+      await wait(10)
+      await stream.return!()
+      await pending
+      for (const finalized of next) {
+        await collect(fb, { ...QUERY, fromBlock: 10 }, { finalized })
+      }
+      await wait(40)
+
+      expect(fb.metrics().sources[1].health).toBe(health)
+    },
+    2000,
+  )
+
+  it.each([{ maxStalenessMs: null }, { maxStalenessMs: 180_000 }])(
+    'reads no source when return() comes right after next() (maxStalenessMs $maxStalenessMs)',
+    async ({ maxStalenessMs }) => {
+      const s0 = source('s0', async function* (query) {
+        yield batch(query.fromBlock)
+      })
+      const fb = fallback([s0], { maxStalenessMs })
+      const stream = fb.getStream(QUERY)[Symbol.asyncIterator]()
+
+      const pending = stream.next()
+      await stream.return!()
+
+      expect(await pending).toEqual({ done: true, value: undefined })
+      expect(s0.reads).toHaveLength(0)
+    },
+  )
+
+  it.each(
+    (['batch', 'error'] as const).flatMap((outcome) =>
+      [null, 180_000].flatMap((maxStalenessMs) =>
+        Array.from({ length: 16 }, (_, ticks) => ({ outcome, maxStalenessMs, ticks })),
+      ),
+    ),
+  )(
+    'changes no health when the read ends with a $outcome $ticks microtasks before return() (maxStalenessMs $maxStalenessMs)',
+    async ({ outcome, maxStalenessMs, ticks }) => {
+      const gate = Promise.withResolvers<void>()
+      const read = Promise.withResolvers<void>()
+      const s0 = source('s0', async function* (query) {
+        read.resolve()
+        await gate.promise
+        if (outcome === 'error') {
+          throw new Error('s0 failed')
+        }
+
+        yield batch(query.fromBlock)
+      })
+      const fb = fallback([s0], { maxStalenessMs, livenessRecoverThreshold: 1 })
+      const stream = fb.getStream(QUERY)[Symbol.asyncIterator]()
+
+      const pending = stream.next()
+      await read.promise
+      gate.resolve()
+      for (let i = 0; i < ticks; i++) {
+        await Promise.resolve()
+      }
+      const health = fb.metrics().sources[0].health
+      await stream.return!()
+      await pending
+
+      expect(fb.metrics().sources[0].health).toBe(health)
+    },
+  )
+
+  withTimers('keeps the time-box of a head lookup alive after a stream ends', async ({ timersSet }) => {
+    const s0 = source(
+      's0',
+      async function* () {
+        yield batch(1)
+      },
+      async () => cursor(42),
+    )
+    const s1 = source('s1', async function* () {}, hang)
+    const fb = fallback([s0, s1], { maxStalenessMs: null, headPollTimeoutMs: 7_000 })
+    const stream = fb.getStream(QUERY)[Symbol.asyncIterator]()
+
+    await stream.next()
+    void fb.getHead().catch(() => {})
+    await wait(10)
+    await stream.return!()
+    const lookupTimeBoxes = timersSet.get(7_000) ?? []
+
+    expect(lookupTimeBoxes.map((timer) => timer.hasRef())).toEqual([true])
+  })
+
+  withTimers(
+    'lets no head time-box keep the process alive once the stream ended',
+    async ({ timersSet }) => {
+      const s0 = source(
+        's0',
+        async function* () {
+          yield batch(90)
+          yield batch(91)
+        },
+        hang,
+      )
+      const s1 = source(
+        's1',
+        async function* () {},
+        async () => cursor(110),
+      )
+      const fb = fallback([s0, s1], { maxStalenessMs: null, headTtlMs: 0 })
+      const stream = fb.getStream({ ...QUERY, fromBlock: 90 })[Symbol.asyncIterator]()
+
+      await stream.next()
+      const pending = stream.next()
+      await wait(10)
+      await stream.return!()
+      await pending
+
+      const headTimeBoxes = timersSet.get(60_000) ?? []
+
+      expect(headTimeBoxes.map((timer) => timer.hasRef())).toEqual([false])
+    },
+    2000,
+  )
+
+  it('rejects with the error given to throw(), and ends the stream', async () => {
+    const s0 = source('s0', async function* (query) {
+      yield batch(query.fromBlock)
+      if (s0.reads.length === 1) {
+        await hang()
+      }
+    })
+    const fb = fallback([s0])
+    const stream = fb.getStream({ ...QUERY, fromBlock: 1 })[Symbol.asyncIterator]()
+    const error = new Error('consumer failed')
+
+    await stream.next()
+    void stream.next()
+    await wait(10)
+
+    await expect(stream.throw!(error)).rejects.toBe(error)
+    expect(await collect(fb, { ...QUERY, fromBlock: 2 })).toEqual([2])
+  }, 2000)
 })
