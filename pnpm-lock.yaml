@@ -143,7 +143,7 @@ importers:
         version: 1.2.3
       '@subsquid/util-internal-validation':
         specifier: 0.8.0
-        version: 0.8.0(@subsquid/logger@1.6.0)
+        version: 0.8.0(@subsquid/logger@1.4.0)
       '@subsquid/util-timeout':
         specifier: ^2.3.2
         version: 2.3.2
@@ -185,17 +185,17 @@ importers:
         specifier: 0.3.0
         version: 0.3.0
       '@subsquid/evm-normalization':
-        specifier: ^0.2.2
-        version: 0.2.2(@subsquid/http-client@1.10.0)(@subsquid/logger@1.6.0)(@subsquid/rpc-client@4.20.0)
+        specifier: ^0.2.3
+        version: 0.2.3(@subsquid/http-client@1.10.1)(@subsquid/logger@1.4.0)(@subsquid/rpc-client@4.21.1)
       '@subsquid/evm-rpc':
-        specifier: ^0.5.0
-        version: 0.5.0(@subsquid/http-client@1.10.0)(@subsquid/rpc-client@4.20.0)
+        specifier: ^0.6.0
+        version: 0.6.0(@subsquid/http-client@1.10.1)(@subsquid/rpc-client@4.21.1)
       '@subsquid/http-client':
-        specifier: ^1.10.0
-        version: 1.10.0
+        specifier: ^1.10.1
+        version: 1.10.1
       '@subsquid/rpc-client':
-        specifier: ^4.20.0
-        version: 4.20.0
+        specifier: ^4.21.1
+        version: 4.21.1
       '@types/better-sqlite3':
         specifier: 9.6.0
         version: 9.6.0
@@ -423,7 +423,7 @@ packages:
   '@apollo/server@5.1.0':
     resolution: {integrity: sha512-azqwwmKp23TMFQkjE66622sdY2Ao9d+LrebW++b3rFCNxU6XAl/vRwInOh9ejNgShDQzVS+bdCIFQnH9+r+N1A==}
     engines: {node: '>=20'}
-    deprecated: This version of Apollo Server is vulnerable to a denial of service (DoS) attack. Please update to @apollo/server 5.4.0 or later. For more details, see https://github.com/apollographql/apollo-server/security/advisories/GHSA-mp6q-xf9x-fwf7
+    deprecated: Apollo Server v5 is deprecated and will be end-of-life on June 10, 2027. See https://www.apollographql.com/docs/apollo-server/previous-versions for details. This version is also vulnerable to a denial of service (DoS) attack; see https://github.com/apollographql/apollo-server/security/advisories/GHSA-mp6q-xf9x-fwf7
     peerDependencies:
       graphql: ^16.11.0
 
@@ -2911,20 +2911,17 @@ packages:
   '@subsquid/evm-codec@0.3.0':
     resolution: {integrity: sha512-W6EIiC7MJN2oWdbgzpUSDop+UtROdFAlvsrzc10g3AnCAaK31nH59tkTjylRxgECewWFCFWZrwsVp+a+lwvXMA==}
 
-  '@subsquid/evm-normalization@0.2.2':
-    resolution: {integrity: sha512-SUyPSYVh6/LrNS105Nv5zDX0S2J+NOcuzcIGQT9OWk4kdS//8njnNYlD0yn9mXdKUcoeRcO+ndrIRx9GYVti8A==}
+  '@subsquid/evm-normalization@0.2.3':
+    resolution: {integrity: sha512-rzNKGGvLsm+28pgLTB9ZL0Q3Sx1qxIy+mrwBmH4UCikUrvC2iSMEF0lI4C3XGJnJx+TML6tCf0qn7S3C4Bma1w==}
 
-  '@subsquid/evm-rpc@0.5.0':
-    resolution: {integrity: sha512-kTUYXZwwt3VSjeWhdGZW2lgFo5vdRROSS5YLHUEYQNWVRKZUmvMeLFMmVCEhkrdj+gcYjKsv3YvMAs8y3VRIGw==}
+  '@subsquid/evm-rpc@0.6.0':
+    resolution: {integrity: sha512-Apau741b/Q+m3vYh2NJLU7J/PtPnGtNqzDX3OeuedM7lJ/Hzh4l+1PklwGIZreBmBVVhbCbgfBIkcSBF5TYpKQ==}
     peerDependencies:
-      '@subsquid/http-client': ^1.10.0
-      '@subsquid/rpc-client': ^4.19.0
+      '@subsquid/http-client': ^1.10.1
+      '@subsquid/rpc-client': ^4.21.1
 
-  '@subsquid/http-client@1.10.0':
-    resolution: {integrity: sha512-p5sM16aNKyWg7NPsFIvGag/k275tsSt4LAzEg4l/6FfuDFlHnjuq0KORhn9cCh4r/yENVF7L+Y/bLGGYI3MsZg==}
-
-  '@subsquid/http-client@1.9.0':
-    resolution: {integrity: sha512-dKm/xsGOEQ7jwpvPrQVE1plTblTdoiiekmYvkQYnDXN/rwV+qWYXgZ9GCinHffae2FxvCpP8v248+reSC5Rh7A==}
+  '@subsquid/http-client@1.10.1':
+    resolution: {integrity: sha512-t27TNZGmmvOzoMc23aFrll6K9bx9EZe2n11y8Cs2Z+Axkf9NWoUnEOrN3oxjMIyPKoM+8aEv8S6QDQ4b6zSXgg==}
 
   '@subsquid/logger@1.4.0':
     resolution: {integrity: sha512-Yep4hzpLfmm4pJMXuTnd3n7Hlo18Dce8vwKZduGE9n/p56cHq4BTbAuaXLK50vYKWx7Lyt2obVbJ4otVMWkyYg==}
@@ -2935,8 +2932,8 @@ packages:
   '@subsquid/rpc-client@4.17.0':
     resolution: {integrity: sha512-LOpMRkWlvbdE3Y9Qsp2ZI+aDY1A+pxBwUnYrx3obyLNwiQloJWXCQfEdmw1Fje1AhZXcHvEwj1lR0i/zrtMwUA==}
 
-  '@subsquid/rpc-client@4.20.0':
-    resolution: {integrity: sha512-YZddr97CvnrS1VxaSMlNbKY89L1BXbt3GUrh527DK1wy+IXaeJStRqKsNBpcwv8Z2LQumNaaeZzV80kj0MiIQw==}
+  '@subsquid/rpc-client@4.21.1':
+    resolution: {integrity: sha512-Q7lH3Of5RoM4kld/iEHWHo6L3K6uwOdxesLPkGt4WDuXNG5x7Ntlhmlhs0gexbjJqiq3pDWmcbUWF5JreC/LfA==}
 
   '@subsquid/solana-normalization@0.1.3':
     resolution: {integrity: sha512-6DuK0AsjoSdY3fKrbLwyCzbseDX91E/BYTPDGeoHJV1K8HIs9DWiuG0E1nsFXowiuQK7gSp0T3/QJep8IFfiAw==}
@@ -8467,25 +8464,25 @@ snapshots:
     dependencies:
       '@subsquid/util-internal-hex': 1.2.2
 
-  '@subsquid/evm-normalization@0.2.2(@subsquid/http-client@1.10.0)(@subsquid/logger@1.6.0)(@subsquid/rpc-client@4.20.0)':
+  '@subsquid/evm-normalization@0.2.3(@subsquid/http-client@1.10.1)(@subsquid/logger@1.4.0)(@subsquid/rpc-client@4.21.1)':
     dependencies:
-      '@subsquid/evm-rpc': 0.5.0(@subsquid/http-client@1.10.0)(@subsquid/rpc-client@4.20.0)
+      '@subsquid/evm-rpc': 0.6.0(@subsquid/http-client@1.10.1)(@subsquid/rpc-client@4.21.1)
       '@subsquid/util-internal': 3.3.1
-      '@subsquid/util-internal-validation': 0.9.0(@subsquid/logger@1.6.0)
+      '@subsquid/util-internal-validation': 0.9.0(@subsquid/logger@1.4.0)
     transitivePeerDependencies:
       - '@subsquid/http-client'
       - '@subsquid/logger'
       - '@subsquid/rpc-client'
       - supports-color
 
-  '@subsquid/evm-rpc@0.5.0(@subsquid/http-client@1.10.0)(@subsquid/rpc-client@4.20.0)':
+  '@subsquid/evm-rpc@0.6.0(@subsquid/http-client@1.10.1)(@subsquid/rpc-client@4.21.1)':
     dependencies:
       '@ethereumjs/mpt': 10.0.0
       '@ethereumjs/rlp': 10.0.0
       '@ethereumjs/util': 10.0.0
-      '@subsquid/http-client': 1.10.0
+      '@subsquid/http-client': 1.10.1
       '@subsquid/logger': 1.6.0
-      '@subsquid/rpc-client': 4.20.0
+      '@subsquid/rpc-client': 4.21.1
       '@subsquid/util-internal': 3.3.1
       '@subsquid/util-internal-data-source': 0.0.0
       '@subsquid/util-internal-hex': 1.2.3
@@ -8496,13 +8493,7 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@subsquid/http-client@1.10.0':
-    dependencies:
-      '@subsquid/logger': 1.6.0
-      '@subsquid/util-internal': 3.3.1
-      node-fetch: 3.3.2
-
-  '@subsquid/http-client@1.9.0':
+  '@subsquid/http-client@1.10.1':
     dependencies:
       '@subsquid/logger': 1.6.0
       '@subsquid/util-internal': 3.3.1
@@ -8510,7 +8501,7 @@ snapshots:
 
   '@subsquid/logger@1.4.0':
     dependencies:
-      '@subsquid/util-internal-hex': 1.2.2
+      '@subsquid/util-internal-hex': 1.2.3
       '@subsquid/util-internal-json': 1.2.3
       supports-color: 8.1.1
 
@@ -8522,7 +8513,7 @@ snapshots:
 
   '@subsquid/rpc-client@4.17.0':
     dependencies:
-      '@subsquid/http-client': 1.10.0
+      '@subsquid/http-client': 1.10.1
       '@subsquid/logger': 1.6.0
       '@subsquid/util-internal': 3.3.1
       '@subsquid/util-internal-binary-heap': 1.0.0
@@ -8532,9 +8523,9 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@subsquid/rpc-client@4.20.0':
+  '@subsquid/rpc-client@4.21.1':
     dependencies:
-      '@subsquid/http-client': 1.10.0
+      '@subsquid/http-client': 1.10.1
       '@subsquid/logger': 1.6.0
       '@subsquid/util-internal': 3.3.1
       '@subsquid/util-internal-binary-heap': 1.0.0
@@ -8556,27 +8547,27 @@ snapshots:
     dependencies:
       '@subsquid/util-internal-validation': 0.8.0(@subsquid/logger@1.4.0)
 
-  '@subsquid/solana-rpc@0.1.3(@subsquid/rpc-client@4.17.0)':
+  '@subsquid/solana-rpc@0.1.3(@subsquid/rpc-client@4.21.1)':
     dependencies:
-      '@subsquid/logger': 1.4.0
-      '@subsquid/rpc-client': 4.17.0
+      '@subsquid/logger': 1.6.0
+      '@subsquid/rpc-client': 4.21.1
       '@subsquid/solana-rpc-data': 0.2.1(@subsquid/util-internal-validation@0.8.0(@subsquid/logger@1.4.0))
       '@subsquid/util-internal': 3.2.0
       '@subsquid/util-internal-range': 0.3.0
-      '@subsquid/util-internal-validation': 0.8.0(@subsquid/logger@1.4.0)
+      '@subsquid/util-internal-validation': 0.8.0(@subsquid/logger@1.6.0)
 
   '@subsquid/solana-stream@0.3.1':
     dependencies:
-      '@subsquid/http-client': 1.9.0
+      '@subsquid/http-client': 1.10.1
       '@subsquid/logger': 1.4.0
-      '@subsquid/rpc-client': 4.17.0
+      '@subsquid/rpc-client': 4.21.1
       '@subsquid/solana-normalization': 0.1.3(@subsquid/logger@1.4.0)
-      '@subsquid/solana-rpc': 0.1.3(@subsquid/rpc-client@4.17.0)
+      '@subsquid/solana-rpc': 0.1.3(@subsquid/rpc-client@4.21.1)
       '@subsquid/solana-rpc-data': 0.2.1(@subsquid/util-internal-validation@0.8.0(@subsquid/logger@1.4.0))
       '@subsquid/util-internal': 3.2.0
-      '@subsquid/util-internal-archive-client': 0.1.2(@subsquid/http-client@1.9.0)(@subsquid/logger@1.4.0)
+      '@subsquid/util-internal-archive-client': 0.1.2(@subsquid/http-client@1.10.1)(@subsquid/logger@1.4.0)
       '@subsquid/util-internal-hex': 1.2.2
-      '@subsquid/util-internal-ingest-tools': 1.1.4(@subsquid/util-internal-archive-client@0.1.2(@subsquid/http-client@1.9.0)(@subsquid/logger@1.4.0))
+      '@subsquid/util-internal-ingest-tools': 1.1.4(@subsquid/util-internal-archive-client@0.1.2(@subsquid/http-client@1.10.1)(@subsquid/logger@1.4.0))
       '@subsquid/util-internal-processor-tools': 4.4.0
       '@subsquid/util-internal-range': 0.3.0
       '@subsquid/util-internal-validation': 0.8.0(@subsquid/logger@1.4.0)
@@ -8589,9 +8580,9 @@ snapshots:
       '@solana/addresses': 5.5.1(typescript@6.0.3)
       '@solanafm/explorer-kit-idls': 1.1.4(bufferutil@4.0.9)(typescript@6.0.3)(utf-8-validate@6.0.6)
       '@subsquid/borsh': 0.3.0
-      '@subsquid/http-client': 1.10.0
+      '@subsquid/http-client': 1.10.1
       '@subsquid/logger': 1.4.0
-      '@subsquid/rpc-client': 4.20.0
+      '@subsquid/rpc-client': 4.21.1
       '@subsquid/util-internal': 3.2.0
       '@subsquid/util-internal-code-printer': 1.2.2
       '@subsquid/util-internal-commander': 1.4.0(commander@11.1.0)
@@ -8607,9 +8598,9 @@ snapshots:
       - typescript
       - utf-8-validate
 
-  '@subsquid/util-internal-archive-client@0.1.2(@subsquid/http-client@1.9.0)(@subsquid/logger@1.4.0)':
+  '@subsquid/util-internal-archive-client@0.1.2(@subsquid/http-client@1.10.1)(@subsquid/logger@1.4.0)':
     dependencies:
-      '@subsquid/http-client': 1.9.0
+      '@subsquid/http-client': 1.10.1
       '@subsquid/util-internal': 3.2.0
       '@subsquid/util-internal-range': 0.3.0
     optionalDependencies:
@@ -8640,13 +8631,13 @@ snapshots:
       '@subsquid/logger': 1.6.0
       stoppable: 1.1.0
 
-  '@subsquid/util-internal-ingest-tools@1.1.4(@subsquid/util-internal-archive-client@0.1.2(@subsquid/http-client@1.9.0)(@subsquid/logger@1.4.0))':
+  '@subsquid/util-internal-ingest-tools@1.1.4(@subsquid/util-internal-archive-client@0.1.2(@subsquid/http-client@1.10.1)(@subsquid/logger@1.4.0))':
     dependencies:
-      '@subsquid/logger': 1.4.0
+      '@subsquid/logger': 1.6.0
       '@subsquid/util-internal': 3.2.0
       '@subsquid/util-internal-range': 0.3.0
     optionalDependencies:
-      '@subsquid/util-internal-archive-client': 0.1.2(@subsquid/http-client@1.9.0)(@subsquid/logger@1.4.0)
+      '@subsquid/util-internal-archive-client': 0.1.2(@subsquid/http-client@1.10.1)(@subsquid/logger@1.4.0)
 
   '@subsquid/util-internal-json-fix-unsafe-integers@0.0.0': {}
 
@@ -8683,6 +8674,10 @@ snapshots:
   '@subsquid/util-internal-validation@0.8.0(@subsquid/logger@1.6.0)':
     optionalDependencies:
       '@subsquid/logger': 1.6.0
+
+  '@subsquid/util-internal-validation@0.9.0(@subsquid/logger@1.4.0)':
+    optionalDependencies:
+      '@subsquid/logger': 1.4.0
 
   '@subsquid/util-internal-validation@0.9.0(@subsquid/logger@1.6.0)':
     optionalDependencies:
