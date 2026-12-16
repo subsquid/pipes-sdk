@@ -1,6 +1,6 @@
 # 15 — Parameter registry — MUTABLE
 
-Last updated: 2026-12-02. Observed = current reference-implementation value.
+Last updated: 2026-12-03. Observed = current reference-implementation value.
 Target = ratified contract value; ⚠ = proposed, pending ADR-14.
 
 ## Stream assembly & transport
@@ -24,7 +24,12 @@ Detection thresholds (16). All configurable per pipe; observed values are the de
 | Parameter | Role (where used) | Observed | Target |
 |---|---|---|---|
 | P-FB-MAX-STALENESS-MS | unproductive-wait window defining the `stale` verdict (WP-64, DEF-69, LIV-60) | 180000 ms | same |
-| P-FB-MAX-LAG-BLOCKS | distance behind the independent head defining `lagging`, and the reclaim allowance (WP-63, DEF-67, ADR-25) | 10 blocks | same |
+| P-FB-MAX-LAG-BLOCKS | how far the active source's head may trail the others' heads before `lagging`; the delivery lag that gates `lagging` and the pace check; the reclaim allowance (WP-63, WP-71, DEF-67, ADR-25) | 10 blocks | same |
+| P-FB-PACE-WINDOW-MS | wait on the active source that makes one judged pace window (WP-71) | 180000 ms | same |
+| P-FB-SLOWDOWN-GRACE-MS | how long a source that showed its pace may be too slow before `too slow` (WP-71) | 900000 ms | same |
+| P-FB-CONSUMER-HEADROOM | the consumer's expected speed as a multiple of the chain's rate, more than 1 (WP-71) | 2 | same |
+| P-FB-RECLAIM-BACKOFF-MS | stay-away after a first `too slow` failover; doubles on a repeat (WP-72) | 1800000 ms | same |
+| P-FB-MAX-RECLAIM-BACKOFF-MS | the longest stay-away (WP-72) | 28800000 ms | same |
 | P-FB-TICK-MS | stall re-check interval while a request is outstanding (WP-64) | 1000 ms | same |
 | P-FB-COOLDOWN-MS | how long an unhealthy source waits before returning to `unknown` (WP-67) | 30000 ms | same |
 | P-FB-LIVENESS-FAIL | consecutive liveness failures that flip a source unhealthy (WP-67) | 2 | same |

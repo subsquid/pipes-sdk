@@ -131,3 +131,16 @@ describe('SourceHealth', () => {
     expect(health.state).toBe('healthy')
   })
 })
+
+describe('resolveFallbackDetection', () => {
+  it('sets the pace options, and accepts null to disable the pace check', () => {
+    const defaults = resolveFallbackDetection()
+
+    expect([defaults.paceWindowMs, defaults.slowdownGraceMs, defaults.consumerHeadroom]).toEqual([180_000, 900_000, 2])
+    expect(resolveFallbackDetection({ paceWindowMs: null }).paceWindowMs).toBeNull()
+  })
+
+  it.each([1, 0.5, Number.NaN])('rejects a consumerHeadroom of %d', (consumerHeadroom) => {
+    expect(() => resolveFallbackDetection({ consumerHeadroom })).toThrow(RangeError)
+  })
+})
