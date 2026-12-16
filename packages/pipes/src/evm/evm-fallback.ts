@@ -58,7 +58,7 @@ export interface EvmFallbackOptions {
   strategy?: FallbackStrategyOptions
   /**
    * How many times a source retries a retryable transport failure before the fallback takes over.
-   * Default 3 for a portal and 2 for an RPC endpoint. An RPC endpoint never retries a timeout.
+   * Default 5 for a portal and 2 for an RPC endpoint. An RPC endpoint never retries a timeout.
    * Per-source transport settings win over this.
    */
   sourceRetries?: number
@@ -72,7 +72,7 @@ export interface EvmFallbackOptions {
 }
 
 /** A lone portal retries forever; in a list another source can serve, so the budget is short. */
-const DEFAULT_SOURCE_RETRIES = 3
+const DEFAULT_SOURCE_RETRIES = 5
 
 /**
  * Transport defaults of an RPC endpoint in a list. A stuck request must fail before the next source

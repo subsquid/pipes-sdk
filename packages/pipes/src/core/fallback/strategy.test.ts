@@ -138,11 +138,49 @@ describe('fallbackStrategy', () => {
   })
 
   it('batch: eagerly reclaims a recovered higher-preference source; onFailureOnly does not', () => {
-    const sources = [snap(0, 'healthy'), snap(1, 'healthy', { active: true })]
+    const sources = [snap(0, 'healthy', { probationServed: true }), snap(1, 'healthy', { active: true })]
     const batch = { event: { type: 'batch', lagging: false, stale: false } as const, activeIndex: 1, sources }
 
     expect(fallbackStrategy()(ctx(batch))).toEqual({ action: 'use', index: 0 })
     expect(fallbackStrategy({ preferPrimary: 'onFailureOnly' })(ctx(batch))).toEqual({ action: 'hold' })
+  })
+
+  it.each([
+    { switchUpProbationMs: undefined, probationServed: false, command: { action: 'hold' } },
+    { switchUpProbationMs: undefined, probationServed: true, command: { action: 'use', index: 0 } },
+    { switchUpProbationMs: 0, probationServed: false, command: { action: 'use', index: 0 } },
+  ])(
+    'batch: reclaims with switchUpProbationMs $switchUpProbationMs and probation served $probationServed',
+    ({ switchUpProbationMs, probationServed, command }) => {
+      const sources = [snap(0, 'healthy', { probationServed }), snap(1, 'healthy', { active: true })]
+      const batch = { event: { type: 'batch', lagging: false, stale: false } as const, activeIndex: 1, sources }
+
+      expect(fallbackStrategy({ switchUpProbationMs })(ctx(batch))).toEqual(command)
+    },
+  )
+
+  it.each([
+    { case: 'the source driven last is readable', last: snap(1, 'unknown', { lastDriven: true }), index: 1 },
+    { case: 'the source driven last failed', last: snap(1, 'unhealthy', { lastDriven: true }), index: 0 },
+    {
+      case: 'the source driven last failed in this round',
+      last: snap(1, 'unknown', { lastDriven: true, exhausted: true }),
+      index: 0,
+    },
+  ])('select: avoids a more-preferred source on probation when $case', ({ last, index }) => {
+    const sources = [snap(0, 'unknown'), last, snap(2, 'unknown')]
+
+    expect(fallbackStrategy()(ctx({ event: { type: 'select' }, sources }))).toEqual({ action: 'use', index })
+  })
+
+  it.each([
+    { options: { switchUpProbationMs: 0 }, served: false },
+    { options: { preferPrimary: 'onFailureOnly' as const }, served: false },
+    { options: {}, served: true },
+  ])('select: takes the most-preferred source with $options and probation served $served', ({ options, served }) => {
+    const sources = [snap(0, 'unknown', { probationServed: served }), snap(1, 'unknown', { lastDriven: true })]
+
+    expect(fallbackStrategy(options)(ctx({ event: { type: 'select' }, sources }))).toEqual({ action: 'use', index: 0 })
   })
 
   it('batch: does not reclaim a source that failed in this round', () => {
@@ -283,7 +321,10 @@ describe('fallbackStrategy', () => {
       strategy(
         ctx({
           ...batch,
-          sources: [snap(0, 'healthy', { head: 104 }), snap(1, 'healthy', { active: true, head: 130 })],
+          sources: [
+            snap(0, 'healthy', { head: 104, probationServed: true }),
+            snap(1, 'healthy', { active: true, head: 130 }),
+          ],
         }),
       ),
     ).toEqual({ action: 'use', index: 0 })

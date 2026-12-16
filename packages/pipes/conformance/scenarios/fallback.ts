@@ -111,10 +111,11 @@ export async function fallbackS1Portals({
 /**
  * Lets a recovered primary back after two standby answers: one liveness pass, no head cache and no
  * stall clock, which the virtual clock would distort. With no capability probe the strategy
- * reclaims it at a batch boundary.
+ * reclaims it at a batch boundary, after a probation of two more standby answers.
  */
 export const RECLAIM_OPTIONS: EvmFallbackOptions = {
   sourceRetries: 0,
+  strategy: { switchUpProbationMs: 2 * STANDBY_ANSWER_MS },
   detection: {
     capabilityProbe: false,
     cooldownMs: 1.5 * STANDBY_ANSWER_MS,

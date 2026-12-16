@@ -12,11 +12,19 @@ import { FallbackHealth } from './health.js'
 export const DEFAULT_RECLAIM_BACKOFF_MS = 1_800_000
 /** 8 h. */
 export const DEFAULT_MAX_RECLAIM_BACKOFF_MS = 28_800_000
+/** 3 min. */
+export const DEFAULT_SWITCH_UP_PROBATION_MS = 180_000
 
 /** Tuning for the fallback decisions. */
 export interface FallbackStrategyOptions {
   /** `eager` (default) reclaims a recovered higher-preference source at a batch boundary. */
   preferPrimary?: 'eager' | 'onFailureOnly'
+  /**
+   * How long a recovered higher-preference source must stay `healthy` and able to continue the
+   * stream before `eager` switches back to it. A new stream also stays on the source the last one
+   * read until then. Default 3 min; `0` switches back at the first boundary that finds it able.
+   */
+  switchUpProbationMs?: number
   /** All sources down: `null` (default) keeps re-selecting forever; a finite value aborts after waiting this long. */
   allDownTimeoutMs?: number | null
   /**
@@ -71,6 +79,10 @@ export interface SourceSnapshot {
   keptAway?: boolean
   /** At the last stay-away, in blocks for each second of wait. */
   supplyRate?: number
+  /** The source driven last, by this stream or the one before it. */
+  lastDriven?: boolean
+  /** Healthy and able to continue the stream for `switchUpProbationMs`. */
+  probationServed?: boolean
 }
 
 export interface StrategyContext {
@@ -136,24 +148,44 @@ function preferUntried(sources: readonly SourceSnapshot[]): readonly SourceSnaps
   return untried.length > 0 ? untried : sources
 }
 
-function preferNotKeptAway(sources: readonly SourceSnapshot[]): SourceSnapshot | undefined {
-  return sources.find((s) => !s.keptAway) ?? sources[0]
+function preferNotAvoided(
+  sources: readonly SourceSnapshot[],
+  avoided: (s: SourceSnapshot) => boolean,
+): SourceSnapshot | undefined {
+  return sources.find((s) => !avoided(s)) ?? sources[0]
+}
+
+/**
+ * While the source driven last can still be read, a more-preferred source that has not served its
+ * probation is avoided: a new stream after a fork would otherwise go back to a source that just
+ * came out of its cooldown.
+ */
+function onProbation(sources: readonly SourceSnapshot[]): (s: SourceSnapshot) => boolean {
+  const last = sources.find((s) => s.lastDriven)
+  const lastReadable = last != null && last.health !== 'unhealthy' && !last.exhausted
+  if (!lastReadable) {
+    return () => false
+  }
+
+  return (s) => s.index < last.index && !s.probationServed
 }
 
 /**
  * - `select`: drive the lowest-index `healthy` or `unknown` source that is not behind, else the
  *   lowest-index one that is; with none, hold until `allDownTimeoutMs` elapses, then abort. Among
  *   those candidates, a source exhausted since the last batch is driven only when every one is,
- *   and a kept-away source only when every other one is.
+ *   and a kept-away source, or one on probation (`onProbation`), only when every other one is.
  * - `batch`: fail over when `lagging`, or when `stale` while another source is ahead. When
  *   `tooSlow`, see `afterTooSlow`. Otherwise, under `eager`, reclaim the lowest-index `healthy`
- *   source that is not behind and not kept away.
+ *   source that is not behind, not kept away, and has served its probation.
  * - `stall`: fail over when `stale` and another source is ahead. If nothing is ahead, it is a chain
  *   stall, and a switch would not help.
  */
 export function fallbackStrategy(options?: FallbackStrategyOptions): FallbackStrategy {
   const preferPrimary = options?.preferPrimary ?? 'eager'
   const allDownTimeoutMs = options?.allDownTimeoutMs ?? null
+  const switchUpProbationMs = options?.switchUpProbationMs ?? DEFAULT_SWITCH_UP_PROBATION_MS
+  const holdsProbation = preferPrimary === 'eager' && switchUpProbationMs > 0
 
   return (ctx) => {
     switch (ctx.event.type) {
@@ -163,7 +195,8 @@ export function fallbackStrategy(options?: FallbackStrategyOptions): FallbackStr
         const level = eligible.filter((s) => !s.behind)
         const candidates = level.length > 0 ? level : eligible
 
-        const pick = preferNotKeptAway(preferUntried(candidates))
+        const probation = holdsProbation ? onProbation(ctx.sources) : () => false
+        const pick = preferNotAvoided(preferUntried(candidates), (s) => s.keptAway === true || probation(s))
         if (pick) {
           return { action: 'use', index: pick.index }
         }
@@ -189,7 +222,13 @@ export function fallbackStrategy(options?: FallbackStrategyOptions): FallbackStr
           // keeps the pipe from switching back into it. A source that failed in this round waits
           // for its end, as on `select`: an empty batch does not end it.
           const reclaim = ctx.sources.find(
-            (s) => s.index < ctx.activeIndex! && s.health === 'healthy' && !s.behind && !s.exhausted && !s.keptAway,
+            (s) =>
+              s.index < ctx.activeIndex! &&
+              s.health === 'healthy' &&
+              !s.behind &&
+              !s.exhausted &&
+              !s.keptAway &&
+              (!holdsProbation || s.probationServed === true),
           )
           if (reclaim) {
             return { action: 'use', index: reclaim.index }

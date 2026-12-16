@@ -37,9 +37,11 @@ confirmed capability (DEF-65).
 **DEF-65 — Capability.** Evidence that a source can serve *this pipe's query* at the
 indexing frontier, not merely that it is reachable. Delivering a batch is evidence; so is
 a successful probe of a one-block slice of the same query. Liveness alone is not. The
-probe slice is anchored AT the frontier (the last delivered block), never past it — the
-next block may not exist yet at the tip, and a slice parked on an unmined block turns one
-probe into a sustained head-poll loop on the probed source.
+probe slice is at the blocks the pipe reads next, `P-FB-PROBE-LOOKAHEAD` past the last
+delivered block, and at least `P-FB-PROBE-TIP-MARGIN` below the head the probed source last
+answered, never below block 0. Without that margin a slice can wait at the tip for a block that is
+not there yet, and one probe turns into a sustained head-poll loop on the probed source. A source
+is probed only after it answered a head.
 
 **DEF-66 — Detection.** The sensing half of the machinery: the probes, polls and clocks
 that produce a source's health and the freshness **verdicts** (DEF-67). Detection owns
@@ -77,8 +79,14 @@ since the last delivered batch is selected again only when every other one has a
 then. Only a batch that carries blocks, read as valid, ends the round; an empty batch is not
 progress (DEF-69): a failure slower than `P-FB-COOLDOWN-MS`, such as a request timeout, lets the
 first failed source return to `unknown` before the next one fails, and the most-preferred rule
-alone would alternate between the two and never reach a third. A source in its stay-away (WP-72)
-is selected only when every other candidate is also in one.
+alone would alternate between the two and never reach a third. A switch-up (WP-63) also counts
+every source more preferred than its target as tried in the round: if the target fails at once,
+the pipe goes back to a less-preferred source, normally the one it left. A source in its
+stay-away (WP-72) is selected only when every other candidate is also in one. Under `eager`,
+while the source read last is eligible and has not failed in the round, a more-preferred source
+that has not served its probation (WP-63) is also selected only when no other candidate is left:
+a read started after a fork stays on the source it read, and does not go back to a source that
+has just left its cooldown.
 
 **WP-61 — Reading and resuming.** The pipe reads the active source from the position
 after the last block delivered to the sink, anchored to that block's hash. This is the
@@ -94,6 +102,12 @@ sources' heads (subject to `P-FB-HEAD-TTL-MS`), updates the freshness gauges, an
 the strategy with a `batch` event carrying the `lagging`, `stale` and `too slow` verdicts.
 `lagging` needs the active source's own head only when the last delivered block is more than
 `P-FB-MAX-LAG-BLOCKS` below the others' best head; at the tip the boundary MUST NOT request it.
+That request is time-boxed by `P-FB-ACTIVE-HEAD-TIMEOUT-MS`, not by the standby limit: the active
+source's head request waits behind its own data requests, and an unknown head decides nothing. On
+a finalized read, `lagging` fails the source over only when it held at every boundary for
+`P-FB-FINALIZED-LAG-GRACE-MS`, because finality moves in steps and one source can report a step
+before the others. A boundary that does not know the active head keeps that timer, and any other
+boundary without `lagging` stops it.
 A slow consumer MUST NOT make a source `lagging`: the verdict compares the active source's head
 with the others' heads, and a source whose head is more than `P-FB-MAX-LAG-BLOCKS` beyond the
 last delivered block still has blocks for the pipe. When the source's last answered head, however
@@ -108,7 +122,12 @@ otherwise the boundary MUST NOT poll standbys (at tip pace the batch cadence out
 `P-FB-HEAD-TTL-MS`, so an unconditional refresh degenerates to one poll per batch per
 standby). `use(i)`
 switches to a different source without penalising the active one; `failover` abandons
-the active source, recording a cause; `hold` continues.
+the active source, recording a cause; `hold` continues. Under `eager`, `use(i)` switches up only to
+a source that has served its probation: at each boundary, each more-preferred `healthy` source
+outside its stay-away records whether it is `behind`; its probation starts at the first boundary
+that finds it not `behind`, and starts over when a boundary finds it `behind`, when it goes
+`unhealthy`, and when it becomes active. It is served after `P-FB-SWITCH-UP-PROBATION-MS`
+without a new start.
 
 **WP-64 — Stall decision.** While a request to the active source is outstanding, the pipe
 consults the strategy every `P-FB-TICK-MS` with a `stall` event carrying the elapsed
@@ -126,20 +145,23 @@ probe verdict that arrives after the read it was issued for has ended MUST be di
 a dropped connection — says nothing about capability: it is read again after each pause of
 `P-FB-PROBE-RETRY-MS`, and if it still fails, the failure counts as a liveness failure and the
 next probe waits `P-FB-COOLDOWN-MS`, and never less than `P-FB-PROBE-INTERVAL-MS`, also in a stream restarted after a fork. A timeout is not transient here, and a refusal to serve the
-query is a capability failure. When its read ends or its time-box expires, a probe sends no new request and stops its request in flight.
+query is a capability failure. The slice is at the height DEF-65 gives. When its read ends or its time-box expires, a probe sends no new request and stops its request in flight.
 A JSON-RPC transport cannot stop a request it has sent: that request ends within its own request
 timeout and retry budget (`P-FB-RPC-REQUEST-TIMEOUT-MS`, `P-FB-RPC-RETRY-SCHEDULE-MS`).
 
 **WP-66 — Head polling.** Each source's head is polled at *its own* commitment unless the
 read has a forced commitment, in which case that one applies to every source. Polls are
-cached for `P-FB-HEAD-TTL-MS` and time-boxed by `P-FB-HEAD-TIMEOUT-MS`; a timed-out poll counts
-as a liveness failure and contributes no head. An answer that arrives after its poll timed out
+cached for `P-FB-HEAD-TTL-MS` and time-boxed by `P-FB-HEAD-TIMEOUT-MS` (the active source's head
+by `P-FB-ACTIVE-HEAD-TIMEOUT-MS`, WP-63); a timed-out standby poll counts as a liveness failure
+and contributes no head. An answer that arrives after its poll timed out
 replaces that poll's failure, unless a newer sample replaced it first, proves no liveness, and is
 cached from when it arrived. While that answer is within `P-FB-HEAD-TTL-MS`, a boundary that needs a standby head requested in it sends that standby no new request, because it would only time out again, and that standby cannot settle a pace window (WP-71). The active source's head is requested again even so (WP-63). A timed-out poll does not cancel its request, so a source has at most
 one head request in flight: a poll that finds one sends none and records nothing, neither a
 sample nor a liveness failure. The aggregate lookup is the exception: it asks every source, busy or
 not, because a source that missed the finalized lookup can still answer the hot one, and a lookup
-with no head starts the pipe at block 0. A head and the pipe position it is
+with no head starts the pipe at block 0. What a request finds out still counts after its read
+ends: its answer, and a standby's liveness result. It does not count after a read at another
+commitment starts. A read that has ended sends no new request. A head and the pipe position it is
 compared against MUST be sampled at the same instant. Only the head *number* is consumed,
 so a source offering a number-only poll (`eth_blockNumber` on an RPC source) MUST be
 polled through it rather than through a full block-reference lookup.
@@ -267,7 +289,9 @@ MUST NOT un-finalize what was already committed.
 **INV-65 — One read at a time.** [state]
 A source list drives one read at a time. A second concurrent read MUST be refused rather
 than interleaved, because the freshness state and the reported gauges describe the read
-in flight.
+in flight. A read ends at once when its consumer ends it, also while it waits for a source that
+does not answer, so the next read can start; from then on it changes no source's health, stay-away
+or probation.
 *Why:* two reads silently reinterpret each other's commitment and freshness.
 *Check:* CT-1 second concurrent read rejected.
 
@@ -312,7 +336,7 @@ is eventually read again, without operator action.
 *Precondition:* `preferPrimary` is eager; the source is `healthy`, not `behind`, not in
 its stay-away (WP-72), and has not failed while read since the last batch that carried
 blocks (WP-60).
-*Bound:* one batch boundary after those hold. *Witness:* the active source index
+*Bound:* one batch boundary after those have held for `P-FB-SWITCH-UP-PROBATION-MS` (WP-63). *Witness:* the active source index
 decreases.
 
 **LIV-62 — No permanent demotion.** A source abandoned for not progressing regains
@@ -386,6 +410,12 @@ the source judged, the verdict (the source keeps up, the consumer is the bottlen
 allowed, no better source, failed over), the shortfall, and the rates it used (the source while
 waited on, the chain, the consumer, what the source needed). It is absent while the pipe keeps within `P-FB-MAX-LAG-BLOCKS`. Each
 judgement is logged with the same rates.
+
+**OB-69 — Refusals.** Per source, the data requests it refused in a row: HTTP 401, 403 or 429,
+or JSON-RPC -32005 or -32601, from a read or a capability probe. A head request is not counted,
+another failure neither counts nor ends the run, and a delivered batch sets it to zero. When it
+reaches `P-FB-REFUSAL-WARN-AFTER`, the source is logged once, at warning level: such a source
+needs its key, plan or node fixed, and a switch cannot fix it.
 
 **OB-66 — Switch log.** Every transition to `unhealthy` is logged once, at warning level,
 with the source name and the bounded cause fields, through the pipe's own logger so that

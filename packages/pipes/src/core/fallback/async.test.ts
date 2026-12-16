@@ -23,29 +23,31 @@ async function withoutUnhandledRejections(fn: () => Promise<void>): Promise<unkn
 
 describe('withTimeout', () => {
   it('resolves with the value when it settles before the timeout', async () => {
-    await expect(withTimeout(Promise.resolve(42), 1000, () => new Error('nope'))).resolves.toBe(42)
+    await expect(withTimeout(Promise.resolve(42), { ms: 1000, error: () => new Error('nope') })).resolves.toBe(42)
   })
 
   it('rejects with makeError() when the timeout fires first', async () => {
     const never = new Promise<never>(() => {})
-    await expect(withTimeout(never, 5, () => new Error('timed out'))).rejects.toThrow('timed out')
+    await expect(withTimeout(never, { ms: 5, error: () => new Error('timed out') })).rejects.toThrow('timed out')
   })
 
   it('carries an arbitrary (non-Error) rejection value from makeError', async () => {
     const cause = { reason: 'timeout' as const, code: 1 } // e.g. a classified SourceErrorInfo
-    await expect(withTimeout(new Promise<never>(() => {}), 5, () => cause)).rejects.toBe(cause)
+    await expect(withTimeout(new Promise<never>(() => {}), { ms: 5, error: () => cause })).rejects.toBe(cause)
   })
 
   it('returns the promise unchanged when ms is null (guard disabled)', () => {
     const p = Promise.resolve('v')
-    expect(withTimeout(p, null, () => new Error('nope'))).toBe(p) // identity: no race wrapper
+    expect(withTimeout(p, { ms: null, error: () => new Error('nope') })).toBe(p) // identity: no race wrapper
   })
 
   it('does not surface an unhandled rejection from the promise abandoned after a timeout', async () => {
     const unhandled = await withoutUnhandledRejections(async () => {
       // rejects only AFTER the timeout already fired — withTimeout must have silenced it
       const rejectsLate = new Promise((_r, reject) => setTimeout(() => reject(new Error('late')), 5))
-      await expect(withTimeout(rejectsLate, 1, () => new Error('timed out'))).rejects.toThrow('timed out')
+      await expect(withTimeout(rejectsLate, { ms: 1, error: () => new Error('timed out') })).rejects.toThrow(
+        'timed out',
+      )
     })
     expect(unhandled).toHaveLength(0)
   })

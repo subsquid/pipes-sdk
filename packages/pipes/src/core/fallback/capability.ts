@@ -48,8 +48,8 @@ export function makeCapabilityProbe(
   const timeoutMs = settings.timeoutMs ?? DEFAULT_TIMEOUT_MS
 
   return async (atCursor?: BlockCursor, signal?: AbortSignal): Promise<ProbeResult> => {
-    // At the last delivered block, never past it: `atCursor + 1` parks the slice at the tip, where
-    // an RPC source re-fetches its head every ~100ms.
+    // The fallback keeps `atCursor` below the source's head: a slice parked at the tip makes an RPC
+    // source re-fetch its head every ~100ms.
     const from = atCursor ? atCursor.number : query.fromBlock
     // No `parentBlockHash`: a probe that faults on a reorg would misreport it as incapability.
     const probeQuery = { ...query, fromBlock: from, toBlock: from, parentBlockHash: undefined }

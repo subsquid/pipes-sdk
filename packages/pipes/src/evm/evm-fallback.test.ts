@@ -148,6 +148,8 @@ describe('createEvmFallbackClient — source specs', () => {
       const flaky = await portal([
         { statusCode: 503 },
         { statusCode: 503 },
+        { statusCode: 503 },
+        { statusCode: 503 },
         { statusCode: 200, data: [{ header: { number: 1, hash: '0x1', timestamp: 1000 } }] },
       ])
       const standby = await portal([
