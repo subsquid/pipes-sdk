@@ -15,10 +15,11 @@ A flat options object where one threshold both defines a measurement and commits
 reaction makes it impossible to change one without the other.
 
 **Detection** owns every threshold and measurement: probes, head polls, liveness, cooldowns
-and the freshness conditions. It publishes verdicts (`lagging`, `stale`, `behind`) on the
+and the freshness conditions. It publishes verdicts (`lagging`, `stale`, `too slow`, `behind`) on the
 events it raises. **Strategy** owns decisions and holds no thresholds. It is consulted when
 nothing is being read, after a batch, and while a request is outstanding, and answers `use`,
-`failover`, `hold` or `abort`. Its only options are `preferPrimary` and `allDownTimeoutMs`.
+`failover`, `hold` or `abort`. Its options are `preferPrimary`, `allDownTimeoutMs`, and the
+stay-away from a source left for being too slow (`reclaimBackoffMs`, `maxReclaimBackoffMs`).
 
 The strategy is internal. A user-supplied strategy function had no caller, and it forced
 special cases on the engine: head polls and the stall ticker always on, a decision computed
