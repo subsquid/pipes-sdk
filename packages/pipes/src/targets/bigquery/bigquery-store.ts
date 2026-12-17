@@ -104,6 +104,18 @@ export type CommitTableStats = {
   bytes: number
 }
 
+/**
+ * Self-contained snapshot of one batch's buffered rows and pre-encoded proto bytes, detached
+ * from `BigQueryWriter`'s mutable intake buffers so a pipelined target can populate and encode
+ * batch N+1 while batch N's `AppendRows` RPCs are still in flight.
+ */
+export type DetachedBatch = {
+  entries: Array<{ table: string; schema: TableField[]; rows: Row[]; encoded: Uint8Array[] }>
+  stats: Record<string, CommitTableStats>
+  totalRows: number
+  totalBytes: number
+}
+
 /** Per-table long-lived Committed stream state, cached across batches. */
 type StreamState = {
   streamId: string
@@ -336,6 +348,60 @@ export class BigQueryWriter {
       }),
     )
     this.#encodedBuffer.clear()
+
+    return Object.fromEntries(results)
+  }
+
+  /**
+   * Encodes all buffered tables, snapshots their rows/encoded bytes/stats into an independent
+   * `DetachedBatch`, and clears the writer's mutable buffers synchronously. Subsequent `insert()`
+   * calls belong cleanly to the next batch while `commitDetached()` streams this one.
+   */
+  detachBatch(): DetachedBatch {
+    const entries: DetachedBatch['entries'] = []
+    const stats: Record<string, CommitTableStats> = {}
+    let totalRows = 0
+    let totalBytes = 0
+
+    for (const [table, rows] of this.#buffer) {
+      const schema = this.#schemas.get(table)
+      if (!schema) {
+        throw new BigQueryTargetError(
+          BIGQUERY_ERROR_CODES.INTERNAL_SCHEMA_MAP,
+          `Internal: no schema registered for tracked table '${table}'`,
+        )
+      }
+
+      const encoded = this.#encodeIfNeeded(table, rows)
+      const bytes = encoded.reduce((sum, b) => sum + b.byteLength, 0)
+
+      entries.push({ table, schema, rows, encoded })
+      stats[table] = { rows: rows.length, bytes }
+      totalRows += rows.length
+      totalBytes += bytes
+    }
+
+    this.#buffer.clear()
+    this.#encodedBuffer.clear()
+
+    return { entries, stats, totalRows, totalBytes }
+  }
+
+  /**
+   * Commits a batch previously snapshotted by `detachBatch()`. Never reads or clears the
+   * writer's intake buffers (`#buffer` / `#encodedBuffer`), so the next batch can be prepared
+   * concurrently while `AppendRows` RPCs for this batch are in flight.
+   */
+  async commitDetached(batch: DetachedBatch): Promise<Record<string, CommitTableStats>> {
+    if (batch.entries.length === 0) return {}
+
+    const results = await Promise.all(
+      batch.entries.map(async ({ table, schema, rows, encoded }) => {
+        const stats = await this.#commitTable(this.#tablePath(table), schema, rows, {}, encoded)
+
+        return [table, stats] as const
+      }),
+    )
 
     return Object.fromEntries(results)
   }

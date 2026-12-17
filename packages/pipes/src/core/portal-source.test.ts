@@ -1740,3 +1740,125 @@ describe('Portal stream fork with a partial canonical window', () => {
     },
   )
 })
+
+describe('PortalStream — deferBatchEnd', () => {
+  withPortal(
+    'leaves ack undefined and calls batchProcessed on resume when deferBatchEnd is omitted',
+    async ({ portal: serve }) => {
+      const portal = await serve({ latest: 2, finalized: 2, blocksPerResponse: 1 })
+      const metrics = mockMetricsServer()
+      const processed: number[] = []
+      metrics.server.batchProcessed = (ctx) => {
+        processed.push(ctx.stream.state.current.number)
+      }
+
+      const ackTypes: string[] = []
+      const processedWhenYielded: number[][] = []
+
+      await evmPortalStream({
+        id: 'test',
+        portal: { url: portal.url, maxBytes: 1 },
+        metrics: metrics.server,
+        profiler: true,
+        logger: 'silent',
+        outputs: blockDecoder({ from: 1, to: 2 }),
+      }).pipeTo(
+        createTarget({
+          write: async ({ read }) => {
+            for await (const batch of read()) {
+              ackTypes.push(typeof batch.ack)
+              processedWhenYielded.push([...processed])
+            }
+          },
+        }),
+      )
+
+      expect(ackTypes).toEqual(['undefined', 'undefined'])
+      expect(processedWhenYielded).toEqual([[], [1]])
+      expect(processed).toEqual([1, 2])
+    },
+  )
+
+  withPortal('defers batchEnd until ack() is called and keeps ack() idempotent', async ({ portal: serve }) => {
+    const portal = await serve({ latest: 2, finalized: 2, blocksPerResponse: 1 })
+    const metrics = mockMetricsServer()
+    const snapshots: { block: number; spans: string[] }[] = []
+    metrics.server.batchProcessed = (ctx) => {
+      const spans: string[] = []
+      ctx.profiler.transform((span) => {
+        spans.push(span.name)
+      })
+      snapshots.push({ block: ctx.stream.state.current.number, spans })
+    }
+
+    await evmPortalStream({
+      id: 'test',
+      portal: { url: portal.url, maxBytes: 1 },
+      metrics: metrics.server,
+      profiler: true,
+      logger: 'silent',
+      outputs: blockDecoder({ from: 1, to: 2 }),
+    }).pipeTo(
+      createTarget({
+        write: async ({ read }) => {
+          const iter = read(undefined, { deferBatchEnd: true })[Symbol.asyncIterator]()
+          const first = await iter.next()
+          expect(first.done).toBe(false)
+          const b1 = first.value
+          expect(typeof b1.ack).toBe('function')
+
+          const b1CommitSpan = b1.ctx.profiler.start('deferred commit')
+
+          // Advance to batch 2 BEFORE acking batch 1: batchProcessed must NOT fire early.
+          const second = await iter.next()
+          expect(second.done).toBe(false)
+          const b2 = second.value
+          expect(snapshots).toEqual([])
+
+          b1CommitSpan.end()
+          b1.ack?.()
+          b1.ack?.() // idempotent: second call is a no-op
+
+          expect(snapshots).toHaveLength(1)
+          expect(snapshots[0].block).toBe(1)
+          expect(snapshots[0].spans).toContain('deferred commit')
+
+          b2.ack?.()
+          const end = await iter.next()
+          expect(end.done).toBe(true)
+        },
+      }),
+    )
+
+    expect(snapshots.map((s) => s.block)).toEqual([1, 2])
+  })
+
+  withPortal('does not call batchProcessed when target throws before ack()', async ({ portal: serve }) => {
+    const portal = await serve({ latest: 2, finalized: 2, blocksPerResponse: 1 })
+    const metrics = mockMetricsServer()
+    const processed: number[] = []
+    metrics.server.batchProcessed = (ctx) => {
+      processed.push(ctx.stream.state.current.number)
+    }
+
+    const run = evmPortalStream({
+      id: 'test',
+      portal: { url: portal.url, maxBytes: 1 },
+      metrics: metrics.server,
+      profiler: true,
+      logger: 'silent',
+      outputs: blockDecoder({ from: 1, to: 2 }),
+    }).pipeTo(
+      createTarget({
+        write: async ({ read }) => {
+          for await (const _batch of read(undefined, { deferBatchEnd: true })) {
+            throw new Error('target failed before ack')
+          }
+        },
+      }),
+    )
+
+    await expect(run).rejects.toThrow('target failed before ack')
+    expect(processed).toEqual([])
+  })
+})

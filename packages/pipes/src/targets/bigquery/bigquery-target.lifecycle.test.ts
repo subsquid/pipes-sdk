@@ -158,7 +158,7 @@ const TABLES: TrackedTable[] = [
 const cursor = (number: number, hash = `0x${number}`): BlockCursor => ({ number, hash })
 
 /** Drives the target the way `pipeTo` does, with a source id to key the cursor by. */
-function writeAll(target: Target<unknown>, read: () => AsyncGenerator<unknown>) {
+function writeAll<T>(target: Target<T>, read: () => AsyncGenerator<unknown>) {
   return target.write({ read: read as never, logger: testLogger(), id: 'test-pipe' })
 }
 
@@ -1855,4 +1855,563 @@ describe('BigQueryWriter — append reporting', () => {
       }),
     )
   })
+})
+
+// -----------------------------------------------------------------------------
+// bigqueryTarget — opt-in pipelined commits (settings.pipeline = true)
+// -----------------------------------------------------------------------------
+
+describe('bigqueryTarget — pipelined commits (settings.pipeline)', () => {
+  type SyncWalRow = {
+    op: string
+    committed: boolean
+    current?: string
+    range_low?: number | string
+    range_high?: number | string
+    timestamp?: number | string
+  }
+
+  function deferred<T = void>() {
+    let resolve!: (value: T) => void
+    let reject!: (err: unknown) => void
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+
+    return { promise, resolve, reject }
+  }
+
+  function makePipelinedHarness(
+    opts: {
+      onDataAppend?: (ctx: {
+        call: number
+        rows: Record<string, unknown>[]
+        offset?: number | string | null
+      }) => Promise<unknown>
+      onSyncAppend?: (ctx: { call: number; row: SyncWalRow; offset?: number | string | null }) => Promise<unknown>
+      queryRows?: unknown[]
+    } = {},
+  ) {
+    const { writer, calls } = makeWriter()
+    const { bq, dmlCalls, queryCalls } = makeBigQuery({ queryRows: opts.queryRows })
+    const syncRows: SyncWalRow[] = []
+    const dataRows: Record<string, unknown>[][] = []
+    let dataCall = 0
+    let syncCall = 0
+    let writersClosed = 0
+
+    const protoWriterFactory: ProtoWriterFactory = ({ protoDescriptor }) => ({
+      appendRows: ({ serializedRows }, offset) => {
+        const decoded = decodeProtoRows(serializedRows, protoDescriptor)
+        const isSync = decoded.length > 0 && 'op' in decoded[0]
+
+        if (isSync) {
+          const row = decoded[0] as unknown as SyncWalRow
+          syncRows.push(row)
+          const call = ++syncCall
+
+          return {
+            getResult: () => (opts.onSyncAppend ? opts.onSyncAppend({ call, row, offset }) : Promise.resolve({})),
+          }
+        }
+
+        dataRows.push(decoded)
+        const call = ++dataCall
+
+        return {
+          getResult: () =>
+            opts.onDataAppend ? opts.onDataAppend({ call, rows: decoded, offset }) : Promise.resolve({}),
+        }
+      },
+      close: () => {
+        writersClosed++
+      },
+    })
+
+    return {
+      bq,
+      writer,
+      calls,
+      dmlCalls,
+      queryCalls,
+      syncRows,
+      dataRows,
+      protoWriterFactory,
+      writersClosed: () => writersClosed,
+    }
+  }
+
+  it('overlaps batch 2 preparation with batch 1 AppendRows while keeping WAL + commits strictly ordered', async () => {
+    const append1Started = deferred()
+    const releaseAppend1 = deferred()
+    const batch2OnDataDone = deferred()
+    const timeline: string[] = []
+
+    const h = makePipelinedHarness({
+      onDataAppend: async ({ call }) => {
+        timeline.push(`append:start:${call}`)
+        if (call === 1) {
+          append1Started.resolve()
+          await releaseAppend1.promise
+        }
+        timeline.push(`append:end:${call}`)
+
+        return {}
+      },
+      onSyncAppend: async ({ row }) => {
+        timeline.push(`wal:${row.committed ? 'post' : 'pre'}:${row.range_high ?? row.current}`)
+
+        return {}
+      },
+    })
+
+    const target = bigqueryTarget<number>({
+      client: { bigquery: h.bq, writer: h.writer },
+      dataset: 'd',
+      tables: TABLES,
+      settings: { pipeline: true, protoWriterFactory: h.protoWriterFactory },
+      onData: async ({ store, data }) => {
+        timeline.push(`onData:${data}`)
+        store.insert('events', [{ block_number: data, tx_hash: `0x${data}` }])
+        if (data === 20) {
+          batch2OnDataDone.resolve()
+        }
+      },
+    })
+
+    const run = writeAll(target, async function* () {
+      yield { data: 10, ctx: makeBatchContext(cursor(10), [], 1) }
+      // Yield batch 2 immediately after batch 1's commit is launched.
+      yield { data: 20, ctx: makeBatchContext(cursor(20), [], 1) }
+      yield { data: 30, ctx: makeBatchContext(cursor(30), [], 1) }
+    })
+
+    // Wait until batch 1's AppendRows is paused in flight.
+    await append1Started.promise
+    // Batch 2's onData MUST run BEFORE batch 1's AppendRows finishes (proves overlap!).
+    await batch2OnDataDone.promise
+
+    // Batch 2's WAL pre-commit MUST NOT have been issued yet while batch 1 is still committing.
+    expect(h.syncRows).toHaveLength(1)
+    expect(h.syncRows[0]).toMatchObject({ op: 'commit', committed: false, range_low: '1', range_high: '10' })
+
+    // Release batch 1 and let all 3 batches finish.
+    releaseAppend1.resolve()
+    await run
+
+    // Exact WAL total order: pre(1), post(1), pre(2), post(2), pre(3), post(3).
+    expect(h.syncRows.map((r) => [r.op, r.committed, r.range_low ?? null, r.range_high ?? null])).toEqual([
+      ['commit', false, '1', '10'],
+      ['commit', true, null, null],
+      ['commit', false, '11', '20'],
+      ['commit', true, null, null],
+      ['commit', false, '21', '30'],
+      ['commit', true, null, null],
+    ])
+
+    // Monotonic timestamps across all WAL rows.
+    const timestamps = h.syncRows.map((r) => Number(r.timestamp))
+    for (let i = 1; i < timestamps.length; i++) {
+      expect(timestamps[i]).toBeGreaterThan(timestamps[i - 1])
+    }
+
+    // Confirm onData:20 happened before append:end:1 in the event timeline.
+    expect(timeline.indexOf('onData:20')).toBeGreaterThan(-1)
+    expect(timeline.indexOf('onData:20')).toBeLessThan(timeline.indexOf('append:end:1'))
+  })
+
+  it('waits for an in-flight commit before resolveFork computes upper and executes fork DELETEs', async () => {
+    const append1Started = deferred()
+    const releaseAppend1 = deferred()
+    const timeline: string[] = []
+    let forkResolved = false
+
+    const h = makePipelinedHarness({
+      onDataAppend: async ({ call }) => {
+        timeline.push(`append:start:${call}`)
+        if (call === 1) {
+          append1Started.resolve()
+          await releaseAppend1.promise
+        }
+        timeline.push(`append:end:${call}`)
+
+        return {}
+      },
+      onSyncAppend: async ({ row }) => {
+        timeline.push(`wal:${row.op}:${row.committed ? 'post' : 'pre'}`)
+
+        return {}
+      },
+    })
+
+    // state.fork queries committed sync rows; return batch 1's rollback chain once committed.
+    ;(h.bq.query as unknown as Mock).mockImplementation(async ({ query }: { query: string }) => {
+      if (query.includes('FROM `p.d.sync`') && query.includes('committed')) {
+        return [
+          [
+            {
+              op: 'commit',
+              committed: true,
+              current: JSON.stringify(cursor(10)),
+              finalized: JSON.stringify(cursor(5)),
+              rollback_chain: JSON.stringify([cursor(6), cursor(7), cursor(8), cursor(9), cursor(10)]),
+              timestamp: 1000,
+            },
+          ],
+        ]
+      }
+
+      return [[]]
+    })
+
+    const target = bigqueryTarget<number>({
+      client: { bigquery: h.bq, writer: h.writer },
+      dataset: 'd',
+      tables: TABLES,
+      settings: { pipeline: true, protoWriterFactory: h.protoWriterFactory },
+      onData: ({ store, data }) => {
+        store.insert('events', [{ block_number: data }])
+      },
+      onBeforeRollback: ({ cursor: safe }) => {
+        timeline.push(`beforeRollback:${safe.number}`)
+      },
+      onAfterRollback: ({ cursor: safe }) => {
+        timeline.push(`afterRollback:${safe.number}`)
+      },
+    })
+
+    const run = writeAll(target, async function* () {
+      yield { data: 10, ctx: makeBatchContext(cursor(10), [cursor(6), cursor(7), cursor(8), cursor(9), cursor(10)], 1) }
+
+      // Simulate Portal 409 arriving while batch 1's AppendRows is still in flight.
+      await append1Started.promise
+      const forkPromise = target.resolveFork!([cursor(5), cursor(6), cursor(7, '0x7b')]).then((safe) => {
+        forkResolved = true
+
+        return safe
+      })
+
+      // Give microtasks a chance to run: resolveFork MUST stay blocked until batch 1 commits.
+      await new Promise((resolve) => setTimeout(resolve, 15))
+      expect(forkResolved).toBe(false)
+      expect(h.dmlCalls.filter((c) => c.sql.includes('DELETE FROM `p.d.events`'))).toHaveLength(0)
+
+      releaseAppend1.resolve()
+      const safe = await forkPromise
+      expect(safe).toEqual(cursor(6))
+
+      // Post-fork canonical batch must anchor on safeCursor (6) → range [7, 8].
+      yield { data: 8, ctx: makeBatchContext(cursor(8, '0x8b'), [cursor(7, '0x7b'), cursor(8, '0x8b')], 1) }
+    })
+
+    await run
+
+    // Batch 1 finished wal post-commit BEFORE rollback started.
+    expect(timeline.indexOf('wal:commit:post')).toBeLessThan(timeline.indexOf('wal:rollback:pre'))
+    expect(timeline.indexOf('wal:rollback:pre')).toBeLessThan(timeline.indexOf('beforeRollback:6'))
+
+    // Fork DELETE covered up through batch 1's block 10 (not stale 0).
+    const eventsDelete = h.dmlCalls.find((c) => c.sql.includes('DELETE FROM `p.d.events`'))
+    expect(eventsDelete?.params).toEqual({ safe: 6, upper: 10 })
+
+    // Post-fork batch anchored at low=7, high=8.
+    const postForkPre = h.syncRows.find((r) => r.op === 'commit' && !r.committed && r.range_low === '7')
+    expect(postForkPre).toMatchObject({ range_low: '7', range_high: '8' })
+  })
+
+  it('aborts cleanly without writing WAL pre-commit for batch 2 when batch 1 AppendRows fails', async () => {
+    const append1Started = deferred()
+    const failAppend1 = deferred()
+    const batch2Prepared = deferred()
+    let iteratorClosed = false
+
+    const h = makePipelinedHarness({
+      onDataAppend: async ({ call }) => {
+        if (call === 1) {
+          append1Started.resolve()
+          await failAppend1.promise
+          throw Object.assign(new Error('invalid schema'), { code: 3 })
+        }
+
+        return {}
+      },
+    })
+
+    const target = bigqueryTarget<number>({
+      client: { bigquery: h.bq, writer: h.writer },
+      dataset: 'd',
+      tables: TABLES,
+      settings: { pipeline: true, protoWriterFactory: h.protoWriterFactory },
+      onData: ({ store, data }) => {
+        store.insert('events', [{ block_number: data }])
+        if (data === 20) {
+          batch2Prepared.resolve()
+        }
+      },
+    })
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => unhandled.push(reason)
+    process.on('unhandledRejection', onUnhandled)
+
+    try {
+      const run = writeAll(target, async function* () {
+        try {
+          yield { data: 10, ctx: makeBatchContext(cursor(10), [], 1) }
+          yield { data: 20, ctx: makeBatchContext(cursor(20), [], 1) }
+          yield { data: 30, ctx: makeBatchContext(cursor(30), [], 1) }
+        } finally {
+          iteratorClosed = true
+        }
+      })
+
+      await append1Started.promise
+      await batch2Prepared.promise
+      failAppend1.resolve()
+
+      await expect(run).rejects.toThrow('invalid schema')
+      // Only batch 1 wrote WAL pre-commit; batch 2 never touched BigQuery.
+      expect(h.syncRows).toHaveLength(1)
+      expect(h.syncRows[0]).toMatchObject({ range_low: '1', range_high: '10', committed: false })
+      expect(iteratorClosed).toBe(true)
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
+  it('fails fast when an in-flight commit rejects while waiting on an idle Portal stream', async () => {
+    const failAppend1 = deferred()
+
+    const h = makePipelinedHarness({
+      onDataAppend: async () => {
+        await failAppend1.promise
+        throw Object.assign(new Error('fatal append failure'), { code: 3 })
+      },
+    })
+
+    const target = bigqueryTarget<number>({
+      client: { bigquery: h.bq, writer: h.writer },
+      dataset: 'd',
+      tables: TABLES,
+      settings: { pipeline: true, protoWriterFactory: h.protoWriterFactory },
+      onData: ({ store, data }) => {
+        store.insert('events', [{ block_number: data }])
+      },
+    })
+
+    const run = writeAll(target, async function* () {
+      yield { data: 10, ctx: makeBatchContext(cursor(10), [], 1) }
+      // Simulate an idle stream at chain head that never yields another batch.
+      await new Promise(() => {})
+    })
+
+    // Let iter.next() block on the idle generator, then fail batch 1's AppendRows.
+    await new Promise((resolve) => setTimeout(resolve, 15))
+    failAppend1.resolve()
+
+    await expect(run).rejects.toThrow('fatal append failure')
+  })
+
+  it('lets batch 1 finish committing before closing streams when onData(2) throws, and excludes onData from append errors', async () => {
+    const append1Started = deferred()
+    const releaseAppend1 = deferred()
+    let batch1CommittedBeforeStreamClose = false
+    const metrics = mockMetricsServer()
+
+    const h = makePipelinedHarness({
+      onDataAppend: async ({ call }) => {
+        if (call === 1) {
+          append1Started.resolve()
+          await releaseAppend1.promise
+        }
+
+        return {}
+      },
+    })
+
+    const wrappedFactory: ProtoWriterFactory = (args) => {
+      const inner = h.protoWriterFactory(args)
+
+      return {
+        appendRows: inner.appendRows,
+        close: () => {
+          if (h.syncRows.some((r) => r.committed)) {
+            batch1CommittedBeforeStreamClose = true
+          }
+          inner.close()
+        },
+      }
+    }
+
+    const target = bigqueryTarget<number>({
+      client: { bigquery: h.bq, writer: h.writer },
+      dataset: 'd',
+      tables: TABLES,
+      settings: { pipeline: true, protoWriterFactory: wrappedFactory },
+      onData: ({ store, data }) => {
+        if (data === 20) {
+          store.insert('events', [{ block_number: 20 }])
+          throw new Error('user mapper bug')
+        }
+        store.insert('events', [{ block_number: data }])
+      },
+    })
+
+    const run = writeAll(target, async function* () {
+      yield { data: 10, ctx: makeBatchContext(cursor(10), [], 1, metrics) }
+      await append1Started.promise
+      yield { data: 20, ctx: makeBatchContext(cursor(20), [], 1, metrics) }
+    })
+
+    // Release batch 1 shortly after onData(2) throws so finally can drain it cleanly.
+    setTimeout(() => releaseAppend1.resolve(), 15)
+
+    await expect(run).rejects.toThrow('user mapper bug')
+    // Batch 1 completed its WAL post-commit before teardown closed any stream.
+    expect(h.syncRows.map((r) => r.committed)).toEqual([false, true])
+    expect(batch1CommittedBeforeStreamClose).toBe(true)
+    // onData error must NOT be classified as a BigQuery append error.
+    expect(metrics.counter('sqd_bigquery_append_errors_total').total).toBe(0)
+    expect(h.writersClosed()).toBeGreaterThan(0)
+  })
+
+  it('handles empty batches in pipelined mode without stalling or skipping WAL rows', async () => {
+    const h = makePipelinedHarness()
+    const target = bigqueryTarget<number>({
+      client: { bigquery: h.bq, writer: h.writer },
+      dataset: 'd',
+      tables: TABLES,
+      settings: { pipeline: true, protoWriterFactory: h.protoWriterFactory },
+      onData: ({ store, data }) => {
+        if (data === 20) {
+          store.insert('events', [{ block_number: 20 }])
+        }
+      },
+    })
+
+    await writeAll(target, async function* () {
+      yield { data: 10, ctx: makeBatchContext(cursor(10), [], 1) }
+      yield { data: 20, ctx: makeBatchContext(cursor(20), [], 1) }
+      yield { data: 30, ctx: makeBatchContext(cursor(30), [], 1) }
+    })
+
+    expect(h.dataRows).toHaveLength(1)
+    expect(h.syncRows.map((r) => [r.committed, r.range_low ?? null, r.range_high ?? null])).toEqual([
+      [false, '1', '10'],
+      [true, null, null],
+      [false, '11', '20'],
+      [true, null, null],
+      [false, '21', '30'],
+      [true, null, null],
+    ])
+  })
+
+  withPortal('commits the batch in flight on SIGTERM without starting the next batch (WP-33)', async ({ portal }) => {
+    const blocks = Array.from({ length: 5 }, (_, i) => mockBlock({ number: i + 1 }))
+    const chain = await portal({ blocks, blocksPerResponse: 1 })
+    const h = makePipelinedHarness()
+    const seen: number[] = []
+
+    const target = bigqueryTarget<{ number: number }[]>({
+      client: { bigquery: h.bq, writer: h.writer },
+      dataset: 'd',
+      tables: TABLES,
+      settings: { pipeline: true, protoWriterFactory: h.protoWriterFactory },
+      onData: async ({ store, data }) => {
+        seen.push(data[0].number)
+        store.insert(
+          'events',
+          data.map((block) => ({ block_number: block.number })),
+        )
+        process.emit('SIGTERM', 'SIGTERM')
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      },
+    })
+
+    const stream = evmPortalStream({
+      id: 'test-pipe',
+      portal: { url: chain.url, maxBytes: 1 },
+      logger: 'silent',
+      outputs: evmQuery()
+        .addRange({ from: 1, to: 5 })
+        .addFields({ block: { number: true, hash: true, timestamp: true } })
+        .build()
+        .pipe((bs) => bs.map((b) => b.header)),
+    })
+
+    await expect(stream.pipeTo(target)).rejects.toBeInstanceOf(PipelineStoppedError)
+
+    expect(seen).toEqual([1])
+    expect(h.syncRows.map((r) => r.committed)).toEqual([false, true])
+    expect(h.writersClosed()).toBe(2)
+    expect(h.calls.close).toBe(0)
+  })
+
+  withPortal(
+    'delivers complete profiler trees and commit metrics strictly in batch order via deferBatchEnd',
+    async ({ portal }) => {
+      const blocks = Array.from({ length: 3 }, (_, i) => mockBlock({ number: i + 1, timestamp: 1_700_000_000 + i }))
+      const chain = await portal({ blocks, blocksPerResponse: 1 })
+      const metrics = mockMetricsServer()
+      const snapshots: { block: number; spans: string[] }[] = []
+
+      metrics.server.batchProcessed = (ctx) => {
+        const spans: string[] = []
+        ctx.profiler.transform((span) => {
+          spans.push(span.name)
+        })
+        snapshots.push({ block: ctx.stream.state.current.number, spans })
+      }
+
+      const h = makePipelinedHarness({
+        onDataAppend: async () => {
+          // Small delay so batch N+1 overlaps with batch N's commit.
+          await new Promise((resolve) => setTimeout(resolve, 10))
+
+          return {}
+        },
+      })
+
+      const target = bigqueryTarget<{ number: number }[]>({
+        client: { bigquery: h.bq, writer: h.writer },
+        dataset: 'd',
+        tables: TABLES,
+        settings: { pipeline: true, protoWriterFactory: h.protoWriterFactory },
+        onData: ({ store, data }) => {
+          store.insert(
+            'events',
+            data.map((block) => ({ block_number: block.number })),
+          )
+        },
+      })
+
+      await evmPortalStream({
+        id: 'test-pipe',
+        portal: { url: chain.url, maxBytes: 1 },
+        metrics: metrics.server,
+        profiler: true,
+        logger: 'silent',
+        outputs: evmQuery()
+          .addRange({ from: 1, to: 3 })
+          .addFields({ block: { number: true, hash: true, timestamp: true } })
+          .build()
+          .pipe((bs) => bs.map((b) => b.header)),
+      }).pipeTo(target)
+
+      expect(snapshots.map((s) => s.block)).toEqual([1, 2, 3])
+      for (const snap of snapshots) {
+        expect(snap.spans).toContain('bigquery')
+        expect(snap.spans).toContain('user onData')
+        expect(snap.spans).toContain('encode rows')
+        expect(snap.spans).toContain('wal pre-commit')
+        expect(snap.spans).toContain('commit data tables')
+        expect(snap.spans).toContain('wal post-commit')
+      }
+
+      expect(metrics.histogram('sqd_bigquery_commit_duration_seconds').observations).toHaveLength(3)
+      expect(metrics.histogram('sqd_bigquery_block_to_commit_lag_seconds').observations).toHaveLength(3)
+    },
+  )
 })

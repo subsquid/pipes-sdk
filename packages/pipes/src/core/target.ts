@@ -28,6 +28,13 @@ export type ReadOptions = {
    * one batch per response, is cheaper.
    */
   perBlockUnfinalized?: boolean
+  /**
+   * Defer closing each batch's root profiler span and calling `metricsServer.batchProcessed`
+   * until the target invokes `batch.ack()`. Targets that overlap preparing batch N+1 with
+   * committing batch N opt in so batch N's commit spans finish before `batchProcessed` snapshots
+   * them. Default `false` (ends automatically on the next iterator step).
+   */
+  deferBatchEnd?: boolean
 }
 
 export type Target<In> = {

@@ -144,7 +144,15 @@ export type BatchContext = {
 /** A head-only response. Before the first block there is no cursor, so there is no `stream`. */
 export type HeadContext = Omit<BatchContext, 'stream'> & { stream?: StreamInfo }
 
-export type PortalBatch<T = any> = { data: T; ctx: BatchContext }
+export type PortalBatch<T = any> = {
+  data: T
+  ctx: BatchContext
+  /**
+   * Present when `read(state, { deferBatchEnd: true })` was requested. Idempotently closes the
+   * batch's root profiler span and notifies `metricsServer.batchProcessed`.
+   */
+  ack?: () => void
+}
 
 type SourceReadOptions = ReadOptions & { finalized?: boolean; signal?: AbortSignal }
 
@@ -764,9 +772,22 @@ export class PortalStream<Q extends QueryBuilder<any>, T = any> {
     while (true) {
       try {
         for await (const batch of this.read(state, options, run)) {
-          yield batch as PortalBatch<T>
-          this.batchEnd(batch.ctx)
-          this.#position = batch.ctx.stream.state.current
+          if (options.deferBatchEnd) {
+            let ended = false
+            const ack = () => {
+              if (ended) return
+
+              ended = true
+              this.batchEnd(batch.ctx)
+              this.#position = batch.ctx.stream.state.current
+            }
+
+            yield { ...batch, ack } as PortalBatch<T>
+          } else {
+            yield batch as PortalBatch<T>
+            this.batchEnd(batch.ctx)
+            this.#position = batch.ctx.stream.state.current
+          }
         }
 
         return

@@ -791,3 +791,109 @@ describe('assertSchemaMatches', () => {
     ).not.toThrow()
   })
 })
+
+describe('BigQueryWriter — detachBatch and commitDetached', () => {
+  const tables: TrackedTable[] = [
+    {
+      table: 'events',
+      blockNumberColumn: 'block_number',
+      schema: [
+        { name: 'block_number', type: 'INT64', mode: 'REQUIRED' },
+        { name: 'value', type: 'STRING' },
+      ],
+    },
+    {
+      table: 'transfers',
+      blockNumberColumn: 'block_number',
+      schema: [{ name: 'block_number', type: 'INT64', mode: 'REQUIRED' }],
+    },
+  ]
+
+  function makeStoreWithAppends() {
+    const appends: { table: string; count: number; offset?: number | string | null }[] = []
+    let releaseFirst: (() => void) | undefined
+    let firstPaused = false
+
+    const fakeWriter = {
+      createWriteStream: vi.fn(async ({ destinationTable }: { destinationTable: string }) => `${destinationTable}/s/1`),
+      createStreamConnection: vi.fn(async () => ({ finalize: vi.fn(), close: vi.fn(), on: vi.fn() })),
+      close: vi.fn(),
+    } as any
+
+    const store = new BigQueryWriter({} as BigQuery, fakeWriter, {
+      projectId: 'p',
+      dataset: 'd',
+      trackedTables: tables,
+      syncTable: { dataset: 'd', table: 'sync' },
+      protoWriterFactory: ({ connection }) => ({
+        appendRows: ({ serializedRows }, offset) => {
+          const table = String(connection)
+          appends.push({ table, count: serializedRows.length, offset })
+
+          if (!firstPaused) {
+            firstPaused = true
+
+            return {
+              getResult: () =>
+                new Promise<unknown>((resolve) => {
+                  releaseFirst = () => resolve({})
+                }),
+            }
+          }
+
+          return { getResult: async () => ({}) }
+        },
+        close: () => {},
+      }),
+    })
+
+    return { store, appends, releaseFirst: () => releaseFirst?.() }
+  }
+
+  it('detaches encoded rows and isolates subsequent inserts while commitDetached is in flight', async () => {
+    const { store, appends, releaseFirst } = makeStoreWithAppends()
+
+    store.insert('events', [{ block_number: 1, value: 'a' }])
+    const batch1 = store.detachBatch()
+
+    expect(batch1.totalRows).toBe(1)
+    expect(batch1.totalBytes).toBeGreaterThan(0)
+    expect(batch1.stats).toEqual({ events: { rows: 1, bytes: batch1.totalBytes } })
+    // Intake buffers are cleared immediately upon detach.
+    expect(store.getBufferStats()).toEqual({})
+
+    const commit1 = store.commitDetached(batch1)
+    // Allow stream creation + first appendRows call to pause.
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    // Insert and detach batch 2 while batch 1 is still committing.
+    store.insert('events', [
+      { block_number: 2, value: 'b' },
+      { block_number: 3, value: 'c' },
+    ])
+    store.insert('transfers', [{ block_number: 2 }])
+    const batch2 = store.detachBatch()
+
+    expect(batch2.totalRows).toBe(3)
+    expect(batch2.stats['events'].rows).toBe(2)
+    expect(batch2.stats['transfers'].rows).toBe(1)
+
+    releaseFirst()
+    const stats1 = await commit1
+    expect(stats1['events'].rows).toBe(1)
+
+    const stats2 = await store.commitDetached(batch2)
+    expect(stats2['events'].rows).toBe(2)
+    expect(stats2['transfers'].rows).toBe(1)
+    expect(appends.map((a) => a.count)).toEqual([1, 2, 1])
+  })
+
+  it('returns {} for an empty DetachedBatch without opening streams', async () => {
+    const { store, appends } = makeStoreWithAppends()
+    const empty = store.detachBatch()
+
+    expect(empty).toEqual({ entries: [], stats: {}, totalRows: 0, totalBytes: 0 })
+    expect(await store.commitDetached(empty)).toEqual({})
+    expect(appends).toEqual([])
+  })
+})

@@ -8,6 +8,7 @@ import {
   type HookContext,
   type Logger,
   type Metrics,
+  type PortalBatch,
   createTarget,
   formatBlock,
   formatNumber,
@@ -16,7 +17,7 @@ import {
 import { toEpochSeconds } from '~/internal/time.js'
 
 import { type BigQueryStateOptions, BigQuerySyncState } from './bigquery-state.js'
-import { BigQueryWriter } from './bigquery-store.js'
+import { BigQueryWriter, type DetachedBatch } from './bigquery-store.js'
 import { BigQueryTableRegistry, type TrackedTableLocation } from './bigquery-tracker.js'
 import { BIGQUERY_ERROR_CODES, BigQueryTargetError } from './errors.js'
 import { type PartitioningSetting, type TrackedTable, ensureTrackedTable, partitioningWithDefaults } from './tables.js'
@@ -35,6 +36,18 @@ export type BigQuerySettings = {
    * to avoid the fragile vi.mock-on-Storage-Write-API path under v8 coverage.
    */
   protoWriterFactory?: import('./bigquery-store.js').ProtoWriterFactory
+  /**
+   * Overlap preparation of batch N+1 (Portal read, transformers, `onData`, and protobuf encoding)
+   * with BigQuery's `AppendRows` + WAL post-commit of batch N. WAL writes and per-stream offsets
+   * remain strictly sequential per pipe.
+   *
+   * Opt in only when `onData` is stateless and interacts with `store` exclusively via
+   * `store.insert()` — `onData(N+1)` runs while batch N's commit is still in flight, so reading
+   * BigQuery or mutating cross-batch state inside `onData` is unsafe when enabled. Because
+   * `progressTracker` runs as a transformer before commit, `sqd_processed_block` may lead the
+   * committed cursor by up to two batches. Default `false`.
+   */
+  pipeline?: boolean
 }
 
 export type BigQueryClients = {
@@ -134,6 +147,31 @@ export function bigqueryTarget<T>(options: {
     options: { projectId, dataset, ...settings.state },
   })
 
+  const pipelineEnabled = settings.pipeline === true
+  let inFlightCommit: Promise<void> | undefined
+  let inFlightFailed = false
+
+  const drainInFlight = async (): Promise<void> => {
+    const pending = inFlightCommit
+    inFlightCommit = undefined
+    inFlightFailed = false
+
+    if (pending) {
+      await pending
+    }
+  }
+
+  const launchCommit = (fn: () => Promise<void>): void => {
+    const task = fn()
+    inFlightFailed = false
+    // Mark handled immediately so a rejection while `iter.next()` awaits Portal never surfaces as
+    // an unhandledRejection; `drainInFlight()` and `nextOrCommitFailure()` still rethrow it.
+    task.catch(() => {
+      inFlightFailed = true
+    })
+    inFlightCommit = task
+  }
+
   return createTarget<T>({
     write: async ({ read, logger, id }) => {
       // Key the WAL by the pipe's source id (unless an explicit settings.state.id was given), so
@@ -156,6 +194,8 @@ export function bigqueryTarget<T>(options: {
       // Drop any rows the previous invocation buffered without committing — if `onData`
       // threw between `insert` and `commitBatch`, those rows would leak into our first
       // commit on this re-entry and duplicate.
+      inFlightCommit = undefined
+      inFlightFailed = false
       store.resetBuffer()
       try {
         // Validate / auto-create tracked tables BEFORE accepting any data so schema
@@ -175,89 +215,112 @@ export function bigqueryTarget<T>(options: {
 
         // Recovery: getCursor re-executes any outstanding IN_FLIGHT operation before returning.
         const resumeState = await state.getCursor({ logger })
-        for await (const { data, ctx } of read(resumeState)) {
-          if (!metrics) metrics = registerBqTargetMetrics(ctx.metrics)
-          const span = ctx.profiler.start({ name: 'bigquery', labels: 'db' })
-          try {
-            const next = ctx.stream.state.current
-            // The source has already clamped the finalized head + rollback chain through the
-            // pipe's monotonic watermark; feed the same values to both WAL writes so the
-            // IN_FLIGHT and COMMITTED rows agree.
-            const finalized = ctx.stream.head.finalized
-            const rollbackChain = ctx.stream.state.rollbackChain
-            // Pre-batch cursor = the last durably persisted position. `state` is the single source
-            // of truth: saveCommitPost advances it, saveRollbackPost rewinds it on a fork, so after
-            // a reorg it already points at the safe cursor — no separate copy in write() to drift.
-            const previousCursor = state.lastCommittedCursor
-            // Range of new blocks this batch is about to write: [low, next.number].
-            //   - Subsequent batches: low = previousCursor.number + 1.
-            //   - Very first batch (no previousCursor): low = stream.state.initial — the
-            //     stream's configured starting block. Hardcoding 0 here would tell recovery
-            //     to DELETE everything from block 0 to the crash point, destroying any rows
-            //     written by a prior run (or by a backfill starting at a non-zero block).
-            const low = previousCursor ? previousCursor.number + 1 : ctx.stream.state.initial
-            const high = next.number
 
-            await trackBqErrors(metrics, ctx.id, () =>
-              span.measure('wal pre-commit', () =>
-                state.saveCommitPre({ cursor: previousCursor, finalized, rollbackChain, range: { low, high } }),
-              ),
-            )
+        if (!pipelineEnabled) {
+          for await (const { data, ctx } of read(resumeState)) {
+            if (!metrics) metrics = registerBqTargetMetrics(ctx.metrics)
+            const span = ctx.profiler.start({ name: 'bigquery', labels: 'db' })
+            try {
+              const next = ctx.stream.state.current
+              // The source has already clamped the finalized head + rollback chain through the
+              // pipe's monotonic watermark; feed the same values to both WAL writes so the
+              // IN_FLIGHT and COMMITTED rows agree.
+              const finalized = ctx.stream.head.finalized
+              const rollbackChain = ctx.stream.state.rollbackChain
+              // Pre-batch cursor = the last durably persisted position. `state` is the single source
+              // of truth: saveCommitPost advances it, saveRollbackPost rewinds it on a fork, so after
+              // a reorg it already points at the safe cursor — no separate copy in write() to drift.
+              const previousCursor = state.lastCommittedCursor
+              // Range of new blocks this batch is about to write: [low, next.number].
+              //   - Subsequent batches: low = previousCursor.number + 1.
+              //   - Very first batch (no previousCursor): low = stream.state.initial — the
+              //     stream's configured starting block. Hardcoding 0 here would tell recovery
+              //     to DELETE everything from block 0 to the crash point, destroying any rows
+              //     written by a prior run (or by a backfill starting at a non-zero block).
+              const low = previousCursor ? previousCursor.number + 1 : ctx.stream.state.initial
+              const high = next.number
 
-            await span.measure('user onData', () =>
-              Promise.resolve(onData({ store, data, ctx: { logger, profiler: span } })),
-            )
+              await trackBqErrors(metrics, ctx.id, () =>
+                span.measure('wal pre-commit', () =>
+                  state.saveCommitPre({ cursor: previousCursor, finalized, rollbackChain, range: { low, high } }),
+                ),
+              )
 
-            // `getBufferStats` encodes rows lazily and caches the result so the eventual
-            // `commitBatch` doesn't re-encode — single source of truth for both logs.
-            const tableStats = store.getBufferStats()
-            const totalRows = Object.values(tableStats).reduce((s, t) => s + t.rows, 0)
-            const totalBytes = Object.values(tableStats).reduce((s, t) => s + t.bytes, 0)
-            const range =
-              low === high ? `block ${formatBlock(low)}` : `blocks ${formatBlock(low)} → ${formatBlock(high)}`
+              await span.measure('user onData', () =>
+                Promise.resolve(onData({ store, data, ctx: { logger, profiler: span } })),
+              )
 
-            logger.debug({
-              message: `in-flight batch: ${formatNumber(totalRows)} rows / ${humanBytes(totalBytes)}, ${range}`,
-              tables: tableStats,
-            })
+              // `getBufferStats` encodes rows lazily and caches the result so the eventual
+              // `commitBatch` doesn't re-encode — single source of truth for both logs.
+              const tableStats = store.getBufferStats()
+              const totalRows = Object.values(tableStats).reduce((s, t) => s + t.rows, 0)
+              const totalBytes = Object.values(tableStats).reduce((s, t) => s + t.bytes, 0)
+              const range =
+                low === high ? `block ${formatBlock(low)}` : `blocks ${formatBlock(low)} → ${formatBlock(high)}`
 
-            // `commit_duration` measures only the parallel AppendRows phase, not the WAL
-            // bracket — the help text claims this scope, and a wider timer would conflate
-            // commit latency with WAL/onData latency on the dashboard.
-            const commitStartMs = Date.now()
-            await trackBqErrors(metrics, ctx.id, () => span.measure('commit data tables', () => store.commitBatch()))
-            const commitEndMs = Date.now()
+              logger.debug({
+                message: `in-flight batch: ${formatNumber(totalRows)} rows / ${humanBytes(totalBytes)}, ${range}`,
+                tables: tableStats,
+              })
 
-            await trackBqErrors(metrics, ctx.id, () =>
-              span.measure('wal post-commit', () =>
-                state.saveCommitPost({ logger, cursor: next, finalized, rollbackChain }),
-              ),
-            )
+              // `commit_duration` measures only the parallel AppendRows phase, not the WAL
+              // bracket — the help text claims this scope, and a wider timer would conflate
+              // commit latency with WAL/onData latency on the dashboard.
+              const commitStartMs = Date.now()
+              await trackBqErrors(metrics, ctx.id, () => span.measure('commit data tables', () => store.commitBatch()))
+              const commitEndMs = Date.now()
 
-            // Observe AFTER post-commit so a failed WAL post-commit (which leaves the batch
-            // uncommitted from the recovery POV) doesn't emit phantom success observations.
-            // commitEndMs was captured before post-commit so the duration / lag still reflect
-            // the AppendRows ack moment, not the post-commit delay.
-            metrics.commitDuration.observe({ id: ctx.id }, (commitEndMs - commitStartMs) / 1000)
-            // Portal block times are per-network (tron and substrate report ms), so they are
-            // normalized here rather than trusted verbatim; an unusable one is skipped, not
-            // observed as a wildly wrong value derived from `0`.
-            const blockTimestamp = toEpochSeconds(next.timestamp)
-            if (blockTimestamp !== undefined) {
-              metrics.blockToCommitLag.observe({ id: ctx.id }, commitEndMs / 1000 - blockTimestamp)
+              await trackBqErrors(metrics, ctx.id, () =>
+                span.measure('wal post-commit', () =>
+                  state.saveCommitPost({ logger, cursor: next, finalized, rollbackChain }),
+                ),
+              )
+
+              // Observe AFTER post-commit so a failed WAL post-commit (which leaves the batch
+              // uncommitted from the recovery POV) doesn't emit phantom success observations.
+              // commitEndMs was captured before post-commit so the duration / lag still reflect
+              // the AppendRows ack moment, not the post-commit delay.
+              metrics.commitDuration.observe({ id: ctx.id }, (commitEndMs - commitStartMs) / 1000)
+              // Portal block times are per-network (tron and substrate report ms), so they are
+              // normalized here rather than trusted verbatim; an unusable one is skipped, not
+              // observed as a wildly wrong value derived from `0`.
+              const blockTimestamp = toEpochSeconds(next.timestamp)
+              if (blockTimestamp !== undefined) {
+                metrics.blockToCommitLag.observe({ id: ctx.id }, commitEndMs / 1000 - blockTimestamp)
+              }
+
+              logger.info({
+                message: `committed batch: ${formatNumber(totalRows)} rows / ${humanBytes(totalBytes)} across ${Object.keys(tableStats).length} tables, ${range}`,
+                tables: tableStats,
+                totalRows,
+                totalBytes,
+              })
+            } finally {
+              span.end()
             }
-
-            logger.info({
-              message: `committed batch: ${formatNumber(totalRows)} rows / ${humanBytes(totalBytes)} across ${Object.keys(tableStats).length} tables, ${range}`,
-              tables: tableStats,
-              totalRows,
-              totalBytes,
-            })
-          } finally {
-            span.end()
           }
+        } else {
+          await writePipelined({
+            iter: read(resumeState, { deferBatchEnd: true })[Symbol.asyncIterator](),
+            store,
+            state,
+            logger,
+            onData,
+            inFlight: {
+              get: () => inFlightCommit,
+              hasFailed: () => inFlightFailed,
+              launch: launchCommit,
+              drain: drainInFlight,
+            },
+          })
         }
       } finally {
+        // Wait for any in-flight commit to settle before tearing down streams/WriterClient so a
+        // failure during preparation of batch N+1 never yanks gRPC out from under batch N.
+        if (inFlightCommit) {
+          await drainInFlight().catch(() => {})
+        }
+
         store.closeStreams()
 
         if (ownsWriter) {
@@ -266,6 +329,10 @@ export function bigqueryTarget<T>(options: {
       }
     },
     resolveFork: async (canonicalBlocks) => {
+      // Wait for any in-flight commit to finish before reading the rollback boundary so `upper`
+      // includes that batch's blocks and fork DELETEs never race its AppendRows or sync writes.
+      await drainInFlight()
+
       const { safeCursor, upper } = await state.fork(canonicalBlocks)
       if (!safeCursor) return null
 
@@ -340,4 +407,226 @@ async function trackBqErrors<R>(metrics: BqTargetMetrics, id: string, op: () => 
     metrics.appendErrors.inc({ id, kind: classifyBqError(error) }, 1)
     throw error
   }
+}
+
+type InFlightSlot = {
+  get: () => Promise<void> | undefined
+  hasFailed: () => boolean
+  launch: (fn: () => Promise<void>) => void
+  drain: () => Promise<void>
+}
+
+async function writePipelined<T>({
+  iter,
+  store,
+  state,
+  logger,
+  onData,
+  inFlight,
+}: {
+  iter: AsyncIterator<PortalBatch<T>>
+  store: BigQueryWriter
+  state: BigQuerySyncState
+  logger: Logger
+  onData: (ctx: { store: BigQueryWriter; data: T; ctx: HookContext }) => Promise<unknown> | unknown
+  inFlight: InFlightSlot
+}): Promise<void> {
+  let metrics: BqTargetMetrics | undefined
+  let iterPending = false
+  let iterClosed = false
+
+  try {
+    while (true) {
+      iterPending = true
+      const step = await nextOrCommitFailure(iter, inFlight.get())
+      iterPending = false
+
+      if (step.done) {
+        iterClosed = true
+
+        break
+      }
+
+      const batch = step.value
+      if (inFlight.hasFailed()) {
+        await inFlight.drain()
+      }
+
+      const { data, ctx } = batch
+      if (!metrics) metrics = registerBqTargetMetrics(ctx.metrics)
+      const activeMetrics = metrics
+      const span = ctx.profiler.start({ name: 'bigquery', labels: 'db' })
+
+      let commitLaunched = false
+
+      try {
+        const prepared = await prepareDetachedBatch({ store, data, logger, span, onData })
+
+        // Serialize WAL + AppendRows commits strictly per pipe (CN-11, CN-15, CN-16): batch N-1
+        // must finish wal post-commit before batch N reads lastCommittedCursor or writes pre-commit.
+        if (inFlight.get()) {
+          await span.measure('wait previous commit', () => inFlight.drain())
+        }
+
+        commitLaunched = true
+        inFlight.launch(() =>
+          commitPreparedBatch({ batch, prepared, store, state, logger, span, metrics: activeMetrics }),
+        )
+      } finally {
+        if (!commitLaunched) {
+          span.end()
+        }
+      }
+    }
+
+    // Normal end-of-stream or signal-managed stop (WP-33): commit the last in-flight batch whole
+    // before closing streams, and surface any commit failure.
+    await inFlight.drain()
+  } catch (err) {
+    if (!iterClosed) {
+      iterClosed = true
+      if (iterPending) {
+        // `iter.next()` is still suspended waiting on Portal; queue close without blocking on a
+        // potentially idle upstream stream.
+        iter.return?.().catch(() => {})
+      } else {
+        await iter.return?.().catch(() => {})
+      }
+    }
+
+    throw err
+  }
+}
+
+async function prepareDetachedBatch<T>({
+  store,
+  data,
+  logger,
+  span,
+  onData,
+}: {
+  store: BigQueryWriter
+  data: T
+  logger: Logger
+  span: HookContext['profiler']
+  onData: (ctx: { store: BigQueryWriter; data: T; ctx: HookContext }) => Promise<unknown> | unknown
+}): Promise<DetachedBatch> {
+  try {
+    await span.measure('user onData', () => Promise.resolve(onData({ store, data, ctx: { logger, profiler: span } })))
+
+    const encodeSpan = span.start('encode rows')
+    try {
+      return store.detachBatch()
+    } finally {
+      encodeSpan.end()
+    }
+  } catch (err) {
+    store.resetBuffer()
+    throw err
+  }
+}
+
+async function commitPreparedBatch<T>({
+  batch,
+  prepared,
+  store,
+  state,
+  logger,
+  span,
+  metrics,
+}: {
+  batch: PortalBatch<T>
+  prepared: DetachedBatch
+  store: BigQueryWriter
+  state: BigQuerySyncState
+  logger: Logger
+  span: HookContext['profiler']
+  metrics: BqTargetMetrics
+}): Promise<void> {
+  const { ctx } = batch
+  const next = ctx.stream.state.current
+  const finalized = ctx.stream.head.finalized
+  const rollbackChain = ctx.stream.state.rollbackChain
+  const previousCursor = state.lastCommittedCursor
+  const low = previousCursor ? previousCursor.number + 1 : ctx.stream.state.initial
+  const high = next.number
+  const range = low === high ? `block ${formatBlock(low)}` : `blocks ${formatBlock(low)} → ${formatBlock(high)}`
+
+  try {
+    await trackBqErrors(metrics, ctx.id, () =>
+      span.measure('wal pre-commit', () =>
+        state.saveCommitPre({ cursor: previousCursor, finalized, rollbackChain, range: { low, high } }),
+      ),
+    )
+
+    logger.debug({
+      message: `in-flight batch: ${formatNumber(prepared.totalRows)} rows / ${humanBytes(prepared.totalBytes)}, ${range}`,
+      tables: prepared.stats,
+    })
+
+    const commitStartMs = Date.now()
+    await trackBqErrors(metrics, ctx.id, () => span.measure('commit data tables', () => store.commitDetached(prepared)))
+    const commitEndMs = Date.now()
+
+    await trackBqErrors(metrics, ctx.id, () =>
+      span.measure('wal post-commit', () => state.saveCommitPost({ logger, cursor: next, finalized, rollbackChain })),
+    )
+
+    metrics.commitDuration.observe({ id: ctx.id }, (commitEndMs - commitStartMs) / 1000)
+    const blockTimestamp = toEpochSeconds(next.timestamp)
+    if (blockTimestamp !== undefined) {
+      metrics.blockToCommitLag.observe({ id: ctx.id }, commitEndMs / 1000 - blockTimestamp)
+    }
+
+    logger.info({
+      message: `committed batch: ${formatNumber(prepared.totalRows)} rows / ${humanBytes(prepared.totalBytes)} across ${Object.keys(prepared.stats).length} tables, ${range}`,
+      tables: prepared.stats,
+      totalRows: prepared.totalRows,
+      totalBytes: prepared.totalBytes,
+    })
+
+    span.end()
+    batch.ack?.()
+  } finally {
+    span.end()
+  }
+}
+
+/**
+ * Pulls the next batch from `iter` while surfacing a rejection from an in-flight commit
+ * immediately (so a BigQuery failure wakes an idle head-waiting stream without hanging).
+ * A normal resolution of `inFlight` is ignored here so waiting continues for `iter.next()`.
+ */
+function nextOrCommitFailure<T>(
+  iter: AsyncIterator<PortalBatch<T>>,
+  inFlight: Promise<void> | undefined,
+): Promise<IteratorResult<PortalBatch<T>>> {
+  const next = iter.next()
+  if (!inFlight) return next
+
+  return new Promise<IteratorResult<PortalBatch<T>>>((resolve, reject) => {
+    let settled = false
+
+    next.then(
+      (result) => {
+        if (settled) return
+        settled = true
+        resolve(result)
+      },
+      (err) => {
+        if (settled) return
+        settled = true
+        reject(err)
+      },
+    )
+
+    inFlight.then(
+      () => {},
+      (err) => {
+        if (settled) return
+        settled = true
+        reject(err)
+      },
+    )
+  })
 }
