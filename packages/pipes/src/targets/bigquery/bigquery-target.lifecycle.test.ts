@@ -1960,6 +1960,11 @@ describe('bigqueryTarget — pipelined commits (settings.pipeline)', () => {
         return {}
       },
       onSyncAppend: async ({ row }) => {
+        if (!row.committed) {
+          // Real WAL pre-commit network RTT: must finish before batch N+1 starts onData so
+          // AppendRows(N) is actually dispatched before N+1 occupies the JS thread.
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
         timeline.push(`wal:${row.committed ? 'post' : 'pre'}:${row.range_high ?? row.current}`)
 
         return {}
@@ -2016,7 +2021,8 @@ describe('bigqueryTarget — pipelined commits (settings.pipeline)', () => {
       expect(timestamps[i]).toBeGreaterThan(timestamps[i - 1])
     }
 
-    // Confirm onData:20 happened before append:end:1 in the event timeline.
+    // Confirm wal:pre:10 finished BEFORE onData:20 started, AND onData:20 ran BEFORE append:end:1.
+    expect(timeline.indexOf('wal:pre:10')).toBeLessThan(timeline.indexOf('onData:20'))
     expect(timeline.indexOf('onData:20')).toBeGreaterThan(-1)
     expect(timeline.indexOf('onData:20')).toBeLessThan(timeline.indexOf('append:end:1'))
   })

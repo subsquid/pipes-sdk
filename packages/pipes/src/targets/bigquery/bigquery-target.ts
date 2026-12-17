@@ -468,9 +468,30 @@ async function writePipelined<T>({
           await span.measure('wait previous commit', () => inFlight.drain())
         }
 
+        const next = ctx.stream.state.current
+        const finalized = ctx.stream.head.finalized
+        const rollbackChain = ctx.stream.state.rollbackChain
+        const previousCursor = state.lastCommittedCursor
+        const low = previousCursor ? previousCursor.number + 1 : ctx.stream.state.initial
+        const high = next.number
+        const range = low === high ? `block ${formatBlock(low)}` : `blocks ${formatBlock(low)} → ${formatBlock(high)}`
+
+        // Await WAL pre-commit BEFORE launching the overlapped phase so `commitDetached` dispatches
+        // AppendRows onto the socket immediately instead of starving behind batch N+1's CPU.
+        await trackBqErrors(activeMetrics, ctx.id, () =>
+          span.measure('wal pre-commit', () =>
+            state.saveCommitPre({ cursor: previousCursor, finalized, rollbackChain, range: { low, high } }),
+          ),
+        )
+
+        logger.debug({
+          message: `in-flight batch: ${formatNumber(prepared.totalRows)} rows / ${humanBytes(prepared.totalBytes)}, ${range}`,
+          tables: prepared.stats,
+        })
+
         commitLaunched = true
         inFlight.launch(() =>
-          commitPreparedBatch({ batch, prepared, store, state, logger, span, metrics: activeMetrics }),
+          finishDetachedCommit({ batch, prepared, store, state, logger, span, metrics: activeMetrics, range }),
         )
       } finally {
         if (!commitLaunched) {
@@ -514,19 +535,14 @@ async function prepareDetachedBatch<T>({
   try {
     await span.measure('user onData', () => Promise.resolve(onData({ store, data, ctx: { logger, profiler: span } })))
 
-    const encodeSpan = span.start('encode rows')
-    try {
-      return store.detachBatch()
-    } finally {
-      encodeSpan.end()
-    }
+    return await span.measure('encode rows', () => store.detachBatchAsync())
   } catch (err) {
     store.resetBuffer()
     throw err
   }
 }
 
-async function commitPreparedBatch<T>({
+async function finishDetachedCommit<T>({
   batch,
   prepared,
   store,
@@ -534,6 +550,7 @@ async function commitPreparedBatch<T>({
   logger,
   span,
   metrics,
+  range,
 }: {
   batch: PortalBatch<T>
   prepared: DetachedBatch
@@ -542,28 +559,14 @@ async function commitPreparedBatch<T>({
   logger: Logger
   span: HookContext['profiler']
   metrics: BqTargetMetrics
+  range: string
 }): Promise<void> {
   const { ctx } = batch
   const next = ctx.stream.state.current
   const finalized = ctx.stream.head.finalized
   const rollbackChain = ctx.stream.state.rollbackChain
-  const previousCursor = state.lastCommittedCursor
-  const low = previousCursor ? previousCursor.number + 1 : ctx.stream.state.initial
-  const high = next.number
-  const range = low === high ? `block ${formatBlock(low)}` : `blocks ${formatBlock(low)} → ${formatBlock(high)}`
 
   try {
-    await trackBqErrors(metrics, ctx.id, () =>
-      span.measure('wal pre-commit', () =>
-        state.saveCommitPre({ cursor: previousCursor, finalized, rollbackChain, range: { low, high } }),
-      ),
-    )
-
-    logger.debug({
-      message: `in-flight batch: ${formatNumber(prepared.totalRows)} rows / ${humanBytes(prepared.totalBytes)}, ${range}`,
-      tables: prepared.stats,
-    })
-
     const commitStartMs = Date.now()
     await trackBqErrors(metrics, ctx.id, () => span.measure('commit data tables', () => store.commitDetached(prepared)))
     const commitEndMs = Date.now()

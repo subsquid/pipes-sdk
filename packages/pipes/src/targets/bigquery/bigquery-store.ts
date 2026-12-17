@@ -388,6 +388,68 @@ export class BigQueryWriter {
   }
 
   /**
+   * Same as `detachBatch()`, but encodes large tables in chunks and yields to the I/O loop
+   * (`setImmediate`) between chunks so an in-flight HTTP/2 `AppendRows` from the previous batch
+   * can process flow-control `WINDOW_UPDATE` frames and ACKs while this batch encodes.
+   */
+  async detachBatchAsync(encodeChunkRows = 2_000): Promise<DetachedBatch> {
+    const rawEntries = [...this.#buffer.entries()]
+    const cachedEncodings = new Map(this.#encodedBuffer)
+    this.#buffer.clear()
+    this.#encodedBuffer.clear()
+
+    if (rawEntries.length === 0) {
+      return { entries: [], stats: {}, totalRows: 0, totalBytes: 0 }
+    }
+
+    const entries: DetachedBatch['entries'] = []
+    const stats: Record<string, CommitTableStats> = {}
+    let totalRows = 0
+    let totalBytes = 0
+
+    // Let any just-dispatched AppendRows flush onto the socket before blocking the thread.
+    await yieldToIo()
+
+    for (const [table, rows] of rawEntries) {
+      const schema = this.#schemas.get(table)
+      if (!schema) {
+        throw new BigQueryTargetError(
+          BIGQUERY_ERROR_CODES.INTERNAL_SCHEMA_MAP,
+          `Internal: no schema registered for tracked table '${table}'`,
+        )
+      }
+
+      let encoded = cachedEncodings.get(table)
+      if (!encoded) {
+        const encoder = new JSONEncoder({ protoDescriptor: buildProtoDescriptor(schema) })
+        if (rows.length <= encodeChunkRows) {
+          encoded = encoder.encodeRows(rows as Parameters<JSONEncoder['encodeRows']>[0])
+        } else {
+          encoded = new Array<Uint8Array>(rows.length)
+          for (let i = 0; i < rows.length; i += encodeChunkRows) {
+            if (i > 0) await yieldToIo()
+
+            const slice = rows.slice(i, i + encodeChunkRows)
+            const part = encoder.encodeRows(slice as Parameters<JSONEncoder['encodeRows']>[0])
+            for (let j = 0; j < part.length; j++) {
+              encoded[i + j] = part[j]
+            }
+          }
+        }
+      }
+
+      const bytes = encoded.reduce((sum, b) => sum + b.byteLength, 0)
+
+      entries.push({ table, schema, rows, encoded })
+      stats[table] = { rows: rows.length, bytes }
+      totalRows += rows.length
+      totalBytes += bytes
+    }
+
+    return { entries, stats, totalRows, totalBytes }
+  }
+
+  /**
    * Commits a batch previously snapshotted by `detachBatch()`. Never reads or clears the
    * writer's intake buffers (`#buffer` / `#encodedBuffer`), so the next batch can be prepared
    * concurrently while `AppendRows` RPCs for this batch are in flight.
@@ -445,7 +507,8 @@ export class BigQueryWriter {
       )
     const totalBytes = encodedRows.reduce((sum, b) => sum + b.byteLength, 0)
 
-    const stream = await this.#getOrCreateStream(tableFqnPath, schema, writerOptions)
+    const stream =
+      this.#streams.get(tableFqnPath) ?? (await this.#getOrCreateStream(tableFqnPath, schema, writerOptions))
 
     for (const chunk of chunkBuffersByByteSize(encodedRows)) {
       const chunkOffset = stream.nextOffset // capture for the retry closure
@@ -736,4 +799,14 @@ export function* chunkBuffersByByteSize(buffers: Uint8Array[]): Generator<Uint8A
   }
 
   if (chunk.length > 0) yield chunk
+}
+
+function yieldToIo(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof setImmediate === 'function') {
+      setImmediate(resolve)
+    } else {
+      setTimeout(resolve, 0)
+    }
+  })
 }

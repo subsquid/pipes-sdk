@@ -896,4 +896,31 @@ describe('BigQueryWriter — detachBatch and commitDetached', () => {
     expect(await store.commitDetached(empty)).toEqual({})
     expect(appends).toEqual([])
   })
+
+  it('detachBatchAsync yields to the I/O loop between chunks and encodes identically to detachBatch', async () => {
+    const { store: syncStore } = makeStoreWithAppends()
+    const { store: asyncStore } = makeStoreWithAppends()
+    const rows = Array.from({ length: 5 }, (_, i) => ({ block_number: i + 1, value: `v${i}` }))
+
+    syncStore.insert('events', rows)
+    const syncDetached = syncStore.detachBatch()
+
+    asyncStore.insert('events', rows)
+    let ioTicks = 0
+    const pump = () => {
+      ioTicks++
+      if (ioTicks < 10) setImmediate(pump)
+    }
+    setImmediate(pump)
+
+    const asyncDetached = await asyncStore.detachBatchAsync(2)
+
+    expect(ioTicks).toBeGreaterThanOrEqual(2)
+    expect(asyncDetached.totalRows).toBe(syncDetached.totalRows)
+    expect(asyncDetached.totalBytes).toBe(syncDetached.totalBytes)
+    expect(asyncDetached.entries[0].encoded.map((b) => Buffer.from(b))).toEqual(
+      syncDetached.entries[0].encoded.map((b) => Buffer.from(b)),
+    )
+    expect(asyncStore.getBufferStats()).toEqual({})
+  })
 })
