@@ -125,6 +125,16 @@ describe('SlowdownNotice', () => {
     expect(atFullSpeed.lines).toEqual([])
   })
 
+  it('ignores a usage state that it does not know', () => {
+    const { notice, lines } = watch()
+
+    notice.observe(over(0))
+    notice.observe(over(1, { 'x-sqd-usage-state': 'paused' }))
+    notice.observe(over(1))
+
+    expect(lines).toEqual([['warn', WARNING]])
+  })
+
   it.each([
     ['a real-time response', over(0, { 'x-sqd-data-source': 'real_time' })],
     ['a portal that does not enforce usage', headers({ 'x-sqd-data-source': 'network' })],
