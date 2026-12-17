@@ -62,19 +62,19 @@ describe('SlowdownNotice', () => {
     vi.useRealTimers()
   })
 
-  it('warns once, then reminds each hour while the portal slows the streams', () => {
+  it('warns once, then reminds every 10 minutes while the portal slows the streams', () => {
     const { notice, lines } = watch()
 
-    for (let minute = 0; minute < 60; minute++) {
+    for (let minute = 0; minute < 10; minute++) {
       vi.setSystemTime(START + minute * MINUTE)
       notice.observe(over(minute))
     }
     expect(lines).toEqual([['warn', WARNING]])
 
-    vi.setSystemTime(START + 60 * MINUTE)
-    notice.observe(over(60))
-    vi.setSystemTime(START + 120 * MINUTE)
-    notice.observe(over(120))
+    vi.setSystemTime(START + 10 * MINUTE)
+    notice.observe(over(10))
+    vi.setSystemTime(START + 20 * MINUTE)
+    notice.observe(over(20))
     expect(lines).toEqual([
       ['warn', WARNING],
       ['warn', REMINDER],

@@ -70,8 +70,8 @@ export interface PortalClientOptions {
 
   /**
    * Gets a warning each time a stalled stream response is cut and requested again, and while the
-   * portal slows the streams of an organization that used up its data allowance: once, then each
-   * hour. Defaults to the logger of the `http` options.
+   * portal slows the streams of an organization that used up its data allowance: once, then
+   * every 10 minutes. Defaults to the logger of the `http` options.
    */
   logger?: Logger
 

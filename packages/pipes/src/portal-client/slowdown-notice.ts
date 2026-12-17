@@ -1,6 +1,6 @@
 import { type Logger, formatWarning } from '~/core/logger.js'
 
-const REMIND_AFTER_MS = 60 * 60 * 1000
+const REMIND_AFTER_MS = 10 * 60 * 1000
 
 const WARNING = formatWarning({
   title: 'Data allowance used up',

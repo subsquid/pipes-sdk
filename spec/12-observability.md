@@ -38,7 +38,7 @@ Bands: 1–9 progress, 10–19 pressure & errors, 20–29 lifecycle, 30–39 ala
   reason-coded fatal fork errors are distinguishable from resolved forks.
 - **OB-15 — Slowdown warning.** While the portal slows the streams of a client (IB-12), the
   client logs a warning with a link to the portal app: a banner when the slowdown starts, then
-  one line at most once per hour. It logs the return to full speed once. The warning carries no
+  one line at most every 10 minutes. It logs the return to full speed once. The warning carries no
   figures: those are in the portal app, which changes without an SDK release.
 
 ## Lifecycle & stage timing
