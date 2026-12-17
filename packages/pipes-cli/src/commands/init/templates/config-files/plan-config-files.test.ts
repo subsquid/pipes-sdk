@@ -114,12 +114,14 @@ describe('planConfigFiles', () => {
     const contentsOf = (specs: ReturnType<typeof planConfigFiles>, path: string) =>
       specs.find((s) => s.path === path)!.contents
 
-    it('package.json gains the optional RPC peers of @subsquid/pipes when on, none when off', () => {
-      const on = planConfigFiles(makeConfig({ rpcFallback: true }), 'proj')
-      const off = planConfigFiles(makeConfig(), 'proj')
+    it('package.json gains the optional RPC peers of @subsquid/pipes at its ranges when on, none when off', () => {
+      const on = JSON.parse(contentsOf(planConfigFiles(makeConfig({ rpcFallback: true }), 'proj'), 'package.json'))
+      const off = JSON.parse(contentsOf(planConfigFiles(makeConfig(), 'proj'), 'package.json'))
       for (const peer of rpcPeers) {
-        expect(contentsOf(on, 'package.json')).toContain(`"${peer}"`)
-        expect(contentsOf(off, 'package.json')).not.toContain(`"${peer}"`)
+        expect(on.dependencies[peer]).toBe(
+          pipesPackage.peerDependencies[peer as keyof typeof pipesPackage.peerDependencies],
+        )
+        expect(off.dependencies[peer]).toBeUndefined()
       }
     })
 
