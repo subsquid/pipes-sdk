@@ -80,10 +80,13 @@ mode. Decision: ADR-22.
 **IB-12 — Usage headers.** A portal that enforces a data allowance adds these to each stream
 response, 204 included: `x-sqd-usage-state` (`within` · `over` · `unmetered`),
 `x-sqd-usage-used-bytes`, `x-sqd-usage-limit-bytes`, `x-sqd-usage-floor-bytes-per-sec` (the
-speed of each slowed stream), and `x-sqd-usage-reset` and `x-sqd-usage-as-of` (RFC 3339). A
-header with no value is omitted. A stream is slowed only when the state is `over`, the floor
-is present, and `x-sqd-data-source` is `network`: a `real_time` response carries `over` too,
-at full speed. Replicas answer with usage of different ages, which `x-sqd-usage-as-of` orders.
+speed of each slowed stream), `x-sqd-usage-reset` and `x-sqd-usage-as-of` (RFC 3339), and
+`x-sqd-usage-paced-sources`, the sources whose responses the portal slows (`network`, or
+`network, real_time`). A header with no value is omitted. A stream is slowed only when the
+state is `over`, the floor is present, and `x-sqd-usage-paced-sources` lists its
+`x-sqd-data-source`. A portal that does not send the list slows only `network`: a `real_time`
+response carries `over` too, at full speed. Replicas answer with usage of different ages,
+which `x-sqd-usage-as-of` orders.
 The headers never change what is read.
 
 ## Persisted state formats

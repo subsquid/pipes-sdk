@@ -12,14 +12,14 @@ const WARNING = `
 ⚠️  Data allowance used up
 ------------------------------------------------------------------
 
-The portal slows down your historical streams.
+The portal slows down your streams.
 See your usage and options at https://portal.sqd.dev/app
 ==================================================================
 `
 const REMINDER =
-  'data allowance used up: the portal slows down historical streams. ' +
+  'data allowance used up: the portal slows down your streams. ' +
   'See your usage and options at https://portal.sqd.dev/app'
-const RECOVERY = 'the portal serves historical data at full speed again'
+const RECOVERY = 'the portal serves your streams at full speed again'
 
 type HeaderValues = Record<string, string | undefined>
 
@@ -137,6 +137,12 @@ describe('SlowdownNotice', () => {
 
   it.each([
     ['a real-time response', over(0, { 'x-sqd-data-source': 'real_time' })],
+    [
+      'a real-time response that the portal does not pace',
+      over(0, { 'x-sqd-data-source': 'real_time', 'x-sqd-usage-paced-sources': 'network' }),
+    ],
+    ['a network response that the portal does not pace', over(0, { 'x-sqd-usage-paced-sources': 'real_time' })],
+    ['a response that names no source', over(0, { 'x-sqd-data-source': undefined })],
     ['a portal that does not enforce usage', headers({ 'x-sqd-data-source': 'network' })],
     ['an organization within its allowance', within(0)],
     ['an organization without an allowance', within(0, { 'x-sqd-usage-state': 'unmetered' })],
@@ -149,6 +155,14 @@ describe('SlowdownNotice', () => {
     notice.observe(response)
 
     expect(lines).toEqual([])
+  })
+
+  it('warns for a real-time response when the portal paces real-time data', () => {
+    const { notice, lines } = watch()
+
+    notice.observe(over(0, { 'x-sqd-data-source': 'real_time', 'x-sqd-usage-paced-sources': 'network, real_time' }))
+
+    expect(lines).toEqual([['warn', WARNING]])
   })
 
   describe('with real-time responses, which the portal does not slow', () => {

@@ -6,14 +6,11 @@ const USAGE_STATES = new Set(['within', 'over', 'unmetered'])
 
 const WARNING = formatWarning({
   title: 'Data allowance used up',
-  content: [
-    'The portal slows down your historical streams.',
-    'See your usage and options at https://portal.sqd.dev/app',
-  ],
+  content: ['The portal slows down your streams.', 'See your usage and options at https://portal.sqd.dev/app'],
 })
 
 const REMINDER =
-  'data allowance used up: the portal slows down historical streams. ' +
+  'data allowance used up: the portal slows down your streams. ' +
   'See your usage and options at https://portal.sqd.dev/app'
 
 /**
@@ -47,19 +44,30 @@ export class SlowdownNotice {
       if (!newer) return
 
       if (!over && this.#warnedAt !== undefined) {
-        this.#logger?.info('the portal serves historical data at full speed again')
+        this.#logger?.info('the portal serves your streams at full speed again')
       }
 
       this.#over = over
       this.#warnedAt = undefined
     }
 
-    // The portal does not slow real-time data, also when the organization is over its allowance.
-    if (!over || headers.get('x-sqd-data-source') !== 'network') return
+    if (!over || !isPaced(headers)) return
 
     if (this.#warnedAt === undefined || Date.now() - this.#warnedAt >= REMIND_AFTER_MS) {
       this.#logger?.warn(this.#warnedAt === undefined ? WARNING : REMINDER)
       this.#warnedAt = Date.now()
     }
   }
+}
+
+/** A portal that does not name the paced sources slows only the network, not real-time data. */
+function isPaced(headers: Headers): boolean {
+  const source = headers.get('x-sqd-data-source')
+  if (source == null) {
+    return false
+  }
+
+  const pacedSources = headers.get('x-sqd-usage-paced-sources') ?? 'network'
+
+  return pacedSources.split(',').some((paced) => paced.trim() === source)
 }
