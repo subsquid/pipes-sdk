@@ -1,8 +1,16 @@
-import { type Logger } from '~/core/logger.js'
+import { type Logger, formatWarning } from '~/core/logger.js'
 
 const REMIND_AFTER_MS = 60 * 60 * 1000
 
-const WARNING =
+const WARNING = formatWarning({
+  title: 'Data allowance used up',
+  content: [
+    'The portal slows down your historical streams.',
+    'See your usage and options at https://portal.sqd.dev/app',
+  ],
+})
+
+const REMINDER =
   'data allowance used up: the portal slows down historical streams. ' +
   'See your usage and options at https://portal.sqd.dev/app'
 
@@ -47,8 +55,8 @@ export class SlowdownNotice {
     if (!over || headers.get('x-sqd-data-source') !== 'network') return
 
     if (this.#warnedAt === undefined || Date.now() - this.#warnedAt >= REMIND_AFTER_MS) {
+      this.#logger?.warn(this.#warnedAt === undefined ? WARNING : REMINDER)
       this.#warnedAt = Date.now()
-      this.#logger?.warn(WARNING)
     }
   }
 }

@@ -548,10 +548,7 @@ describe('PortalClient slowed by the portal', () => {
 
     expect((await batchShapes(client)).flat()).toEqual([0, 1, 2, 3])
     expect((await batchShapes(client)).flat()).toEqual([0, 1, 2, 3])
-    expect(warn).toHaveBeenCalledExactlyOnceWith(
-      'data allowance used up: the portal slows down historical streams. ' +
-        'See your usage and options at https://portal.sqd.dev/app',
-    )
+    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('Data allowance used up'))
   })
 })
 
