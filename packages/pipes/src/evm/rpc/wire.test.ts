@@ -16,7 +16,7 @@ const ADDR_A = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 const ADDR_B = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
 const TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
 
-function tx(i: number) {
+function tx(i: number, input = '0x') {
   const h = `0x${String(i).repeat(64).slice(0, 64)}`
   return {
     hash: h,
@@ -28,7 +28,7 @@ function tx(i: number) {
     value: '0x1',
     gas: '0x5208',
     gasPrice: '0x3b9aca00',
-    input: '0x',
+    input,
     nonce: `0x${i.toString(16)}`,
   }
 }
@@ -48,7 +48,7 @@ function log(i: number, txIndex: number, address: string) {
 }
 
 /** A minimal raw block as `@subsquid/evm-rpc` would deliver it: getBlock + eth_getLogs results. */
-function rawBlock(): RpcBlock {
+function rawBlock(transactions = [tx(1), tx(2)]): RpcBlock {
   return {
     number: 100,
     hash: '0x' + 'f'.repeat(64),
@@ -70,7 +70,7 @@ function rawBlock(): RpcBlock {
       receiptsRoot: '0x' + '4'.repeat(64),
       logsBloom: '0x' + '0'.repeat(512),
       extraData: '0x',
-      transactions: [tx(1), tx(2)],
+      transactions,
       uncles: [],
     } as any,
     logs: [log(0, 1, ADDR_A), log(1, 2, ADDR_B)],
@@ -124,6 +124,22 @@ describe('createWireBlockMapper', () => {
     expect((wire.logs[0] as any).address).toBe(ADDR_B)
   })
 
+  it('filters transactions by sighash and returns it, as the Portal derives it from the input', () => {
+    const transfer = '0xa9059cbb' + '0'.repeat(128)
+    const approve = '0x095ea7b3' + '0'.repeat(128)
+    const block = rawBlock([tx(1, transfer), tx(2, approve)])
+    const mapper = createWireBlockMapper(
+      { transaction: { sighash: true } },
+      { transactions: [{ sighash: ['0x095ea7b3'] }] },
+    )
+
+    const wire = mapper.map(block)
+    const selection = { block: { number: true }, transaction: { transactionIndex: true, sighash: true } }
+    const decoded: any = cast(getBlockSchema(selection), wire)
+
+    expect(decoded.transactions).toEqual([{ transactionIndex: 2, sighash: '0x095ea7b3' }])
+  })
+
   it('exposes the coarse fetch toggles for the RPC data request', () => {
     const logsOnly = createWireBlockMapper(fields, { logs: [{}] })
     expect(logsOnly.requiredData).toMatchObject({ logs: true, traces: false, stateDiffs: false })
@@ -160,6 +176,27 @@ describe('shimWireBlock', () => {
     shimWireBlock(block)
     expect(block.traces[0].action).toEqual({ author: '0xa', type: 'block' })
     expect('rewardType' in block.traces[0].action).toBe(false)
+  })
+
+  it.each([
+    { input: '0xa9059cbb00', sighash: '0xa9059cbb' },
+    { input: '0xa9059cbb', sighash: '0xa9059cbb' },
+    { input: '0xa9059c', sighash: undefined },
+    { input: '0x', sighash: undefined },
+  ])('takes the sighash of a transaction and a call from input $input', ({ input, sighash }) => {
+    const block = {
+      transactions: [{ input }],
+      traces: [{ type: 'call', action: { input } }],
+    }
+    shimWireBlock(block)
+    expect(block.transactions[0]).toEqual({ input, sighash })
+    expect(block.traces[0].action).toEqual({ input, sighash })
+  })
+
+  it('keeps a sighash the block already has', () => {
+    const block = { transactions: [{ input: '0xa9059cbb', sighash: '0x095ea7b3' }] }
+    shimWireBlock(block)
+    expect(block.transactions[0].sighash).toBe('0x095ea7b3')
   })
 
   it('leaves create / call traces and trace-less blocks untouched', () => {
