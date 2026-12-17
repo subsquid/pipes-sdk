@@ -25,7 +25,10 @@ export interface FallbackStrategyOptions {
    * read until then. Default 3 min; `0` switches back at the first boundary that finds it able.
    */
   switchUpProbationMs?: number
-  /** All sources down: `null` (default) keeps re-selecting forever; a finite value aborts after waiting this long. */
+  /**
+   * How long, in ms, a read waits while every source is down, and `getHead()` waits while no source
+   * answers, before it throws `AllSourcesDownError`. `null` (default) waits without limit.
+   */
   allDownTimeoutMs?: number | null
   /**
    * How long switch-up and selection stay away from a source left for being too slow (see
@@ -90,7 +93,10 @@ export interface StrategyContext {
   activeIndex?: number
   /** One snapshot per source, in preference order. */
   sources: SourceSnapshot[]
-  /** The last block delivered to the pipe. */
+  /**
+   * The last block delivered to the pipe. Before the first block of a stream that starts at
+   * `fromBlock > 0`, the block before `fromBlock`, with no hash.
+   */
   cursor?: BlockCursor
   /** ms since every source went unhealthy; set on `select` only. */
   allDownMs?: number

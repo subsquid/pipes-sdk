@@ -25,7 +25,10 @@ export interface FallbackDetectionOptions {
    * liveness alone, or `{timeoutMs}` to tune the probe.
    */
   capabilityProbe?: boolean | CapabilityProbeOptions
-  /** Backoff between re-checks while every source is down. */
+  /**
+   * Pause between re-checks while every source is down, and between head lookups while no source
+   * answers. Default 1000 ms.
+   */
   allDownPollMs?: number
   /** Cooldown an `unhealthy` source waits before returning to `unknown`. */
   cooldownMs?: number
@@ -174,8 +177,9 @@ export function resolveFallbackDetection(p?: FallbackDetectionOptions): Resolved
 export class AllSourcesDownError extends Error {
   override readonly name = 'AllSourcesDownError'
 
-  constructor() {
-    super('all fallback data sources are unavailable')
+  /** `errors`: the last failure of each source, when the caller has them. */
+  constructor(message = 'all fallback data sources are unavailable', errors?: unknown[]) {
+    super(message, errors ? { cause: new AggregateError(errors) } : undefined)
   }
 }
 

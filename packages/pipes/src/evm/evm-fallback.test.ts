@@ -312,6 +312,9 @@ describe('lazy RPC source — head-poll wire cost', () => {
   )
 })
 
+/** `getHead()` gives up after one lookup of every source, so a test can count its requests. */
+const ONE_HEAD_LOOKUP = { strategy: { allDownTimeoutMs: 0 } }
+
 describe('RPC source transport — in a list and alone', () => {
   withPortal('retries a rate-limited request after a pause of 1 s', async ({ portal }) => {
     const node = await portal({ latest: 10 })
@@ -329,7 +332,7 @@ describe('RPC source transport — in a list and alone', () => {
   withPortal('does not retry a request that timed out', async ({ portal }) => {
     const node = await portal({ latest: 10 })
     node.fail({ stallAfter: 0 })
-    const fb = createEvmFallbackClient([{ type: 'rpc', url: node.rpcUrl, requestTimeout: 200 }])
+    const fb = createEvmFallbackClient([{ type: 'rpc', url: node.rpcUrl, requestTimeout: 200 }], ONE_HEAD_LOOKUP)
 
     await expect(fb.getHead()).rejects.toThrow()
     expect(node.rpcCalls).toHaveLength(1)
@@ -352,7 +355,7 @@ describe('RPC source transport — in a list and alone', () => {
   withPortal('keeps explicit transport settings of a source', async ({ portal }) => {
     const node = await portal({ latest: 10 })
     node.fail({ status: 429 })
-    const fb = createEvmFallbackClient([{ type: 'rpc', url: node.rpcUrl, retryAttempts: 0 }])
+    const fb = createEvmFallbackClient([{ type: 'rpc', url: node.rpcUrl, retryAttempts: 0 }], ONE_HEAD_LOOKUP)
 
     await expect(fb.getHead()).rejects.toThrow()
     expect(node.rpcCalls).toHaveLength(1)
@@ -361,7 +364,7 @@ describe('RPC source transport — in a list and alone', () => {
   withPortal('applies `sourceRetries` to an RPC source', async ({ portal }) => {
     const node = await portal({ latest: 10 })
     node.fail({ status: 429 })
-    const fb = createEvmFallbackClient([{ type: 'rpc', url: node.rpcUrl }], { sourceRetries: 0 })
+    const fb = createEvmFallbackClient([{ type: 'rpc', url: node.rpcUrl }], { ...ONE_HEAD_LOOKUP, sourceRetries: 0 })
 
     await expect(fb.getHead()).rejects.toThrow()
     expect(node.rpcCalls).toHaveLength(1)

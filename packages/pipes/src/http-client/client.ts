@@ -659,10 +659,15 @@ const SOCKET_ERROR_CODES = new Set([
 
 /** A socket that closed or failed under a request, by the code on the error or on its `cause`. */
 export function isSocketError(error: unknown): boolean {
+  return hasErrorCode(error, SOCKET_ERROR_CODES)
+}
+
+/** Whether the error or its `cause` has one of `codes`. */
+export function hasErrorCode(error: unknown, codes: ReadonlySet<string>): boolean {
   const e = error as { code?: unknown; cause?: { code?: unknown } } | undefined
-  // A wrapper can carry a code of its own beside the socket code: neither hides the other.
-  const outer = SOCKET_ERROR_CODES.has(e?.code as string)
-  const nested = SOCKET_ERROR_CODES.has(e?.cause?.code as string)
+  // A wrapper can carry a code of its own beside the one in `codes`: neither hides the other.
+  const outer = codes.has(e?.code as string)
+  const nested = codes.has(e?.cause?.code as string)
 
   return outer || nested
 }

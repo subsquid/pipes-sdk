@@ -14,7 +14,7 @@ import { Logger, defaultLogger } from '../logger.js'
 import { cursorFromHeader } from '../portal-source.js'
 import { BlockCursor } from '../types.js'
 import { abortableSleep, delay, nextUnlessAborted, safeReturn, unlessAborted, withTimeout } from './async.js'
-import { Probe, makeCapabilityProbe } from './capability.js'
+import { Probe, makeCapabilityProbe, probeFailureCause } from './capability.js'
 import { SourceErrorInfo, capabilityFailure, classifyError, freshnessFailure, isRefusal } from './diagnostics.js'
 import {
   AllSourcesDownError,
@@ -134,8 +134,8 @@ type Source = {
   readonly health: SourceHealth
   readonly reclaim: ReclaimBackoff
   head: HeadSample | undefined
-  /** The last head the source answered with: a failed poll replaces `head`, not this. */
-  answeredHead: number | undefined
+  /** The last poll the source answered: a failed poll replaces `head`, not this. */
+  answered: HeadSample | undefined
   served: number | undefined
   /** Data requests refused in a row; a delivered batch ends the run (`isRefusal`). */
   refusals: number
@@ -256,6 +256,7 @@ export class FallbackClient implements BlockStreamClient {
   readonly #strategy: FallbackStrategy
   readonly #reclaims: boolean
   readonly #switchUpProbationMs: number
+  readonly #allDownTimeoutMs: number | null
   readonly #logger: Logger
   readonly finalized: boolean
 
@@ -284,6 +285,7 @@ export class FallbackClient implements BlockStreamClient {
     this.#strategy = fallbackStrategy(options.strategy)
     this.#reclaims = (options.strategy?.preferPrimary ?? 'eager') === 'eager'
     this.#switchUpProbationMs = options.strategy?.switchUpProbationMs ?? DEFAULT_SWITCH_UP_PROBATION_MS
+    this.#allDownTimeoutMs = options.strategy?.allDownTimeoutMs ?? null
     this.#logger = options.logger ?? defaultLogger({ id: 'fallback' })
 
     const reclaimBackoffMs = options.strategy?.reclaimBackoffMs ?? DEFAULT_RECLAIM_BACKOFF_MS
@@ -297,7 +299,7 @@ export class FallbackClient implements BlockStreamClient {
       health: new SourceHealth(this.#detection, probed(s)),
       reclaim: new ReclaimBackoff(reclaimBackoffMs, maxReclaimBackoffMs),
       head: undefined,
-      answeredHead: undefined,
+      answered: undefined,
       served: undefined,
       refusals: 0,
       probationSince: undefined,
@@ -318,13 +320,52 @@ export class FallbackClient implements BlockStreamClient {
   }
 
   /**
-   * The highest head any source reports. It throws when no source answers: resolving
-   * `from: 'latest'` runs through here, and `undefined` would resolve to block 0 (WP-69).
-   *
-   * The first answer has no time limit, because a cold start can take seconds on every source.
-   * After it, the other sources get `headPollTimeoutMs`, so one hung endpoint cannot block startup.
+   * The highest head any source reports. While no source answers, it asks every source again each
+   * `allDownPollMs`, and after `allDownTimeoutMs` it throws: resolving `from: 'latest'` runs through
+   * here, and `undefined` would resolve to block 0 (WP-69).
    */
   async getHead(options?: PortalRequestOptions & { finalized?: boolean }): Promise<BlockRef | undefined> {
+    const since = this.#detection.clock()
+    const abort = options?.abort
+    let warned = false
+
+    while (true) {
+      abort?.throwIfAborted()
+      // A source can ignore the signal, and answer after the caller gave up.
+      const heads = await unlessAborted(this.#everyHead(options), abort)
+      if (heads === undefined || abort?.aborted) {
+        throw abort?.reason
+      }
+
+      if (heads.answered) {
+        return heads.best
+      }
+
+      const timedOut = this.#allDownTimeoutMs != null && this.#detection.clock() - since >= this.#allDownTimeoutMs
+      if (timedOut) {
+        throw new AllSourcesDownError('no fallback source could report a chain head', heads.errors)
+      }
+
+      if (!warned) {
+        warned = true
+        this.#logger.warn(
+          { errors: heads.errors.map((e) => classifyError('liveness', e).detail) },
+          `no fallback source could report a chain head; asking again every ${this.#detection.allDownPollMs} ms`,
+        )
+      }
+
+      await abortableSleep(this.#detection.allDownPollMs, abort)
+    }
+  }
+
+  /**
+   * One head request to every source. The first answer has no time limit, because a cold start can
+   * take seconds on every source. After it, the other sources get `headPollTimeoutMs`, so one hung
+   * endpoint cannot block startup.
+   */
+  async #everyHead(
+    options: (PortalRequestOptions & { finalized?: boolean }) | undefined,
+  ): Promise<{ answered: boolean; best: BlockRef | undefined; errors: unknown[] }> {
     // Every source, busy or not: one that missed the finalized lookup can still have the hot head.
     // Each lookup is the source's head request in flight, so a poll does not send a second one.
     const polls = this.#sources.map((s) => this.#trackHead(s, s.client.getHead(options)))
@@ -359,14 +400,9 @@ export class FallbackClient implements BlockStreamClient {
       }
     }
 
-    if (!answered) {
-      throw new AggregateError(
-        heads.map((h) => (h?.status === 'rejected' ? h.reason : undefined)).filter(Boolean),
-        'no fallback source could report a chain head',
-      )
-    }
+    const errors = heads.flatMap((h) => (h?.status === 'rejected' ? [h.reason] : []))
 
-    return best
+    return { answered, best, errors }
   }
 
   /** First source that can resolve it (an RPC-backed client typically cannot; a portal can). */
@@ -459,7 +495,7 @@ export class FallbackClient implements BlockStreamClient {
       // A head depends on the forced commitment: one sampled under another means nothing here.
       if (source.head?.finalized !== finalized) {
         source.head = undefined
-        source.answeredHead = undefined
+        source.answered = undefined
       }
     }
 
@@ -665,7 +701,8 @@ export class FallbackClient implements BlockStreamClient {
    * still applies when lag failover is off.
    */
   #isBehind(source: Source): boolean {
-    const sample = source.head
+    // A failed poll does not hide an older answer that was too low.
+    const sample = source.answered
     // Head and cursor are compared as sampled at the same instant: against the live cursor, a head
     // cached for `headTtlMs` reads as behind by everything the chain produced since. With no such
     // sample, a source left for not progressing has not shown it is level again; one left for a
@@ -710,9 +747,19 @@ export class FallbackClient implements BlockStreamClient {
       event,
       activeIndex: this.#active?.index,
       sources: this.#snapshot(),
-      cursor: this.#current!.cursor,
+      cursor: this.#position(),
       allDownMs,
     })
+  }
+
+  /** The last block delivered; before its first block, a resumed stream is at the block before `fromBlock`. */
+  #position(): BlockCursor | undefined {
+    const run = this.#current!
+    if (run.cursor || run.resumedAfter == null) {
+      return run.cursor
+    }
+
+    return { number: run.resumedAfter }
   }
 
   #snapshot(): SourceSnapshot[] {
@@ -839,9 +886,7 @@ export class FallbackClient implements BlockStreamClient {
   }
 
   #frontier(): number {
-    const run = this.#current!
-
-    return run.cursor?.number ?? run.resumedAfter ?? -1
+    return this.#position()?.number ?? -1
   }
 
   /** The active head, only as much as `isLagging` needs, and the time the boundary waited for it. */
@@ -856,7 +901,7 @@ export class FallbackClient implements BlockStreamClient {
 
     // A head does not go back by more than a fork, so an old answer still shows a backlog. An empty
     // batch can mean that the source went back: refresh in the background.
-    const known = active.answeredHead
+    const known = active.answered?.value
     if (known != null && known - input.frontier > input.maxLag) {
       if (emptyBatch) {
         void this.#getCachedHead(active, 'active')
@@ -1233,7 +1278,7 @@ export class FallbackClient implements BlockStreamClient {
     const askedIn = this.#boundaries
     // Before its first block a restarted stream still holds the pipe's position: a sample with no
     // position would read an exhausted source as level with the pipe.
-    const cursorAt = run.cursor?.number ?? run.resumedAfter
+    const cursorAt = this.#position()?.number
 
     const cached = source.head
     if (since != null && cached != null && cached.askedIn >= since) {
@@ -1286,7 +1331,7 @@ export class FallbackClient implements BlockStreamClient {
 
         source.head = sample(value)
         if (value != null) {
-          source.answeredHead = value
+          source.answered = source.head
         }
         if (role === 'standby') {
           if (value != null) {
@@ -1368,7 +1413,7 @@ export class FallbackClient implements BlockStreamClient {
 
         source.head = { ...failed, value, at: this.#detection.clock(), late: true }
         if (value != null) {
-          source.answeredHead = value
+          source.answered = source.head
         }
       },
       () => {},
@@ -1422,7 +1467,7 @@ export class FallbackClient implements BlockStreamClient {
         cause = result.cause ?? capabilityFailure('probe reported not-capable')
       }
     } catch (e) {
-      cause = classifyError('capability', e)
+      cause = probeFailureCause(e)
     } finally {
       sourceRun.probing = false
     }
@@ -1601,7 +1646,7 @@ export class FallbackClient implements BlockStreamClient {
     const reference = active ? this.#current?.reference : undefined
     const known = [reference?.head, reference?.cursor].filter((n): n is number => n != null)
     const chainStalled =
-      active !== undefined && this.#isStale() && !fresherSourceAhead(this.#snapshot(), this.#current!.cursor)
+      active !== undefined && this.#isStale() && !fresherSourceAhead(this.#snapshot(), this.#position())
 
     return {
       activeIndex: active?.index,

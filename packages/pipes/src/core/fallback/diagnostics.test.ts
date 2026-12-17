@@ -117,10 +117,51 @@ describe('isTransientError', () => {
     expect(isTransientError(new RetryError('try again'))).toBe(true)
   })
 
+  it('retries a RetryError known by its name only, as a minified build leaves it', () => {
+    class Minified extends Error {
+      override name = 'RetryError'
+    }
+
+    expect(isTransientError(new Minified('try again'))).toBe(true)
+  })
+
+  it.each(['ECONNREFUSED', 'EPIPE'])('retries a connection that failed with %s', (code) => {
+    expect(isTransientError(Object.assign(new Error(`connect ${code}`), { code }))).toBe(true)
+  })
+
+  it.each(['ECONNREFUSED', 'EPIPE'])('retries a connection that failed with %s on its cause', (code) => {
+    expect(isTransientError(new Error('read failed', { cause: { code } }))).toBe(true)
+  })
+
+  it('retries a node-fetch request that failed below HTTP', () => {
+    const failed = Object.assign(new Error('request to http://rpc.invalid failed, reason: socket hang up'), {
+      name: 'FetchError',
+      type: 'system',
+    })
+
+    expect(isTransientError(failed)).toBe(true)
+  })
+
   it('does not retry a timeout', () => {
     expect(isTransientError(new HttpTimeoutError(30_000))).toBe(false)
     expect(isTransientError(new RpcConnectionError('request timed out'))).toBe(false)
     expect(isTransientError(new Error('probe timed out after 30000ms'))).toBe(false)
+  })
+
+  it('does not retry a connection that timed out', () => {
+    const timedOut = Object.assign(new Error('request to http://rpc.invalid failed, reason: connect ETIMEDOUT'), {
+      name: 'FetchError',
+      type: 'system',
+      code: 'ETIMEDOUT',
+    })
+
+    expect(isTransientError(timedOut)).toBe(false)
+  })
+
+  it('does not retry a fetch that failed on a socket timeout', () => {
+    const timedOut = new TypeError('fetch failed', { cause: { code: 'ETIMEDOUT' } })
+
+    expect(isTransientError(timedOut)).toBe(false)
   })
 
   it('does not retry any other error', () => {
@@ -216,6 +257,15 @@ describe('classifyError', () => {
     expect(classifyError('liveness', Object.assign(new Error('x'), { name: 'RpcConnectionError' })).reason).toBe(
       'connection',
     )
+  })
+
+  it.each([
+    ['a socket timeout', Object.assign(new Error('connect ETIMEDOUT 10.0.0.1:443'), { code: 'ETIMEDOUT' })],
+    ['a node execution timeout', new RpcError({ code: -32000, message: 'execution timeout' })],
+    ['a fetch that failed on a socket timeout', new TypeError('fetch failed', { cause: { code: 'ETIMEDOUT' } })],
+    ['a thrown string that says it timed out', 'request timed out'],
+  ])('classifies %s as a timeout', (_, error) => {
+    expect(classifyError('stream', error).reason).toBe('timeout')
   })
 
   it('falls back to unknown for an unrecognised error, keeping the message in detail', () => {

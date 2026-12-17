@@ -64,7 +64,7 @@ export function makeCapabilityProbe(
     const sliceOptions = { ...settings.streamOptions, request: { ...settings.streamOptions?.request, abort: ends } }
 
     // A timeout is no transient failure; a probe stopped with its stream counts for nothing.
-    const ended = () => failure(ends.reason, !expired.signal.aborted)
+    const ended = (): ProbeResult => ({ ok: false, cause: probeFailureCause(ends.reason, !expired.signal.aborted) })
 
     const readSlice = async (): Promise<ProbeResult> => {
       let iterator: AsyncIterator<unknown> | undefined
@@ -86,7 +86,7 @@ export function makeCapabilityProbe(
           return { ok: true }
         }
 
-        return failure(e, isTransientError(e))
+        return { ok: false, cause: probeFailureCause(e) }
       } finally {
         if (iterator) {
           safeReturn(iterator)
@@ -125,7 +125,7 @@ export function makeCapabilityProbe(
   }
 }
 
-/** A source that could not answer failed liveness, not capability. */
-function failure(err: unknown, transient: boolean): ProbeResult {
-  return { ok: false, cause: classifyError(transient ? 'liveness' : 'capability', err) }
+/** A source that could not answer failed liveness, not capability: it tells nothing about what it can serve. */
+export function probeFailureCause(err: unknown, transient = isTransientError(err)): SourceErrorInfo {
+  return classifyError(transient ? 'liveness' : 'capability', err)
 }
