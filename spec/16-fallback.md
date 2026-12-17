@@ -54,7 +54,8 @@ source to within that allowance of its own head, WP-63), `stale` (the active sou
 longer than the configured window answering without delivering a block), `too slow` (a
 starvation window found that the active source supplies blocks too slowly for the pipe to keep
 up, WP-71), `behind` (a source's reach has fallen under the pipe such that reading it would only
-stall). A head a source *claims* is unverified; the blocks it *served* are verified by the data.
+stall; judged by the last head the source answered, so a failed poll does not hide an older
+answer that was too low). A head a source *claims* is unverified; the blocks it *served* are verified by the data.
 A verdict compares claims with claims, or served blocks with time, and the text of each rule says
 where it compares a claim with the last delivered block.
 
@@ -132,7 +133,9 @@ without a new start.
 **WP-64 — Stall decision.** While a request to the active source is outstanding, the pipe
 consults the strategy every `P-FB-TICK-MS` with a `stall` event carrying the elapsed
 unproductive wait (DEF-69) and the `stale` verdict. `failover` abandons the source;
-anything else keeps waiting. A source that keeps *answering* without progressing — a
+anything else keeps waiting. A fresher source is one whose head is past the last delivered
+block; before the first block of a read that starts after block 0, past the block before its
+start. A resumed read that waits for the next block of a stalled chain holds. A source that keeps *answering* without progressing — a
 finalized-only source parked at its finality frontier answers "nothing yet" indefinitely
 — MUST be recognised by this path or the boundary path; a definition of staleness that
 resets on an empty answer does not satisfy this (ADR-25).
@@ -145,7 +148,8 @@ probe verdict that arrives after the read it was issued for has ended MUST be di
 a dropped connection — says nothing about capability: it is read again after each pause of
 `P-FB-PROBE-RETRY-MS`, and if it still fails, the failure counts as a liveness failure and the
 next probe waits `P-FB-COOLDOWN-MS`, and never less than `P-FB-PROBE-INTERVAL-MS`, also in a stream restarted after a fork. A timeout is not transient here, and a refusal to serve the
-query is a capability failure. The slice is at the height DEF-65 gives. When its read ends or its time-box expires, a probe sends no new request and stops its request in flight.
+query is a capability failure. A custom probe that throws a transient error is a liveness
+failure in the same way. The slice is at the height DEF-65 gives. When its read ends or its time-box expires, a probe sends no new request and stops its request in flight.
 A JSON-RPC transport cannot stop a request it has sent: that request ends within its own request
 timeout and retry budget (`P-FB-RPC-REQUEST-TIMEOUT-MS`, `P-FB-RPC-RETRY-SCHEDULE-MS`).
 
@@ -183,7 +187,9 @@ timestamp) over a source list uses the highest head any source reports, and each
 time-boxed (`P-FB-HEAD-TIMEOUT-MS`). The result MUST distinguish *"no source could be
 asked"* from *"there is no head"*: the former fails the read, because a resolver that
 reads an unanswered lookup as "no head" resolves `latest` to the genesis block and
-silently backfills the entire chain. A timestamp bound requires at least one source able
+silently backfills the entire chain. While no source answers, the lookup asks every source
+again each `P-FB-ALLDOWN-POLL-MS` and logs one warning; it fails with the all-sources-down
+error after `P-FB-ALLDOWN-TIMEOUT-MS`. A timestamp bound requires at least one source able
 to resolve it.
 
 **WP-70 — Transport retry budget.** A source in a list retries a retryable transport

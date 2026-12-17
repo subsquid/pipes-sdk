@@ -4,7 +4,7 @@
  * `check`, `reason` and `code` are bounded and safe as metric labels; `detail` is for logs only.
  */
 
-import { isHttpConnectionError, isSocketError } from '~/http-client/client.js'
+import { hasErrorCode, isHttpConnectionError, isSocketError } from '~/http-client/client.js'
 
 import { PaceShortfall } from './pace.js'
 
@@ -111,7 +111,7 @@ export function classifyError(check: FailedCheck, err: unknown): SourceErrorInfo
     const status: number = e.response.status
     code = status
     reason = GATEWAY_TIMEOUT_STATUSES.has(status) ? 'timeout' : 'http'
-  } else if (e?.name === 'HttpTimeoutError' || /timed out/i.test(message)) {
+  } else if (isTimeoutError(e) || /timed out/i.test(message)) {
     reason = 'timeout'
   } else if (e?.name === 'RpcConnectionError') {
     reason = 'connection'
@@ -131,6 +131,15 @@ export function classifyError(check: FailedCheck, err: unknown): SourceErrorInfo
   // Final safety net: the message (and, rarely, the request) can quote the failing URL verbatim,
   // so scrub credentials from the whole detail before it reaches a log line.
   return { check, reason, code, endpoint, detail: redactText(detail) }
+}
+
+/** A client, socket or node timeout. An `HttpError` is judged by its status instead. */
+function isTimeoutError(e: any): boolean {
+  if (e?.name === 'HttpTimeoutError' || hasErrorCode(e, TIMEOUT_CODES)) {
+    return true
+  }
+
+  return e?.name === 'RpcError' && /execution timeout/i.test(messageOf(e))
 }
 
 const REFUSAL_HTTP_STATUSES = new Set([401, 403, 429])
@@ -186,14 +195,26 @@ export function isTransientError(err: unknown): boolean {
     if (isRateLimitAnswer(e)) {
       return true
     }
-  } else if (SAYS_TIMEOUT.test(messageOf(e))) {
+  } else if (SAYS_TIMEOUT.test(messageOf(e)) || isTimeoutError(e)) {
     return false
   }
 
-  const dropped = e?.name === 'RpcConnectionError' || isSocketError(e) || isHttpConnectionError(e)
+  // node-fetch, under `@subsquid/http-client`: a request that failed below HTTP.
+  const failedBelowHttp = e?.name === 'FetchError' && e?.type === 'system'
+  const dropped =
+    e?.name === 'RpcConnectionError' ||
+    failedBelowHttp ||
+    hasErrorCode(e, CONNECTION_FAILURE_CODES) ||
+    isSocketError(e) ||
+    isHttpConnectionError(e)
+  // An older `@subsquid/rpc-client` sets no `name` on `RetryError`.
+  const retry = e?.name === 'RetryError' || e?.constructor?.name === 'RetryError'
 
-  return dropped || e?.constructor?.name === 'RetryError'
+  return dropped || retry
 }
+
+const CONNECTION_FAILURE_CODES = new Set(['ECONNREFUSED', 'EPIPE'])
+const TIMEOUT_CODES = new Set(['ETIMEDOUT'])
 
 /** How `@subsquid/evm-rpc` knows a timeout: by the text, or by a proxy's cause code. */
 const SAYS_TIMEOUT = /timeout|timed out|time out/i

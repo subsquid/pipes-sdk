@@ -944,6 +944,28 @@ describe('FallbackClient — freshness', () => {
     expect(fb.metrics().chainStalled).toBe(false) // cleared once progress resumed on the new source
   }, 5000)
 
+  it('holds a resumed stream that waits for its first block while no source is ahead of it', async () => {
+    const s0 = source('s0', async function* () {
+      await hang()
+    })
+    const s1 = source(
+      's1',
+      async function* () {},
+      async () => cursor(50),
+    )
+    const fb = fallback([s0, s1], { maxStalenessMs: 30, freshnessTickMs: 5, headTtlMs: 0, maxLagBlocks: null })
+
+    const it = fb.getStream({ ...QUERY, fromBlock: 51 })[Symbol.asyncIterator]()
+    const pending = it.next()
+    await wait(80)
+
+    expect(fb.metrics().chainStalled).toBe(true)
+    expect(fb.metrics().switchCount).toBe(0)
+
+    await it.return?.()
+    await pending
+  }, 5000)
+
   it('(d2) global stall: keeps probing the held source, and recovers when one becomes fresher', async () => {
     // The active hangs forever; recovery must come from continued probing of the other source.
     const s0 = source('s0', async function* () {
@@ -2777,6 +2799,54 @@ describe('FallbackClient — reclaim and abort correctness', () => {
     expect(fb.metrics().switchCount).toBe(1) // handed off once and stayed
   })
 
+  it('refuses to reclaim a source behind the pipe when its latest head poll failed', async () => {
+    let now = 0
+    let attempts = 0
+    let polls = 0
+    const behind = source(
+      'behind',
+      async function* () {
+        attempts++
+        if (attempts === 1) {
+          throw new Error('blip')
+        }
+        yield batch(500) // must NOT be reached
+      },
+      async () => {
+        polls++
+        if (polls > 1) {
+          throw new Error('head down')
+        }
+
+        return cursor(3)
+      },
+    )
+    const tip = source(
+      'tip',
+      async function* () {
+        for (let n = 98; n <= 103; n++) {
+          yield batch(n)
+          now += 50
+        }
+      },
+      async () => cursor(103),
+    )
+    const fb = fallback([behind, tip], {
+      clock: () => now,
+      cooldownMs: 20,
+      headTtlMs: 0,
+      livenessRecoverThreshold: 1,
+      livenessFailThreshold: 10,
+      maxStalenessMs: null,
+      maxLagBlocks: 10,
+    })
+
+    const got = await collect(fb)
+
+    expect(got).not.toContain(500)
+    expect(fb.metrics().switchCount).toBe(1)
+  })
+
   it('a stream restarted after a fork does not select an exhausted finalized-only source again', async () => {
     // "Cheap bulk, then follow the tip": the primary stops at its finalized head and the pipe
     // follows the tip on the standby. A fork ends that stream; the next one must start on the
@@ -3290,6 +3360,29 @@ describe('FallbackClient — transient probe failures', () => {
 
     expect(standby).toMatchObject({ health: 'unhealthy', cause: { check: 'liveness', reason: 'http', code: 429 } })
     expect(standby.cause?.detail).toMatch(/^liveness check failed/)
+  })
+
+  it('reports a custom probe that throws a rate limit as a liveness failure', async () => {
+    const s0 = source('s0', async function* () {
+      yield batch(1)
+      await wait(20)
+      yield batch(2)
+    })
+    const s1 = {
+      ...source(
+        's1',
+        async function* () {},
+        async () => cursor(10),
+      ),
+      probeCapability: async (): Promise<ProbeResult> => {
+        throw Object.assign(new Error('Got 429'), { name: 'HttpError', response: { status: 429, body: '' } })
+      },
+    }
+    const fb = fallback([s0, s1], { livenessFailThreshold: 1, headTtlMs: 0 })
+
+    await collect(fb)
+
+    expect(fb.metrics().sources[1]).toMatchObject({ health: 'unhealthy', cause: { check: 'liveness', code: 429 } })
   })
 
   it('ends the signal it gives a probe when the stream ends', async () => {
@@ -4002,7 +4095,7 @@ describe('FallbackClient — probes, reclaim and head lookup', () => {
     expect((await fb.getHead())?.number).toBe(20)
   }, 5000)
 
-  it('throws rather than reporting "no head" when every source failed to answer', async () => {
+  it('throws rather than reporting "no head" when no source answers within allDownTimeoutMs', async () => {
     // Reporting `undefined` here would resolve `from: 'latest'` to block 0 and silently backfill
     // the entire chain — "we could not ask" must not be passed off as "there is no head".
     const broken = (name: string) =>
@@ -4013,9 +4106,71 @@ describe('FallbackClient — probes, reclaim and head lookup', () => {
           throw new Error('head down')
         },
       )
-    const fb = fallback([broken('broken-0'), broken('broken-1')], { headPollTimeoutMs: 20 })
+    const fb = fallback(
+      [broken('broken-0'), broken('broken-1')],
+      { headPollTimeoutMs: 20, allDownPollMs: 5 },
+      { strategy: { allDownTimeoutMs: 30 } },
+    )
 
-    await expect(fb.getHead()).rejects.toThrowError(/no fallback source could report a chain head/)
+    await expect(fb.getHead()).rejects.toThrowError(
+      expect.objectContaining({ name: 'AllSourcesDownError', message: 'no fallback source could report a chain head' }),
+    )
+  }, 5000)
+
+  it('asks every source again while none answers, and warns once', async () => {
+    const answers = [undefined, undefined, cursor(42)]
+    const s0 = source(
+      's0',
+      async function* () {},
+      async () => {
+        const answer = answers.shift()
+        if (!answer) {
+          throw new Error('head down')
+        }
+
+        return answer
+      },
+    )
+    const logger = defaultLogger({ level: 'silent' })
+    const warn = vi.spyOn(logger, 'warn')
+    const fb = fallback([s0], { allDownPollMs: 5 }, { logger })
+
+    expect(await fb.getHead()).toEqual(cursor(42))
+
+    const waitWarnings = warn.mock.calls.filter(([, message]) => /could report a chain head/.test(String(message)))
+    expect(waitWarnings).toHaveLength(1)
+  }, 5000)
+
+  it('stops asking when the head request is aborted', async () => {
+    const s0 = source(
+      's0',
+      async function* () {},
+      async () => {
+        throw new Error('head down')
+      },
+    )
+    const fb = fallback([s0], { allDownPollMs: 5 })
+    const controller = new AbortController()
+
+    const head = fb.getHead({ abort: controller.signal })
+    controller.abort()
+
+    await expect(head).rejects.toThrowError(expect.objectContaining({ name: 'AbortError' }))
+  }, 5000)
+
+  it('stops waiting on abort for a source that ignores the signal', async () => {
+    const s0 = source(
+      's0',
+      async function* () {},
+      () => new Promise<never>(() => {}),
+    )
+    const fb = fallback([s0])
+    const controller = new AbortController()
+
+    const head = fb.getHead({ abort: controller.signal })
+    controller.abort()
+
+    await expect(head).rejects.toThrowError(expect.objectContaining({ name: 'AbortError' }))
   }, 5000)
 
   it('still reports "no head" when a source genuinely answers that it has none', async () => {
