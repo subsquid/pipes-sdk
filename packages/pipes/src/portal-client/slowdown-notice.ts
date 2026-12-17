@@ -2,6 +2,8 @@ import { type Logger, formatWarning } from '~/core/logger.js'
 
 const REMIND_AFTER_MS = 10 * 60 * 1000
 
+const USAGE_STATES = new Set(['within', 'over', 'unmetered'])
+
 const WARNING = formatWarning({
   title: 'Data allowance used up',
   content: [
@@ -31,7 +33,8 @@ export class SlowdownNotice {
   observe(headers: Headers): void {
     const state = headers.get('x-sqd-usage-state')
     const asOf = Date.parse(headers.get('x-sqd-usage-as-of') ?? '')
-    if (state == null || Number.isNaN(asOf)) return
+    // A state that this SDK does not know says nothing about the speed, so it must not end a slowdown.
+    if (state == null || !USAGE_STATES.has(state) || Number.isNaN(asOf)) return
 
     const newer = asOf > this.#newestAsOf
     if (newer) this.#newestAsOf = asOf
