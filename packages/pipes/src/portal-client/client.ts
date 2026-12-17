@@ -18,6 +18,7 @@ import { npmVersion } from '~/version.js'
 
 import { ForkException } from './fork-exception.js'
 import { GetBlock, PortalQuery, Query } from './query/index.js'
+import { SlowdownNotice } from './slowdown-notice.js'
 import { Lines, splitLines } from './split-lines.js'
 import { type BlockRef, type PortalHead, StreamBuffer, type StreamData } from './stream-buffer.js'
 import { isBodyTimeoutError, streamBodyTimeout } from './stream-timeout.js'
@@ -68,8 +69,9 @@ export interface PortalClientOptions {
   http?: HttpClient | HttpClientOptions
 
   /**
-   * Gets a warning each time a stalled stream response is cut and requested again.
-   * Defaults to the logger of the `http` options.
+   * Gets a warning each time a stalled stream response is cut and requested again, and while the
+   * portal slows the streams of an organization that used up its data allowance: once, then
+   * every 10 minutes. Defaults to the logger of the `http` options.
    */
   logger?: Logger
 
@@ -176,6 +178,7 @@ export class PortalClient implements BlockStreamClient {
   readonly #client: HttpClient
   readonly #url: URL
   readonly #logger?: Logger
+  readonly #slowdownNotice: SlowdownNotice
   readonly #apiKey?: string
   readonly #options: {
     finalized: boolean
@@ -190,6 +193,7 @@ export class PortalClient implements BlockStreamClient {
 
     const httpOptions = options.http instanceof HttpClient ? undefined : options.http
     this.#logger = options.logger ?? httpOptions?.logger ?? undefined
+    this.#slowdownNotice = new SlowdownNotice(this.#logger)
 
     this.#url = new URL(options.url)
     this.#apiKey = options.apiKey ? checkApiKey(options.apiKey) : undefined
@@ -287,6 +291,8 @@ export class PortalClient implements BlockStreamClient {
         json: query,
         stream: true,
       }).catch(withErrorContext({ query }))
+
+      this.#slowdownNotice.observe(res.headers)
 
       switch (res.status) {
         case 200:
