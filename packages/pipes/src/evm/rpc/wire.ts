@@ -54,13 +54,21 @@ export function createWireBlockMapper(fields: FieldSelection, request: DataReque
 }
 
 /**
- * Reshape `toJSON(normalized)` to the Portal wire schema. The two differ only on traces (the Squid
- * RPC source applies the same shim):
+ * Reshape `toJSON(normalized)` to the Portal wire schema (the Squid RPC source applies the same shim):
  *  - the suicide trace tag: normalized `'selfdestruct'` → schema `'suicide'`;
- *  - the reward action field: normalized `action.rewardType` → schema `action.type`.
+ *  - the reward action field: normalized `action.rewardType` → schema `action.type`;
+ *  - the `sighash` of transactions and call actions, which the normalized block does not have: the
+ *    Portal adds it when it stores a block, and without it a `sighash` filter matches nothing.
  * Mutates in place.
  */
 export function shimWireBlock(block: any): any {
+  const transactions = block?.transactions
+  if (Array.isArray(transactions)) {
+    for (const tx of transactions) {
+      setSighash(tx)
+    }
+  }
+
   const traces = block?.traces
   if (!Array.isArray(traces)) {
     return block
@@ -72,14 +80,29 @@ export function shimWireBlock(block: any): any {
       continue
     }
 
-    const rewardAction = trace.type === 'reward' && typeof trace.action === 'object' && trace.action !== null
-    if (rewardAction && 'rewardType' in trace.action) {
+    const hasAction = typeof trace.action === 'object' && trace.action !== null
+    if (!hasAction) {
+      continue
+    }
+
+    if (trace.type === 'call') {
+      setSighash(trace.action)
+    } else if (trace.type === 'reward' && 'rewardType' in trace.action) {
       trace.action.type = trace.action.rewardType
       delete trace.action.rewardType
     }
   }
 
   return block
+}
+
+/** The Portal's rule: the first four bytes of the input, and none for a shorter input. */
+function setSighash(item: { input?: unknown; sighash?: string | null }): void {
+  const { input } = item
+  const selector = typeof input === 'string' && input.length >= 10
+  if (item.sighash == null && selector) {
+    item.sighash = input.slice(0, 10)
+  }
 }
 
 /**
