@@ -111,6 +111,8 @@ export type MockPortalOptions = {
   maxAddresses?: number
   /** Called before a stream request is answered, to hold it back. */
   delay?: (request: { endpoint: StreamEndpoint; query: MockPortalRequest['query'] }) => Promise<void> | void
+  /** Called before a head request is answered, to hold it back. A throw answers 500. */
+  headDelay?: (endpoint: 'head' | 'finalized-head') => Promise<void> | void
   /** Called before a JSON-RPC request (one call or a batch) is answered, to hold it back. */
   rpcDelay?: (calls: readonly MockRpcCall[]) => Promise<void> | void
 }
@@ -209,6 +211,8 @@ async function chainPortal(options: MockPortalOptions): Promise<MockChainPortal>
     }
 
     if (url === '/head' || url === '/finalized-head') {
+      await options.headDelay?.(url === '/head' ? 'head' : 'finalized-head')
+
       const number = url === '/head' ? chain.latest : chain.finalized
       // The client reads a `null` body as "no head"; a 404 would fail the request instead.
       const head = number === null ? null : { number, hash: chain.hash(number) }

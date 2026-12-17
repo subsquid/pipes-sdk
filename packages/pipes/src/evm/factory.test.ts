@@ -909,6 +909,40 @@ describe('Factory store check on resume', () => {
     expect(await store.progress('a')).toEqual({ from: 1, to: 5 })
     expect(await store.progress('b')).toEqual({ from: 2, to: 5 })
   })
+
+  it('keeps the highest final block of joined blocks, and lowers it on a rollback', async () => {
+    const store = await contractFactorySqliteStore({ path: ':memory:' })
+    await store.migrate()
+
+    await store.save([], { factory: 'a', from: 1, to: 10, finalizedTo: 8 })
+    await store.save([], { factory: 'a', from: 11, to: 12, finalizedTo: 6 })
+    const afterLowerHead = await store.progress('a')
+    await store.save([], { factory: 'a', from: 1, to: 0 })
+    const afterSaveWithoutHead = await store.progress('a')
+    await store.remove(4)
+
+    expect(afterLowerHead).toEqual({ from: 1, to: 12, finalizedTo: 8 })
+    expect(afterSaveWithoutHead).toEqual({ from: 1, to: 12, finalizedTo: 8 })
+    expect(await store.progress('a')).toEqual({ from: 1, to: 4, finalizedTo: 4 })
+  })
+
+  withDir('adds the final block to the progress of a store of an earlier version', async ({ dir }) => {
+    const dbPath = join(dir, 'factory.sqlite')
+    const earlier = await loadSqlite({ path: dbPath })
+    earlier.exec(
+      `CREATE TABLE factory_progress (factory TEXT, from_block INTEGER, to_block INTEGER, PRIMARY KEY (factory))`,
+    )
+    earlier.exec(`INSERT INTO factory_progress VALUES ('a', 1, 10)`)
+    earlier.close()
+
+    const store = await contractFactorySqliteStore({ path: dbPath })
+    await store.migrate()
+    const before = await store.progress('a')
+    await store.save([], { factory: 'a', from: 11, to: 12, finalizedTo: 12 })
+
+    expect(before).toEqual({ from: 1, to: 10, finalizedTo: undefined })
+    expect(await store.progress('a')).toEqual({ from: 1, to: 12, finalizedTo: 12 })
+  })
 })
 
 describe('Factory types', () => {
