@@ -1,3 +1,10 @@
+export {
+  CHUNKED_SCHEMA_VERSION,
+  ChunkedSqlitePubsubState,
+  type ChunkedSqlitePubsubStateOptions,
+  type PayloadCodec,
+  rawPayloadCodec,
+} from './chunked-sqlite-pubsub-state.js'
 export { PUBSUB_ERROR_CODES, PubsubTargetError } from './errors.js'
 export {
   type BigQueryCdcMessage,
@@ -23,6 +30,8 @@ export {
   type RouteMode,
   type RowIdSource,
   SqlitePubsubState,
+  type SqlitePubsubStateOptions,
+  type SqlitePubsubTuning,
 } from './pubsub-state.js'
 export {
   type MessageDraft,
