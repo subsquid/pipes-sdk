@@ -7,19 +7,10 @@ import { SlowdownNotice } from './slowdown-notice.js'
 const MINUTE = 60_000
 const START = Date.parse('2026-12-16T12:00:00Z')
 
-const WARNING = `
-==================================================================
-⚠️  Data allowance used up
-------------------------------------------------------------------
-
-The portal slows down your streams.
-See your usage and options at https://portal.sqd.dev/app
-==================================================================
-`
-const REMINDER =
-  'data allowance used up: the portal slows down your streams. ' +
-  'See your usage and options at https://portal.sqd.dev/app'
-const RECOVERY = 'the portal serves your streams at full speed again'
+// The banner has the warning sign; the reminder is one plain line.
+const WARNING = ['warn', expect.stringContaining('⚠️')]
+const REMINDER = ['warn', expect.not.stringContaining('⚠️')]
+const RECOVERY = ['info', expect.any(String)]
 
 type HeaderValues = Record<string, string | undefined>
 
@@ -69,17 +60,13 @@ describe('SlowdownNotice', () => {
       vi.setSystemTime(START + minute * MINUTE)
       notice.observe(over(minute))
     }
-    expect(lines).toEqual([['warn', WARNING]])
+    expect(lines).toEqual([WARNING])
 
     vi.setSystemTime(START + 10 * MINUTE)
     notice.observe(over(10))
     vi.setSystemTime(START + 20 * MINUTE)
     notice.observe(over(20))
-    expect(lines).toEqual([
-      ['warn', WARNING],
-      ['warn', REMINDER],
-      ['warn', REMINDER],
-    ])
+    expect(lines).toEqual([WARNING, REMINDER, REMINDER])
   })
 
   it('reports the return to full speed once, and warns at the next slowdown', () => {
@@ -90,11 +77,7 @@ describe('SlowdownNotice', () => {
     notice.observe(within(2))
     notice.observe(over(3))
 
-    expect(lines).toEqual([
-      ['warn', WARNING],
-      ['info', RECOVERY],
-      ['warn', WARNING],
-    ])
+    expect(lines).toEqual([WARNING, RECOVERY, WARNING])
   })
 
   it('ignores a replica that still answers with the usage from before a change', () => {
@@ -104,21 +87,18 @@ describe('SlowdownNotice', () => {
     notice.observe(over(2))
     notice.observe(within(1))
     notice.observe(over(2))
-    expect(lines).toEqual([['warn', WARNING]])
+    expect(lines).toEqual([WARNING])
 
     notice.observe(within(9))
     notice.observe(over(8))
     notice.observe(over(9))
-    expect(lines).toEqual([
-      ['warn', WARNING],
-      ['info', RECOVERY],
-    ])
+    expect(lines).toEqual([WARNING, RECOVERY])
   })
 
   it('compares with the newest usage seen, also when that usage changed nothing', () => {
     const slowed = watch()
     for (const answer of [over(0), over(10), within(5), over(10)]) slowed.notice.observe(answer)
-    expect(slowed.lines).toEqual([['warn', WARNING]])
+    expect(slowed.lines).toEqual([WARNING])
 
     const atFullSpeed = watch()
     for (const answer of [within(10), over(5), within(10)]) atFullSpeed.notice.observe(answer)
@@ -132,7 +112,7 @@ describe('SlowdownNotice', () => {
     notice.observe(over(1, { 'x-sqd-usage-state': 'paused' }))
     notice.observe(over(1))
 
-    expect(lines).toEqual([['warn', WARNING]])
+    expect(lines).toEqual([WARNING])
   })
 
   it.each([
@@ -162,8 +142,37 @@ describe('SlowdownNotice', () => {
 
     notice.observe(over(0, { 'x-sqd-data-source': 'real_time', 'x-sqd-usage-paced-sources': 'network, real_time' }))
 
-    expect(lines).toEqual([['warn', WARNING]])
+    expect(lines).toEqual([WARNING])
   })
+
+  it.each([
+    {
+      portalPaces: 'only the network',
+      pacedSources: undefined,
+      slowedBlocks: 'historical blocks at reduced speed',
+      realTimeAtFullSpeed: true,
+    },
+    {
+      portalPaces: 'the network and real-time data',
+      pacedSources: 'network, real_time',
+      slowedBlocks: 'historical and real-time blocks at reduced speed',
+      realTimeAtFullSpeed: false,
+    },
+  ])(
+    'names the slowed blocks when the portal paces $portalPaces',
+    ({ pacedSources, slowedBlocks, realTimeAtFullSpeed }) => {
+      const { notice, lines } = watch()
+
+      notice.observe(over(0, { 'x-sqd-usage-paced-sources': pacedSources }))
+      vi.setSystemTime(START + 10 * MINUTE)
+      notice.observe(over(10, { 'x-sqd-usage-paced-sources': pacedSources }))
+
+      const [[, banner], [, reminder]] = lines as [string, string][]
+      expect(banner).toContain(slowedBlocks)
+      expect(reminder).toContain(slowedBlocks)
+      expect(banner.includes('Real-time blocks stay at full speed')).toBe(realTimeAtFullSpeed)
+    },
+  )
 
   describe('with real-time responses, which the portal does not slow', () => {
     const overInRealTime = (minute: number) => over(minute, { 'x-sqd-data-source': 'real_time' })
@@ -173,7 +182,7 @@ describe('SlowdownNotice', () => {
 
       for (const answer of [over(0), overInRealTime(10), within(5), over(10)]) notice.observe(answer)
 
-      expect(lines).toEqual([['warn', WARNING]])
+      expect(lines).toEqual([WARNING])
     })
 
     it('warns at the first slowed response, also when its usage is not newer', () => {
@@ -183,7 +192,7 @@ describe('SlowdownNotice', () => {
       expect(lines).toEqual([])
 
       notice.observe(over(0))
-      expect(lines).toEqual([['warn', WARNING]])
+      expect(lines).toEqual([WARNING])
     })
 
     it('does not report full speed when no stream was slowed', () => {
