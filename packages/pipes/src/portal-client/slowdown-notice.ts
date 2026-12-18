@@ -6,33 +6,49 @@ const USAGE_STATES = new Set(['within', 'over', 'unmetered'])
 
 const USAGE_URL = 'https://portal.sqd.dev/app'
 
-const RECOVERY = 'Portal data allowance available again: all blocks at full speed'
+// A plan change can end the slowdown while the usage stays over the allowance.
+const RECOVERY = 'Portal slowdown ended: all blocks at full speed'
 
 function slowedBlocks(slowsRealTime: boolean): string {
   return slowsRealTime ? 'historical and real-time blocks' : 'historical blocks'
 }
 
-function warning(slowsRealTime: boolean): string {
-  const blocks = slowedBlocks(slowsRealTime)
-  const realTimeLine = slowsRealTime ? [] : ['Real-time blocks stay at full speed.']
+/** Says when the reduced speed ends, with the reset time when the portal sends it. */
+function slowdownEnd(headers: Headers): string {
+  const reset = Date.parse(headers.get('x-sqd-usage-reset') ?? '')
+  if (Number.isNaN(reset)) {
+    return 'until the allowance resets or the plan changes'
+  }
+
+  const resetAt = new Date(reset).toISOString().slice(0, 16).replace('T', ' ')
+
+  return `until the allowance resets on ${resetAt} UTC or the plan changes`
+}
+
+function warning(slowsRealTime: boolean, end: string): string {
+  const realTimeSpeed = slowsRealTime ? 'reduced speed' : 'full speed'
 
   return formatWarning({
-    title: `Portal data allowance used: ${blocks} at reduced speed`,
+    title: `Portal data allowance used: ${slowedBlocks(slowsRealTime)} at reduced speed`,
     content: [
       'Your organization used its data allowance for this period.',
-      `The portal sends ${blocks} at a reduced speed`,
-      'until the allowance resets or the plan changes.',
-      ...realTimeLine,
+      '',
+      '  Historical blocks:  reduced speed',
+      `  Real-time blocks:   ${realTimeSpeed}`,
+      '',
+      `The reduced speed lasts ${end}.`,
       '',
       `See usage and plans: ${USAGE_URL}`,
     ],
   })
 }
 
-function reminder(slowsRealTime: boolean): string {
+function reminder(slowsRealTime: boolean, end: string): string {
+  const realTimeAtFullSpeed = slowsRealTime ? '' : ', real-time blocks at full speed'
+
   return (
-    `Portal data allowance used: ${slowedBlocks(slowsRealTime)} at reduced speed ` +
-    `until the allowance resets or the plan changes. See usage and plans: ${USAGE_URL}`
+    `Portal data allowance used: ${slowedBlocks(slowsRealTime)} at reduced speed${realTimeAtFullSpeed}. ` +
+    `The reduced speed lasts ${end}. See usage and plans: ${USAGE_URL}`
   )
 }
 
@@ -82,7 +98,8 @@ export class SlowdownNotice {
 
     if (this.#warnedAt === undefined || Date.now() - this.#warnedAt >= REMIND_AFTER_MS) {
       const slowsRealTime = pacedSources.includes('real_time')
-      const line = this.#warnedAt === undefined ? warning(slowsRealTime) : reminder(slowsRealTime)
+      const end = slowdownEnd(headers)
+      const line = this.#warnedAt === undefined ? warning(slowsRealTime, end) : reminder(slowsRealTime, end)
 
       this.#logger?.warn(line)
       this.#warnedAt = Date.now()

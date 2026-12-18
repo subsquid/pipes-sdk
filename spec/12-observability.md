@@ -39,7 +39,8 @@ Bands: 1–9 progress, 10–19 pressure & errors, 20–29 lifecycle, 30–39 ala
 - **OB-15 — Slowdown warning.** While the portal slows the streams of a client (IB-12), the
   client logs a warning with a link to the portal app: a banner when the slowdown starts, then
   one line at most every 10 minutes. It logs the return to full speed once. The warning carries no
-  figures: those are in the portal app, which changes without an SDK release.
+  fixed figures, because the limits change without an SDK release: the portal app shows them. It
+  gives the reset time when the portal sends one in the response.
 
 ## Lifecycle & stage timing
 

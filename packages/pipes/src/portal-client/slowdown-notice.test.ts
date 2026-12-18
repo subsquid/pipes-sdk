@@ -80,6 +80,15 @@ describe('SlowdownNotice', () => {
     expect(lines).toEqual([WARNING, RECOVERY, WARNING])
   })
 
+  it('reports full speed when a plan change ends the slowdown over the allowance', () => {
+    const { notice, lines } = watch()
+
+    notice.observe(over(0))
+    notice.observe(over(1, { 'x-sqd-usage-floor-bytes-per-sec': undefined }))
+
+    expect(lines).toEqual([WARNING, RECOVERY])
+  })
+
   it('ignores a replica that still answers with the usage from before a change', () => {
     const { notice, lines } = watch()
 
@@ -149,18 +158,18 @@ describe('SlowdownNotice', () => {
     {
       portalPaces: 'only the network',
       pacedSources: undefined,
-      slowedBlocks: 'historical blocks at reduced speed',
-      realTimeAtFullSpeed: true,
+      realTimeSpeed: 'full speed',
+      reminderSays: 'historical blocks at reduced speed, real-time blocks at full speed',
     },
     {
       portalPaces: 'the network and real-time data',
       pacedSources: 'network, real_time',
-      slowedBlocks: 'historical and real-time blocks at reduced speed',
-      realTimeAtFullSpeed: false,
+      realTimeSpeed: 'reduced speed',
+      reminderSays: 'historical and real-time blocks at reduced speed.',
     },
   ])(
-    'names the slowed blocks when the portal paces $portalPaces',
-    ({ pacedSources, slowedBlocks, realTimeAtFullSpeed }) => {
+    'gives the real-time speed when the portal paces $portalPaces',
+    ({ pacedSources, realTimeSpeed, reminderSays }) => {
       const { notice, lines } = watch()
 
       notice.observe(over(0, { 'x-sqd-usage-paced-sources': pacedSources }))
@@ -168,11 +177,30 @@ describe('SlowdownNotice', () => {
       notice.observe(over(10, { 'x-sqd-usage-paced-sources': pacedSources }))
 
       const [[, banner], [, reminder]] = lines as [string, string][]
-      expect(banner).toContain(slowedBlocks)
-      expect(reminder).toContain(slowedBlocks)
-      expect(banner.includes('Real-time blocks stay at full speed')).toBe(realTimeAtFullSpeed)
+      expect(banner).toMatch(new RegExp(`Real-time blocks: +${realTimeSpeed}`))
+      expect(reminder).toContain(reminderSays)
     },
   )
+
+  it.each([
+    { reset: '2027-01-08T00:00:00Z', end: 'until the allowance resets on 2027-01-08 00:00 UTC or the plan changes' },
+    {
+      reset: '2027-01-08T03:30:00+02:00',
+      end: 'until the allowance resets on 2027-01-08 01:30 UTC or the plan changes',
+    },
+    { reset: undefined, end: 'until the allowance resets or the plan changes' },
+    { reset: 'soon', end: 'until the allowance resets or the plan changes' },
+  ])('says when the reduced speed ends for the reset time $reset', ({ reset, end }) => {
+    const { notice, lines } = watch()
+
+    notice.observe(over(0, { 'x-sqd-usage-reset': reset }))
+    vi.setSystemTime(START + 10 * MINUTE)
+    notice.observe(over(10, { 'x-sqd-usage-reset': reset }))
+
+    const [[, banner], [, reminder]] = lines as [string, string][]
+    expect(banner).toContain(`The reduced speed lasts ${end}.`)
+    expect(reminder).toContain(`The reduced speed lasts ${end}.`)
+  })
 
   describe('with real-time responses, which the portal does not slow', () => {
     const overInRealTime = (minute: number) => over(minute, { 'x-sqd-data-source': 'real_time' })
