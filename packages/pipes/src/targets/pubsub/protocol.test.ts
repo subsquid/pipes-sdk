@@ -286,3 +286,59 @@ describe('validateUserAttributes', () => {
     )
   })
 })
+
+describe('encodeCdcMessage canonical splice parity', () => {
+  const cases: { name: string; row: Record<string, unknown>; op: 'upsert' | 'delete'; id: string; seq: number }[] = [
+    { name: 'empty row {}', row: {}, op: 'upsert', id: 'row-empty', seq: 1 },
+    {
+      name: 'snake_case keys (fast splice path)',
+      row: { slot: 42, accounts: ['A', 'B'], data: '0x01' },
+      op: 'upsert',
+      id: 'row-1',
+      seq: 255,
+    },
+    {
+      name: 'delete op with special chars in id',
+      row: { amount: 10n, z_col: true },
+      op: 'delete',
+      id: 'id:"quote\\slash\n',
+      seq: 4096,
+    },
+    { name: 'backtick key (0x60 > 0x5F fast path)', row: { '`key': 1, zeta: 2 }, op: 'upsert', id: 'row-bt', seq: 7 },
+    {
+      name: 'non-ASCII UTF-8 key (code point >= 0x80 > 0x5F fast path)',
+      row: { é: 1, Ω: 2, '🚀': 3 },
+      op: 'upsert',
+      id: 'row-u',
+      seq: 8,
+    },
+    { name: 'uppercase key (<= 0x5F fallback)', row: { Amount: 1, slot: 2 }, op: 'upsert', id: 'row-upper', seq: 9 },
+    { name: 'digit key (<= 0x5F fallback)', row: { '0a': 1, b: 2 }, op: 'upsert', id: 'row-digit', seq: 10 },
+    {
+      name: 'underscore key sorting before _id (<= 0x5F fallback)',
+      row: { _a: 1, _Z: 2, slot: 3 },
+      op: 'upsert',
+      id: 'row-under',
+      seq: 11,
+    },
+    { name: 'dollar key (<= 0x5F fallback)', row: { $ref: 'x', slot: 1 }, op: 'upsert', id: 'row-dollar', seq: 12 },
+    { name: 'empty key "" (<= 0x5F fallback)', row: { '': 'empty', a: 1 }, op: 'upsert', id: 'row-emptykey', seq: 13 },
+    {
+      name: 'escaped control-char key (<= 0x5F fallback)',
+      row: { '\u0001a': 1, z: 2 },
+      op: 'upsert',
+      id: 'row-ctrl',
+      seq: 14,
+    },
+  ]
+
+  it.each(cases)('$name matches canonicalJson(buildCdcMessage(...)) byte-for-byte', ({ row, op, id, seq }) => {
+    const payload = encodeRow(row)
+    const operation = { op, id, seq, payload }
+    const actual = encodeCdcMessage(operation)
+    const expected = new TextEncoder().encode(canonicalJson(buildCdcMessage(operation)))
+
+    expect(Buffer.compare(Buffer.from(actual), Buffer.from(expected))).toBe(0)
+    expect(actual.byteLength).toBe(canonicalCdcMessageBytes(operation))
+  })
+})

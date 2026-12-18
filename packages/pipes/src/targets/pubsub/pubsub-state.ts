@@ -166,13 +166,15 @@ const identityKey = (...parts: string[]) => JSON.stringify(parts)
  * same attributes in a different insertion order is not read as having moved.
  */
 export function stableAttributes(attributes: Record<string, string>): string {
-  return JSON.stringify(
-    Object.fromEntries(
-      Object.keys(attributes)
-        .sort()
-        .map((key) => [key, attributes[key]]),
-    ),
-  )
+  return JSON.stringify(sortAttributes(attributes))
+}
+
+function sortAttributes(attributes: Record<string, string>): Record<string, string> {
+  const sorted: Record<string, string> = {}
+  for (const key of Object.keys(attributes).sort()) {
+    sorted[key] = attributes[key]!
+  }
+  return sorted
 }
 
 function asBytes(value: Uint8Array | Buffer | null): Uint8Array {
@@ -265,6 +267,14 @@ export class SqlitePubsubState implements PubsubState {
   #compaction?: NodeJS.Immediate
   /** The last sequence number handed out in the open write transaction, not yet stored. */
   #stagedSeq?: number
+  /** Whether the durable outbox currently has unconfirmed rows on disk. */
+  #hasPendingOnDisk = false
+  /**
+   * In-memory copy of the just-committed batch when the outbox was empty beforehand, avoiding
+   * an immediate SQLite SELECT + JSON.parse round-trip in `pending()` on the normal publish path.
+   * Invalidated by `confirm()`, `fork()`, `close()`, or any stacked commit.
+   */
+  #hotOutbox?: OutboxRow[]
 
   constructor(options: SqlitePubsubStateOptions) {
     this.#options = options
@@ -352,6 +362,9 @@ export class SqlitePubsubState implements PubsubState {
         this.#foldedThrough = Number(this.getMetaSync(META_FOLDED_THROUGH) ?? '-1')
         this.#scheduleCompaction()
       }
+
+      this.#hasPendingOnDisk = Boolean(db.get('SELECT 1 FROM outbox LIMIT 1'))
+      this.#hotOutbox = undefined
 
       return { coldStart }
     } catch (e) {
@@ -647,10 +660,15 @@ export class SqlitePubsubState implements PubsubState {
 
     // Only a finalized head that moved forward has anything new to fold.
     const foldTo = finalized && finalized.number > this.#foldedThrough ? finalized.number : undefined
+    const canCacheHot = !this.#hasPendingOnDisk && operations.length > 0
+    const committedSeqs = canCacheHot ? new Array<number>(operations.length) : undefined
+    let hotBounds: { minId: number; maxId: number } | null = null
 
     this.#transaction('BEGIN IMMEDIATE', ROLLED_BACK.commit, () => {
-      for (const operation of operations) {
+      for (let i = 0; i < operations.length; i++) {
+        const operation = operations[i]!
         const seq = this.#nextSeq(operation)
+        if (committedSeqs) committedSeqs[i] = seq
         this.#enqueue(operation, seq)
 
         if (operation.mode === 'materialized') {
@@ -715,11 +733,22 @@ export class SqlitePubsubState implements PubsubState {
       if (foldTo !== undefined) {
         this.#foldFinalized(foldTo)
       }
+
+      if (canCacheHot) {
+        hotBounds = db.get<{ minId: number; maxId: number }>(
+          'SELECT MIN(row_id) AS minId, MAX(row_id) AS maxId FROM outbox',
+        )
+      }
     })
 
     if (foldTo !== undefined) {
       this.#foldedThrough = foldTo
       this.#scheduleCompaction()
+    }
+
+    if (operations.length > 0) {
+      this.#hotOutbox = this.#buildHotOutbox({ canCacheHot, operations, committedSeqs, hotBounds })
+      this.#hasPendingOnDisk = true
     }
   }
 
@@ -1004,9 +1033,51 @@ export class SqlitePubsubState implements PubsubState {
     )
   }
 
+  #buildHotOutbox({
+    canCacheHot,
+    operations,
+    committedSeqs,
+    hotBounds,
+  }: {
+    canCacheHot: boolean
+    operations: PendingOperation[]
+    committedSeqs: number[] | undefined
+    hotBounds: { minId: number; maxId: number } | null
+  }): OutboxRow[] | undefined {
+    if (!canCacheHot || !committedSeqs || !hotBounds) return undefined
+    if (hotBounds.maxId - hotBounds.minId + 1 !== operations.length) return undefined
+
+    let lastRawAttr: Record<string, string> | undefined
+    let lastSortedAttr: Record<string, string> = {}
+    const rows = new Array<OutboxRow>(operations.length)
+    for (let i = 0; i < operations.length; i++) {
+      const op = operations[i]!
+      if (op.attributes !== lastRawAttr) {
+        lastRawAttr = op.attributes
+        lastSortedAttr = sortAttributes(op.attributes)
+      }
+      rows[i] = {
+        rowId: hotBounds.minId + i,
+        route: op.route,
+        topic: op.topic,
+        op: op.op,
+        id: op.id,
+        orderingKey: op.orderingKey,
+        seq: committedSeqs[i]!,
+        attributes: lastSortedAttr,
+        payload: op.payload,
+      }
+    }
+    return rows
+  }
+
   // ─── outbox ─────────────────────────────────────────────────────────────────
 
   async pending(): Promise<OutboxRow[]> {
+    if (this.#hotOutbox !== undefined) {
+      return [...this.#hotOutbox]
+    }
+
     const rows = this.#db!.all<OutboxDbRow>('SELECT * FROM outbox ORDER BY row_id ASC')
 
     return rows.map((row) => ({
@@ -1025,6 +1096,7 @@ export class SqlitePubsubState implements PubsubState {
   async confirm(rowIds: number[]): Promise<void> {
     if (!rowIds.length) return
 
+    this.#hotOutbox = undefined
     const db = this.#db!
 
     this.#transaction('BEGIN IMMEDIATE', ROLLED_BACK.confirm, () => {
@@ -1032,6 +1104,8 @@ export class SqlitePubsubState implements PubsubState {
         db.exec('DELETE FROM outbox WHERE row_id = ?', [rowId])
       }
     })
+
+    this.#hasPendingOnDisk = Boolean(db.get('SELECT 1 FROM outbox LIMIT 1'))
   }
 
   async stats(): Promise<{ outbox: number; manifest: number }> {
@@ -1050,6 +1124,7 @@ export class SqlitePubsubState implements PubsubState {
   // ─── fork (CN-35) ───────────────────────────────────────────────────────────
 
   async fork(canonicalBlocks: BlockCursor[]): Promise<BlockCursor | null> {
+    this.#hotOutbox = undefined
     const db = this.#db!
 
     const persisted = await this.getCursor()
@@ -1086,6 +1161,8 @@ export class SqlitePubsubState implements PubsubState {
         this.#saveCursor(rollbackTo, finalized ?? null)
       }
     })
+
+    this.#hasPendingOnDisk = Boolean(db.get('SELECT 1 FROM outbox LIMIT 1'))
 
     return safe
   }
@@ -1249,6 +1326,8 @@ export class SqlitePubsubState implements PubsubState {
   }
 
   async close(): Promise<void> {
+    this.#hotOutbox = undefined
+    this.#hasPendingOnDisk = false
     clearImmediate(this.#compaction)
     this.#compaction = undefined
 

@@ -1545,4 +1545,68 @@ describe('pubsubTarget', () => {
       expect(restarted.published.map((message) => body(message).number)).toEqual([1])
     })
   })
+
+  describe('batched op metrics', () => {
+    it('batches homogeneous operations into one counter call per batch', async () => {
+      const metrics = mockMetricsServer()
+
+      await runPipe({
+        publisher: new FakePublisher(),
+        statePath: tempStatePath(),
+        responses: [
+          { statusCode: 200, data: portalBlocks([1, 2, 3]), head: { finalized: { number: 3, hash: '0x3' } } },
+        ],
+        to: 3,
+        metrics,
+      })
+
+      const ops = metrics.counter('sqd_pubsub_operations_total')
+      expect(ops.total).toBe(3)
+      expect(ops.calls).toHaveLength(1)
+      expect(ops.calls[0]).toMatchObject({ labels: { topic: 'blocks', operation: 'upsert' }, value: 3 })
+    })
+
+    it('aggregates mixed upsert and delete operations once per (topic, operation)', async () => {
+      const metrics = mockMetricsServer()
+
+      await runPipe({
+        publisher: new FakePublisher(),
+        statePath: tempStatePath(),
+        responses: [
+          { statusCode: 200, data: portalBlocks([1, 2, 3]), head: { finalized: { number: 3, hash: '0x3' } } },
+        ],
+        to: 3,
+        metrics,
+        targetOptions: {
+          topics: {
+            blocks: {
+              topic: 'blocks',
+              map: ({ data }) =>
+                data.map((block) => ({
+                  data: { number: block.number },
+                  block,
+                  op: block.number === 2 ? 'delete' : 'upsert',
+                })),
+            },
+          },
+        },
+      })
+
+      const ops = metrics.counter('sqd_pubsub_operations_total')
+      expect(ops.total).toBe(3)
+      expect(ops.calls).toHaveLength(2)
+      expect(ops.calls).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            labels: expect.objectContaining({ topic: 'blocks', operation: 'upsert' }),
+            value: 2,
+          }),
+          expect.objectContaining({
+            labels: expect.objectContaining({ topic: 'blocks', operation: 'delete' }),
+            value: 1,
+          }),
+        ]),
+      )
+    })
+  })
 })
