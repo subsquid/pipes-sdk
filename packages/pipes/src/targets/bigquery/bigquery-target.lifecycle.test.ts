@@ -1856,3 +1856,60 @@ describe('BigQueryWriter — append reporting', () => {
     )
   })
 })
+
+describe('bigqueryTarget — settings.rowEncoderFactory', () => {
+  it('passes settings.rowEncoderFactory through to BigQueryWriter while keeping default JSONEncoder for sync', async () => {
+    const { writer } = makeWriter()
+    const { bq } = makeBigQuery()
+    const customPayload = new Uint8Array([0xca, 0xfe, 0xba, 0xbe])
+    const dataAppends: Uint8Array[][] = []
+    const syncRows: Record<string, unknown>[] = []
+
+    const rowEncoderFactory = vi.fn(({ table }: { table: string }) => {
+      if (table === 'events') {
+        return { encodeRows: (rows: Record<string, unknown>[]) => rows.map(() => customPayload) }
+      }
+
+      return undefined
+    })
+
+    const target = bigqueryTarget({
+      client: { bigquery: bq, writer },
+      dataset: 'd',
+      tables: TABLES,
+      settings: {
+        rowEncoderFactory,
+        protoWriterFactory: ({ protoDescriptor }) => ({
+          appendRows: ({ serializedRows }) => {
+            if (serializedRows.length === 1 && Buffer.compare(serializedRows[0], customPayload) === 0) {
+              dataAppends.push(serializedRows)
+            } else {
+              syncRows.push(...decodeProtoRows(serializedRows, protoDescriptor))
+            }
+
+            return { getResult: async () => ({}) }
+          },
+          close: () => {},
+        }),
+      },
+      onData: ({ store, data }) => {
+        store.insert('events', [{ block_number: data as number, tx_hash: '0x1' }])
+      },
+    })
+
+    await writeAll(target, async function* () {
+      yield { data: 10, ctx: makeBatchContext(cursor(10), [], 1) }
+      yield { data: 20, ctx: makeBatchContext(cursor(20), [], 1) }
+    })
+
+    // Factory called once for 'sync' (returned undefined → default JSONEncoder) and once for 'events'.
+    expect(rowEncoderFactory.mock.calls.map(([o]) => o.table).sort()).toEqual(['events', 'sync'])
+    expect(dataAppends).toEqual([[customPayload], [customPayload]])
+    expect(syncRows.map((r) => [r['op'], Boolean(r['committed'])])).toEqual([
+      ['commit', false],
+      ['commit', true],
+      ['commit', false],
+      ['commit', true],
+    ])
+  })
+})

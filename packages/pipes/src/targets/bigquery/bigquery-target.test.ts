@@ -791,3 +791,154 @@ describe('assertSchemaMatches', () => {
     ).not.toThrow()
   })
 })
+
+describe('BigQueryWriter — optional rowEncoderFactory', () => {
+  const tables: TrackedTable[] = [
+    {
+      table: 'events',
+      blockNumberColumn: 'block_number',
+      schema: [
+        { name: 'block_number', type: 'INT64', mode: 'REQUIRED' },
+        { name: 'value', type: 'STRING' },
+      ],
+    },
+    {
+      table: 'transfers',
+      blockNumberColumn: 'block_number',
+      schema: [{ name: 'block_number', type: 'INT64', mode: 'REQUIRED' }],
+    },
+  ]
+
+  function makeWriterClient() {
+    return {
+      createWriteStream: vi.fn(async ({ destinationTable }: { destinationTable: string }) => `${destinationTable}/s/1`),
+      createStreamConnection: vi.fn(async ({ streamId }: { streamId: string }) => ({
+        streamId,
+        finalize: vi.fn(),
+        close: vi.fn(),
+        on: vi.fn(),
+      })),
+      close: vi.fn(),
+    } as any
+  }
+
+  it('uses a custom RowEncoder, caches it once per table across batches, and passes exact bytes to AppendRows', async () => {
+    const sent: Uint8Array[][] = []
+    const descriptorsReceived: unknown[] = []
+    const encodeRows = vi.fn((rows: Record<string, unknown>[]) =>
+      rows.map((r) => new Uint8Array([0xaa, Number(r['block_number'])])),
+    )
+    const rowEncoderFactory = vi.fn(({ table, protoDescriptor }) => {
+      if (table !== 'events') return undefined
+
+      return { encodeRows, protoDescriptor }
+    })
+
+    const store = new BigQueryWriter({} as BigQuery, makeWriterClient(), {
+      projectId: 'p',
+      dataset: 'd',
+      trackedTables: tables,
+      syncTable: { dataset: 'd', table: 'sync' },
+      rowEncoderFactory,
+      protoWriterFactory: ({ protoDescriptor }) => {
+        descriptorsReceived.push(protoDescriptor)
+
+        return {
+          appendRows: ({ serializedRows }) => {
+            sent.push(serializedRows)
+
+            return { getResult: async () => ({}) }
+          },
+          close: () => {},
+        }
+      },
+    })
+
+    // Batch 1: getBufferStats encodes lazily, commitBatch reuses cached buffers.
+    store.insert('events', [{ block_number: 1, value: 'a' }])
+    const stats1 = store.getBufferStats()
+    expect(stats1['events']).toEqual({ rows: 1, bytes: 2 })
+    await store.commitBatch()
+
+    // Batch 2: factory is NOT called again for 'events'; custom encoder is reused.
+    store.insert('events', [{ block_number: 2, value: 'b' }])
+    await store.commitBatch()
+
+    expect(rowEncoderFactory).toHaveBeenCalledTimes(1)
+    expect(encodeRows).toHaveBeenCalledTimes(2)
+    expect(sent).toEqual([[new Uint8Array([0xaa, 1])], [new Uint8Array([0xaa, 2])]])
+    expect(descriptorsReceived).toHaveLength(1)
+  })
+
+  it('falls back to default JSONEncoder when rowEncoderFactory returns undefined and caches the fallback', async () => {
+    const sent: { streamId: string; rows: Uint8Array[] }[] = []
+    const rowEncoderFactory = vi.fn(({ table }: { table: string }) => {
+      if (table === 'events') {
+        return { encodeRows: (rows: Record<string, unknown>[]) => rows.map(() => new Uint8Array([0xde, 0xad])) }
+      }
+
+      return undefined
+    })
+
+    const store = new BigQueryWriter({} as BigQuery, makeWriterClient(), {
+      projectId: 'p',
+      dataset: 'd',
+      trackedTables: tables,
+      syncTable: { dataset: 'd', table: 'sync' },
+      rowEncoderFactory,
+      protoWriterFactory: ({ connection }) => ({
+        appendRows: ({ serializedRows }) => {
+          sent.push({ streamId: (connection as unknown as { streamId: string }).streamId, rows: serializedRows })
+
+          return { getResult: async () => ({}) }
+        },
+        close: () => {},
+      }),
+    })
+
+    store.insert('events', [{ block_number: 1 }])
+    store.insert('transfers', [{ block_number: 1 }])
+    await store.commitBatch()
+
+    // Second batch on 'transfers': factory must not be re-invoked for the cached undefined fallback.
+    store.insert('transfers', [{ block_number: 2 }])
+    await store.commitBatch()
+
+    expect(rowEncoderFactory.mock.calls.map(([o]) => o.table)).toEqual(['events', 'transfers'])
+    const eventsAppend = sent.find((s) => s.streamId.includes('/events/'))
+    const transferAppends = sent.filter((s) => s.streamId.includes('/transfers/'))
+    expect(eventsAppend?.rows).toEqual([new Uint8Array([0xde, 0xad])])
+    expect(transferAppends).toHaveLength(2)
+    // Default JSONEncoder produced valid non-empty protobuf bytes for transfers.
+    expect(transferAppends[0].rows[0].byteLength).toBeGreaterThan(0)
+  })
+
+  it('forwards a custom protoDescriptor returned by RowEncoder to protoWriterFactory', async () => {
+    const customDescriptor = { name: 'custom_root', field: [] } as any
+    const descriptorsReceived: unknown[] = []
+
+    const store = new BigQueryWriter({} as BigQuery, makeWriterClient(), {
+      projectId: 'p',
+      dataset: 'd',
+      trackedTables: tables,
+      syncTable: { dataset: 'd', table: 'sync' },
+      rowEncoderFactory: () => ({
+        encodeRows: (rows) => rows.map(() => new Uint8Array([0x01])),
+        protoDescriptor: customDescriptor,
+      }),
+      protoWriterFactory: ({ protoDescriptor }) => {
+        descriptorsReceived.push(protoDescriptor)
+
+        return {
+          appendRows: () => ({ getResult: async () => ({}) }),
+          close: () => {},
+        }
+      },
+    })
+
+    store.insert('events', [{ block_number: 1 }])
+    await store.commitBatch()
+
+    expect(descriptorsReceived).toEqual([customDescriptor])
+  })
+})
