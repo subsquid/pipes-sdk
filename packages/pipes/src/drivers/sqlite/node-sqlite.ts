@@ -13,6 +13,10 @@ export class NodeSQLite implements SqliteSync {
   // better-sqlite3 has no statement cache of its own, and compiling a statement costs more than
   // running a one-row INSERT. Map order doubles as LRU order.
   #statements = new Map<string, Database.Statement>()
+  // One-slot MRU cache: repeated runs of the same SQL (e.g. batch INSERTs/DELETEs) stay at the
+  // tail of `#statements` already, so skipping Map.delete + Map.set preserves exact LRU order.
+  #lastSql?: string
+  #lastStatement?: Database.Statement
 
   constructor(options: SqliteOptions) {
     this.#db = new Database(options.path)
@@ -41,17 +45,25 @@ export class NodeSQLite implements SqliteSync {
   }
 
   close() {
+    this.#lastSql = undefined
+    this.#lastStatement = undefined
     this.#statements.clear()
     if (this.#db.open) this.#db.close()
   }
 
   #statement(sql: string): Database.Statement {
+    if (sql === this.#lastSql && this.#lastStatement) {
+      return this.#lastStatement
+    }
+
     const cached = this.#statements.get(sql)
     if (cached) {
       // set() keeps an existing key's position; delete + set re-inserts at the end, recording
       // the recent use. Without the move, eviction would run in insertion order (FIFO).
       this.#statements.delete(sql)
       this.#statements.set(sql, cached)
+      this.#lastSql = sql
+      this.#lastStatement = cached
 
       return cached
     }
@@ -59,8 +71,16 @@ export class NodeSQLite implements SqliteSync {
     const statement = this.#db.prepare(sql)
     this.#statements.set(sql, statement)
     if (this.#statements.size > STATEMENT_CACHE_SIZE) {
-      this.#statements.delete(this.#statements.keys().next().value!)
+      const oldest = this.#statements.keys().next().value!
+      this.#statements.delete(oldest)
+      if (oldest === this.#lastSql) {
+        this.#lastSql = undefined
+        this.#lastStatement = undefined
+      }
     }
+
+    this.#lastSql = sql
+    this.#lastStatement = statement
 
     return statement
   }
