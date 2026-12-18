@@ -55,6 +55,20 @@ const partitionOf = (row: { topic: string; orderingKey: string }) => JSON.string
  * concurrent across topics and the client keeps batching within each.
  */
 export function partitionRows<T extends { topic: string; orderingKey: string }>(rows: T[]): T[][] {
+  if (rows.length === 0) return []
+
+  const firstTopic = rows[0]!.topic
+  const firstKey = rows[0]!.orderingKey
+  let singlePartition = true
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i]!
+    if (row.topic !== firstTopic || row.orderingKey !== firstKey) {
+      singlePartition = false
+      break
+    }
+  }
+  if (singlePartition) return [rows]
+
   const groups = new Map<string, T[]>()
 
   for (const row of rows) {
@@ -115,59 +129,78 @@ export class GooglePubsubPublisher implements Publisher {
     return topic
   }
 
+  async #drainPartition(partition: PublishMessage[]): Promise<{ done: number[]; published: number; error: unknown }> {
+    const first = partition[0]!
+    const topic = this.#topic(first.topic)
+    const orderingKey = first.orderingKey || undefined
+    let firstFailedIndex = -1
+    let firstError: unknown
+
+    // Fire the whole partition so the client can batch it, attaching a rejection handler
+    // synchronously to every publish so Node never reports unhandled rejections, without
+    // allocating a per-row `{ ok, error }` wrapper object on the happy path.
+    const pending = new Array<Promise<unknown>>(partition.length)
+    for (let i = 0; i < partition.length; i++) {
+      const row = partition[i]!
+      const idx = i
+      pending[i] = topic
+        .publishMessage({
+          data: Buffer.from(row.payload.buffer, row.payload.byteOffset, row.payload.byteLength),
+          attributes: row.attributes,
+          orderingKey,
+        })
+        .then(undefined, (err: unknown) => {
+          if (firstFailedIndex === -1 || idx < firstFailedIndex) {
+            firstFailedIndex = idx
+            firstError = err
+          }
+        })
+    }
+
+    await Promise.all(pending)
+
+    // Only the confirmed prefix may leave the outbox. Ordered delivery requires this;
+    // without ordering it conservatively republishes any success that followed a failure.
+    const confirmedCount = firstFailedIndex === -1 ? partition.length : firstFailedIndex
+    const done = new Array<number>(confirmedCount)
+    let published = 0
+    for (let i = 0; i < confirmedCount; i++) {
+      const row = partition[i]!
+      done[i] = row.rowId
+      published += row.payload.byteLength
+    }
+
+    if (firstFailedIndex !== -1) {
+      // Ordered publishing latches the key on error: without this every later publish
+      // on that partition rejects immediately, including our own republish.
+      if (this.#options.messageOrdering && orderingKey) {
+        topic.resumePublishing(orderingKey)
+      }
+      return { done, published, error: firstError }
+    }
+
+    return { done, published, error: undefined }
+  }
+
   async drain(rows: PublishMessage[]): Promise<DrainResult> {
+    if (rows.length === 0) return { confirmed: [], bytes: 0 }
+
+    const partitions = partitionRows(rows)
+    if (partitions.length === 1) {
+      const result = await this.#drainPartition(partitions[0]!)
+      return { confirmed: result.done, bytes: result.published, error: result.error }
+    }
+
+    const results = await Promise.all(partitions.map((partition) => this.#drainPartition(partition)))
     const confirmed: number[] = []
     let bytes = 0
     let error: unknown
 
-    const partitions = partitionRows(rows)
-
-    const results = await Promise.all(
-      partitions.map(async (partition) => {
-        const done: number[] = []
-        let published = 0
-
-        // Fire the whole partition so the client can batch it, but give every publish its
-        // handler at creation: bailing out of an await loop on the first rejection leaves the
-        // ones behind it unobserved, and Node reports those as unhandled rejections.
-        const settled = await Promise.all(
-          partition.map((row) =>
-            this.#topic(row.topic)
-              .publishMessage({
-                data: Buffer.from(row.payload.buffer, row.payload.byteOffset, row.payload.byteLength),
-                attributes: row.attributes,
-                orderingKey: row.orderingKey || undefined,
-              })
-              .then(
-                () => ({ ok: true, error: undefined as unknown }),
-                (error: unknown) => ({ ok: false, error }),
-              ),
-          ),
-        )
-
-        // Only the confirmed prefix may leave the outbox. Ordered delivery requires this;
-        // without ordering it conservatively republishes any success that followed a failure.
-        for (let i = 0; i < settled.length; i++) {
-          if (!settled[i].ok) {
-            // Ordered publishing latches the key on error: without this every later publish
-            // on that partition rejects immediately, including our own republish.
-            if (this.#options.messageOrdering && partition[i].orderingKey) {
-              this.#topic(partition[i].topic).resumePublishing(partition[i].orderingKey)
-            }
-
-            return { done, published, error: settled[i].error }
-          }
-
-          done.push(partition[i].rowId)
-          published += partition[i].payload.byteLength
-        }
-
-        return { done, published, error: undefined as unknown }
-      }),
-    )
-
     for (const result of results) {
-      confirmed.push(...result.done)
+      // Avoid `confirmed.push(...result.done)` which can overflow the call stack on huge batches.
+      for (let i = 0; i < result.done.length; i++) {
+        confirmed.push(result.done[i]!)
+      }
       bytes += result.published
       error ??= result.error
     }
