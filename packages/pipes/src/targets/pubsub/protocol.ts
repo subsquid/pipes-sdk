@@ -34,6 +34,8 @@ export const CDC_FIELDS = {
   changeSequenceNumber: '_CHANGE_SEQUENCE_NUMBER',
 } as const
 
+const RESERVED_ROW_FIELDS = [CDC_FIELDS.changeType, CDC_FIELDS.changeSequenceNumber] as const
+
 type BigQueryCdcMetadata = {
   [CDC_FIELDS.id]: string
   [CDC_FIELDS.changeType]: 'UPSERT' | 'DELETE'
@@ -118,12 +120,78 @@ function readPlainRowId(data: Record<string, unknown>): string | undefined {
   return value
 }
 
-function encodeValue(value: unknown, path: string, seen: Set<object>, out: string[]): void {
+// Single-slot cache for homogeneous plain objects (e.g. 16k rows sharing identical key order).
+let cachedRawKeys: string[] | undefined
+let cachedSortedKeys: string[] = []
+let cachedQuotedKeys: string[] = []
+
+function resolveSortedKeys(rawKeys: string[]): { sorted: string[]; quoted: string[] } {
+  const prev = cachedRawKeys
+  if (prev && prev.length === rawKeys.length) {
+    let same = true
+    for (let i = 0; i < rawKeys.length; i++) {
+      if (rawKeys[i] !== prev[i]) {
+        same = false
+        break
+      }
+    }
+    if (same) {
+      return { sorted: cachedSortedKeys, quoted: cachedQuotedKeys }
+    }
+  }
+
+  const sorted = [...rawKeys].sort()
+  const quoted = sorted.map((k) => `${JSON.stringify(k)}:`)
+  cachedRawKeys = rawKeys
+  cachedSortedKeys = sorted
+  cachedQuotedKeys = quoted
+  return { sorted, quoted }
+}
+
+function encodeObject(object: Record<string, unknown>, path: string, seen: Set<object>, omitKey?: string): string {
+  const { sorted, quoted } = resolveSortedKeys(Object.keys(object))
+  let out = '{'
+  let written = 0
+  for (let i = 0; i < sorted.length; i++) {
+    const key = sorted[i]!
+    if (key === omitKey) continue
+    const item = object[key]
+    if (item === undefined) continue
+
+    if (written > 0) out += ','
+    out += quoted[i]!
+    out += encodeValue(item, `${path}.${key}`, seen)
+    written++
+  }
+  return `${out}}`
+}
+
+function encodeArray(items: unknown[], path: string, seen: Set<object>): string {
+  let out = '['
+  for (let i = 0; i < items.length; i++) {
+    if (i > 0) out += ','
+
+    const item = items[i]
+    // JSON.stringify turns these into `null` inside arrays, which is indistinguishable
+    // from a real null — and an ambiguous payload breaks "same operation ⇒ same meaning".
+    if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
+      reject(
+        PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE,
+        `${path}[${i}]`,
+        `${item === undefined ? 'undefined' : typeof item} in an array would silently become null`,
+      )
+    }
+
+    out += encodeValue(item, `${path}[${i}]`, seen)
+  }
+  return `${out}]`
+}
+
+function encodeValue(value: unknown, path: string, seen: Set<object>, omitKey?: string): string {
   switch (typeof value) {
     case 'bigint':
       // Decimal string: no precision loss, no float rounding, and JSON-portable.
-      out.push(`"${value.toString(10)}"`)
-      return
+      return `"${value.toString(10)}"`
 
     case 'number':
       if (!Number.isFinite(value)) {
@@ -141,17 +209,13 @@ function encodeValue(value: unknown, path: string, seen: Set<object>, out: strin
         )
       }
       // `String` gives the shortest round-trip decimal, and turns -0 into "0".
-      out.push(String(value === 0 ? 0 : value))
-      return
+      return String(value === 0 ? 0 : value)
 
     case 'string':
-      // Minimal escaping of `"`, `\` and U+0000–U+001F.
-      out.push(JSON.stringify(value))
-      return
+      return JSON.stringify(value)
 
     case 'boolean':
-      out.push(value ? 'true' : 'false')
-      return
+      return value ? 'true' : 'false'
 
     case 'undefined':
       reject(PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE, path, 'undefined is not a JSON value')
@@ -164,8 +228,7 @@ function encodeValue(value: unknown, path: string, seen: Set<object>, out: strin
   }
 
   if (value === null) {
-    out.push('null')
-    return
+    return 'null'
   }
 
   const object = value as object
@@ -183,44 +246,22 @@ function encodeValue(value: unknown, path: string, seen: Set<object>, out: strin
     }
     // RFC 3339, not unix seconds: BigQuery reads a JSON number in a TIMESTAMP column as
     // microseconds, so the former seconds encoding silently landed timestamps near 1970.
-    out.push(JSON.stringify(object.toISOString()))
-    return
+    return JSON.stringify(object.toISOString())
   }
 
   if (object instanceof ArrayBuffer) {
-    out.push(`"${hex(new Uint8Array(object))}"`)
-    return
+    return `"${hex(new Uint8Array(object))}"`
   }
 
   if (ArrayBuffer.isView(object)) {
     const view = object as ArrayBufferView
-    out.push(`"${hex(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))}"`)
-    return
+    return `"${hex(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))}"`
   }
 
   seen.add(object)
   try {
     if (Array.isArray(object)) {
-      out.push('[')
-      for (let i = 0; i < object.length; i++) {
-        if (i > 0) out.push(',')
-
-        const item = object[i]
-        // JSON.stringify turns these into `null` inside arrays, which is indistinguishable
-        // from a real null — and an ambiguous payload breaks "same operation ⇒ same meaning".
-        if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
-          reject(
-            PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE,
-            `${path}[${i}]`,
-            `${item === undefined ? 'undefined' : typeof item} in an array would silently become null`,
-          )
-        }
-
-        encodeValue(item, `${path}[${i}]`, seen, out)
-      }
-      out.push(']')
-
-      return
+      return encodeArray(object, path, seen)
     }
 
     if (!isPlainObject(object)) {
@@ -231,22 +272,7 @@ function encodeValue(value: unknown, path: string, seen: Set<object>, out: strin
       )
     }
 
-    // Ascending UTF-16 code-unit order — JavaScript's default string comparison, pinned so a
-    // non-JS implementation reproduces the same bytes rather than nearly the same bytes.
-    const keys = Object.keys(object).sort()
-
-    out.push('{')
-    let written = 0
-    for (const key of keys) {
-      const item = (object as Record<string, unknown>)[key]
-      if (item === undefined) continue
-
-      if (written > 0) out.push(',')
-      out.push(JSON.stringify(key), ':')
-      encodeValue(item, `${path}.${key}`, seen, out)
-      written++
-    }
-    out.push('}')
+    return encodeObject(object as Record<string, unknown>, path, seen, omitKey)
   } finally {
     seen.delete(object)
   }
@@ -262,10 +288,7 @@ function encodeValue(value: unknown, path: string, seen: Set<object>, out: strin
  * raises a coded error naming its path.
  */
 export function canonicalJson(value: unknown): string {
-  const out: string[] = []
-  encodeValue(value, '$', new Set(), out)
-
-  return out.join('')
+  return encodeValue(value, '$', new Set())
 }
 
 const encoder = new TextEncoder()
@@ -289,7 +312,7 @@ export function encodeRow(data: unknown): Uint8Array {
   assertPlainRow(data)
   readPlainRowId(data)
 
-  for (const field of [CDC_FIELDS.changeType, CDC_FIELDS.changeSequenceNumber]) {
+  for (const field of RESERVED_ROW_FIELDS) {
     if (Object.hasOwn(data, field)) {
       throw new PubsubTargetError(PUBSUB_ERROR_CODES.INVALID_CDC_ROW, [
         `A PubSub row set reserved field "${field}".`,
@@ -298,10 +321,7 @@ export function encodeRow(data: unknown): Uint8Array {
     }
   }
 
-  const row = { ...data }
-  delete row[CDC_FIELDS.id]
-
-  return toBytes(canonicalJson(row))
+  return toBytes(encodeValue(data, '$', new Set(), CDC_FIELDS.id))
 }
 
 const decoder = new TextDecoder()
@@ -342,9 +362,16 @@ export function buildCdcMessage(operation: CdcOperation): BigQueryCdcMessage {
   }
 }
 
+// The metadata without its two variable values: `""` for the id and `0` for the sequence.
+// UPSERT and DELETE have the same length.
+const BASE_CDC_METADATA_BYTES =
+  canonicalJson(buildCdcMetadata({ op: 'upsert', id: '', seq: 0, payload: new Uint8Array() })).length - 3
+
 /** Exact canonical JSON byte length without decoding and re-encoding the stored row. */
 export function canonicalCdcMessageBytes(operation: CdcOperation): number {
-  const metadataBytes = utf8Length(canonicalJson(buildCdcMetadata(operation)))
+  const seqHexLen = changeSequenceNumber(operation.seq, operation).length
+  const idBytes = utf8Length(JSON.stringify(operation.id))
+  const metadataBytes = BASE_CDC_METADATA_BYTES + seqHexLen + idBytes
   const separatorBytes = operation.payload.byteLength > 2 ? 1 : 0
 
   return operation.payload.byteLength + metadataBytes - 2 + separatorBytes
@@ -403,7 +430,8 @@ export function buildAttributes(
   return attributes
 }
 
-const utf8Length = (value: string) => encoder.encode(value).length
+const utf8Length = (value: string) =>
+  typeof Buffer === 'function' ? Buffer.byteLength(value, 'utf8') : encoder.encode(value).length
 
 /** The `_uid` value for an operation: a canonical tuple that cannot collide at field boundaries. */
 export function uidValue(
