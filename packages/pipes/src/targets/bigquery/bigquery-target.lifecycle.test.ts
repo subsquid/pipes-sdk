@@ -1,4 +1,4 @@
-import type { BigQuery } from '@google-cloud/bigquery'
+import type { BigQuery, TableField } from '@google-cloud/bigquery'
 import { managedwriter } from '@google-cloud/bigquery-storage'
 import * as protobuf from 'protobufjs'
 import { type Mock, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -47,6 +47,7 @@ const fakeProtoWriterFactory: ProtoWriterFactory = () => ({
 // -----------------------------------------------------------------------------
 
 type StreamConnectionStub = {
+  streamId: string
   finalize: ReturnType<typeof vi.fn>
   close: ReturnType<typeof vi.fn>
   on: ReturnType<typeof vi.fn>
@@ -70,6 +71,7 @@ function makeWriter() {
     createStreamConnection: vi.fn(async ({ streamId }: { streamId: string }) => {
       calls.createStreamConnection.push(streamId)
       const conn: StreamConnectionStub = {
+        streamId,
         finalize: vi.fn(async () => {
           calls.finalize.push(streamId)
           return {}
@@ -1854,5 +1856,307 @@ describe('BigQueryWriter — append reporting', () => {
         attempts: 3,
       }),
     )
+  })
+})
+
+describe('BigQueryWriter — optional rowEncoderFactory', () => {
+  it('uses a custom RowEncoder, caches it once per table across batches, and passes exact bytes to AppendRows', async () => {
+    const sent: Uint8Array[][] = []
+    const descriptorsReceived: unknown[] = []
+    const encodeRows = vi.fn((rows: Record<string, unknown>[]) =>
+      rows.map((r) => new Uint8Array([0xaa, Number(r['block_number'])])),
+    )
+    const rowEncoderFactory = vi.fn(({ table, protoDescriptor }) => {
+      if (table !== 'events') return undefined
+
+      return { encodeRows, protoDescriptor }
+    })
+
+    const store = new BigQueryWriter(makeBigQuery().bq, makeWriter().writer, {
+      projectId: 'p',
+      dataset: 'd',
+      trackedTables: TABLES,
+      syncTable: { dataset: 'd', table: 'sync' },
+      rowEncoderFactory,
+      protoWriterFactory: ({ protoDescriptor }) => {
+        descriptorsReceived.push(protoDescriptor)
+
+        return {
+          appendRows: ({ serializedRows }) => {
+            sent.push(serializedRows)
+
+            return { getResult: async () => ({}) }
+          },
+          close: () => {},
+        }
+      },
+    })
+
+    // Batch 1: getBufferStats encodes lazily, commitBatch reuses cached buffers.
+    store.insert('events', [{ block_number: 1, tx_hash: '0xa' }])
+    const stats1 = store.getBufferStats()
+    expect(stats1['events']).toEqual({ rows: 1, bytes: 2 })
+    await store.commitBatch()
+
+    // Batch 2: factory is NOT called again for 'events'; custom encoder is reused.
+    store.insert('events', [{ block_number: 2, tx_hash: '0xb' }])
+    await store.commitBatch()
+
+    expect(rowEncoderFactory).toHaveBeenCalledTimes(1)
+    expect(encodeRows).toHaveBeenCalledTimes(2)
+    expect(sent).toEqual([[new Uint8Array([0xaa, 1])], [new Uint8Array([0xaa, 2])]])
+    expect(descriptorsReceived).toHaveLength(1)
+  })
+
+  it('falls back to default JSONEncoder when rowEncoderFactory returns undefined and caches the fallback', async () => {
+    const sent: { streamId: string; rows: Uint8Array[] }[] = []
+    const rowEncoderFactory = vi.fn(({ table }: { table: string }) => {
+      if (table === 'events') {
+        return { encodeRows: (rows: Record<string, unknown>[]) => rows.map(() => new Uint8Array([0xde, 0xad])) }
+      }
+
+      return undefined
+    })
+
+    const store = new BigQueryWriter(makeBigQuery().bq, makeWriter().writer, {
+      projectId: 'p',
+      dataset: 'd',
+      trackedTables: TABLES,
+      syncTable: { dataset: 'd', table: 'sync' },
+      rowEncoderFactory,
+      protoWriterFactory: ({ connection }) => ({
+        appendRows: ({ serializedRows }) => {
+          sent.push({ streamId: (connection as unknown as { streamId: string }).streamId, rows: serializedRows })
+
+          return { getResult: async () => ({}) }
+        },
+        close: () => {},
+      }),
+    })
+
+    store.insert('events', [{ block_number: 1 }])
+    store.insert('transfers', [{ block_number: 1 }])
+    await store.commitBatch()
+
+    // Second batch on 'transfers': factory must not be re-invoked for the cached undefined fallback.
+    store.insert('transfers', [{ block_number: 2 }])
+    await store.commitBatch()
+
+    expect(rowEncoderFactory.mock.calls.map(([o]) => o.table)).toEqual(['events', 'transfers'])
+    const eventsAppend = sent.find((s) => s.streamId.includes('/events/'))
+    const transferAppends = sent.filter((s) => s.streamId.includes('/transfers/'))
+    expect(eventsAppend?.rows).toEqual([new Uint8Array([0xde, 0xad])])
+    expect(transferAppends).toHaveLength(2)
+    // Default JSONEncoder produced valid non-empty protobuf bytes for transfers.
+    expect(transferAppends[0].rows[0].byteLength).toBeGreaterThan(0)
+  })
+
+  it('forwards a custom protoDescriptor returned by RowEncoder to protoWriterFactory', async () => {
+    const customDescriptor = { name: 'custom_root', field: [] } as any
+    const descriptorsReceived: unknown[] = []
+
+    const store = new BigQueryWriter(makeBigQuery().bq, makeWriter().writer, {
+      projectId: 'p',
+      dataset: 'd',
+      trackedTables: TABLES,
+      syncTable: { dataset: 'd', table: 'sync' },
+      rowEncoderFactory: () => ({
+        encodeRows: (rows) => rows.map(() => new Uint8Array([0x01])),
+        protoDescriptor: customDescriptor,
+      }),
+      protoWriterFactory: ({ protoDescriptor }) => {
+        descriptorsReceived.push(protoDescriptor)
+
+        return {
+          appendRows: () => ({ getResult: async () => ({}) }),
+          close: () => {},
+        }
+      },
+    })
+
+    store.insert('events', [{ block_number: 1 }])
+    await store.commitBatch()
+
+    expect(descriptorsReceived).toEqual([customDescriptor])
+  })
+
+  it('refuses a sync schema that differs from the schema the stream was opened with', async () => {
+    const appended: Uint8Array[][] = []
+    const schema: TableField[] = [
+      { name: 'id', type: 'STRING' },
+      { name: 'op', type: 'STRING' },
+    ]
+    const store = new BigQueryWriter(makeBigQuery().bq, makeWriter().writer, {
+      projectId: 'p',
+      dataset: 'd',
+      trackedTables: TABLES,
+      syncTable: { dataset: 'd', table: 'sync' },
+      // Field numbers follow the schema order, so a new order swaps the wire tags.
+      rowEncoderFactory: ({ schema }) => ({
+        encodeRows: (rows) =>
+          rows.map((row) => Buffer.from(schema.map((f, i) => `${i + 1}=${row[String(f.name)]}`).join())),
+      }),
+      protoWriterFactory: () => ({
+        appendRows: ({ serializedRows }) => {
+          appended.push(serializedRows)
+
+          return { getResult: async () => ({}) }
+        },
+        close: () => {},
+      }),
+    })
+    const row = { id: 'stream', op: 'commit' }
+
+    await store.commitSyncRow(schema, row)
+    await store.commitSyncRow(structuredClone(schema), row)
+    const reorderedCopy = store.commitSyncRow([...schema].reverse(), row)
+    await expect(reorderedCopy).rejects.toMatchObject({ code: BIGQUERY_ERROR_CODES.WRITE_SCHEMA_CHANGED })
+
+    schema.reverse()
+    const reorderedInPlace = store.commitSyncRow(schema, row)
+    await expect(reorderedInPlace).rejects.toMatchObject({ code: BIGQUERY_ERROR_CODES.WRITE_SCHEMA_CHANGED })
+
+    const expectedBytes = Buffer.from('1=stream,2=commit')
+    expect(appended).toEqual([[expectedBytes], [expectedBytes]])
+  })
+
+  it('keeps the table schema when a factory changes the schema it receives', async () => {
+    const schema: TableField[] = [
+      { name: 'id', type: 'STRING' },
+      { name: 'op', type: 'STRING' },
+    ]
+    const original = structuredClone(schema)
+    const store = new BigQueryWriter(makeBigQuery().bq, makeWriter().writer, {
+      projectId: 'p',
+      dataset: 'd',
+      trackedTables: TABLES,
+      syncTable: { dataset: 'd', table: 'sync' },
+      rowEncoderFactory: ({ schema }) => {
+        schema.reverse()
+
+        return undefined
+      },
+      protoWriterFactory: fakeProtoWriterFactory,
+    })
+    const row = { id: 'stream', op: 'commit' }
+
+    await store.commitSyncRow(schema, row)
+    await store.commitSyncRow(original, row)
+
+    expect(schema).toEqual(original)
+  })
+})
+
+describe('bigqueryTarget — settings.rowEncoderFactory', () => {
+  it('passes settings.rowEncoderFactory through to BigQueryWriter while keeping default JSONEncoder for sync', async () => {
+    const { writer } = makeWriter()
+    const { bq } = makeBigQuery()
+    const customPayload = new Uint8Array([0xca, 0xfe, 0xba, 0xbe])
+    const dataAppends: Uint8Array[][] = []
+    const syncRows: Record<string, unknown>[] = []
+
+    const rowEncoderFactory = vi.fn(({ table }: { table: string }) => {
+      if (table === 'events') {
+        return { encodeRows: (rows: Record<string, unknown>[]) => rows.map(() => customPayload) }
+      }
+
+      return undefined
+    })
+
+    const target = bigqueryTarget({
+      client: { bigquery: bq, writer },
+      dataset: 'd',
+      tables: TABLES,
+      settings: {
+        rowEncoderFactory,
+        protoWriterFactory: ({ protoDescriptor }) => ({
+          appendRows: ({ serializedRows }) => {
+            if (serializedRows.length === 1 && Buffer.compare(serializedRows[0], customPayload) === 0) {
+              dataAppends.push(serializedRows)
+            } else {
+              syncRows.push(...decodeProtoRows(serializedRows, protoDescriptor))
+            }
+
+            return { getResult: async () => ({}) }
+          },
+          close: () => {},
+        }),
+      },
+      onData: ({ store, data }) => {
+        store.insert('events', [{ block_number: data as number, tx_hash: '0x1' }])
+      },
+    })
+
+    await writeAll(target, async function* () {
+      yield { data: 10, ctx: makeBatchContext(cursor(10), [], 1) }
+      yield { data: 20, ctx: makeBatchContext(cursor(20), [], 1) }
+    })
+
+    // Factory called once for 'sync' (returned undefined → default JSONEncoder) and once for 'events'.
+    expect(rowEncoderFactory.mock.calls.map(([o]) => o.table).sort()).toEqual(['events', 'sync'])
+    expect(dataAppends).toEqual([[customPayload], [customPayload]])
+    expect(syncRows.map((r) => [r['op'], Boolean(r['committed'])])).toEqual([
+      ['commit', false],
+      ['commit', true],
+      ['commit', false],
+      ['commit', true],
+    ])
+  })
+
+  it.each([
+    { name: 'too few rows', table: 'events', resize: (rows: Uint8Array[]) => rows.slice(1), returned: 1, given: 2 },
+    {
+      name: 'too many rows',
+      table: 'events',
+      resize: (rows: Uint8Array[]) => [...rows, rows[0]],
+      returned: 3,
+      given: 2,
+    },
+    { name: 'no rows for sync', table: 'sync', resize: () => [], returned: 0, given: 1 },
+  ])('stops before the post-commit when an encoder returns $name', async ({ table, resize, returned, given }) => {
+    const { writer } = makeWriter()
+    const { bq } = makeBigQuery()
+    const appends: { table: string; committed?: boolean }[] = []
+
+    const target = bigqueryTarget({
+      client: { bigquery: bq, writer },
+      dataset: 'd',
+      tables: TABLES,
+      settings: {
+        rowEncoderFactory: (opts) => {
+          if (opts.table !== table) return undefined
+
+          return { encodeRows: (rows) => resize(rows.map(() => new Uint8Array([0x01]))) }
+        },
+        protoWriterFactory: ({ connection, protoDescriptor }) => ({
+          appendRows: ({ serializedRows }) => {
+            const { streamId } = connection as unknown as StreamConnectionStub
+            if (streamId.includes('/sync/')) {
+              const [row] = decodeProtoRows(serializedRows, protoDescriptor)
+              appends.push({ table: 'sync', committed: Boolean(row['committed']) })
+            } else {
+              appends.push({ table: 'events' })
+            }
+
+            return { getResult: async () => ({}) }
+          },
+          close: () => {},
+        }),
+      },
+      onData: ({ store }) => {
+        store.insert('events', [{ block_number: 1 }, { block_number: 2 }])
+      },
+    })
+
+    const write = writeAll(target, async function* () {
+      yield { data: 2, ctx: makeBatchContext(cursor(2), [], 1) }
+    })
+
+    await expect(write).rejects.toMatchObject({
+      code: BIGQUERY_ERROR_CODES.ENCODED_ROW_COUNT,
+      message: expect.stringContaining(`'${table}' returned ${returned} encoded row(s) for ${given} input row(s)`),
+    })
+    const preCommitOnly = [{ table: 'sync', committed: false }]
+    expect(appends).toEqual(table === 'sync' ? [] : preCommitOnly)
   })
 })

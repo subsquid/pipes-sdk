@@ -35,6 +35,13 @@ export type BigQuerySettings = {
    * to avoid the fragile vi.mock-on-Storage-Write-API path under v8 coverage.
    */
   protoWriterFactory?: import('./bigquery-store.js').ProtoWriterFactory
+  /**
+   * Optional custom protobuf row encoder factory passed through to `BigQueryWriter`.
+   * When omitted (default), rows are encoded with `@google-cloud/bigquery-storage`'s
+   * `JSONEncoder`. Return `undefined` from the factory to keep the default encoder for
+   * specific tables (such as the internal `sync` table).
+   */
+  rowEncoderFactory?: import('./bigquery-store.js').RowEncoderFactory
 }
 
 export type BigQueryClients = {
@@ -117,6 +124,7 @@ export function bigqueryTarget<T>(options: {
     trackedTables: tables,
     syncTable: { dataset, table: stateTableName },
     protoWriterFactory: settings.protoWriterFactory,
+    rowEncoderFactory: settings.rowEncoderFactory,
   })
 
   const trackedLocations: TrackedTableLocation[] = tables.map((t) => ({
