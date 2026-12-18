@@ -286,3 +286,39 @@ describe('validateUserAttributes', () => {
     )
   })
 })
+
+describe('canonicalJson key cache, cycle cleanup, and arithmetic byte sizing', () => {
+  it('encodes homogeneous and heterogeneous key shapes deterministically without mutating input rows', () => {
+    const rowA = { z: 1, _id: 'drop-me', a: 'hello' }
+    const rowB = { z: 2, _id: 'drop-me-2', a: 'world' }
+    const rowC = { b: true, a: null }
+
+    const dec = new TextDecoder()
+    expect(dec.decode(encodeRow(rowA))).toBe('{"a":"hello","z":1}')
+    expect(dec.decode(encodeRow(rowB))).toBe('{"a":"world","z":2}')
+    expect(dec.decode(encodeRow(rowC))).toBe('{"a":null,"b":true}')
+    expect(rowA._id).toBe('drop-me')
+  })
+
+  it('clears cycle detection state after throwing CODEC_CYCLE so later calls succeed', () => {
+    const cyclic: Record<string, unknown> = { a: 1 }
+    cyclic['self'] = cyclic
+
+    expect(codeOf(() => canonicalJson(cyclic))).toBe(PUBSUB_ERROR_CODES.CODEC_CYCLE)
+    expect(canonicalJson({ ok: true })).toBe('{"ok":true}')
+  })
+
+  it('computes exact canonicalCdcMessageBytes across empty rows, escaped Unicode ids, and max seq', () => {
+    const cases = [
+      { row: {}, op: 'upsert' as const, id: 'simple', seq: 0 },
+      { row: { slot: 1, x: 'y' }, op: 'delete' as const, id: 'id:"quote\\slash\né🚀', seq: Number.MAX_SAFE_INTEGER },
+      { row: { A: 1, _x: 2 }, op: 'upsert' as const, id: 'mixed', seq: 42 },
+    ]
+    for (const c of cases) {
+      const payload = encodeRow(c.row)
+      const op = { op: c.op, id: c.id, seq: c.seq, payload }
+      const expectedBytes = Buffer.byteLength(canonicalJson(buildCdcMessage(op)), 'utf8')
+      expect(canonicalCdcMessageBytes(op)).toBe(expectedBytes)
+    }
+  })
+})

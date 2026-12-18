@@ -210,6 +210,13 @@ export type PubsubTargetOptions<T> = {
 }
 
 const CAP_BYTES_PER_SECOND = 1024 * 1024
+/**
+ * Any validated PubSub message has <= 100 attributes (<= 256 B key + <= 1024 B value each),
+ * <= 1024 B ordering key, and <= 300 B topic resource name (< 131 KiB non-payload overhead).
+ * When payload bytes are at or below 9 MiB, the complete single-message PublishRequest is
+ * guaranteed strictly under PubSub's 10 MiB hard limit without building preview attributes.
+ */
+const SAFE_UNCHECKED_PAYLOAD_BYTES = 9 * 1024 * 1024
 const META_GO_LIVE = 'go_live_block'
 const STATS_EVERY_BATCHES = 25
 
@@ -440,6 +447,8 @@ class WriteContext {
   #skippedLogged = false
   #lagWarned = false
   #deferredDrains: DrainSample[] = []
+  /** Routes whose constant empty-ordering-key wire limits have already been verified. */
+  #checkedUnorderedRoutes = new Set<string>()
   /** Highest block sequenced so far, for the forward block-order check. Reset by a fork. */
   #lastBlock = -1
   /**
@@ -742,8 +751,10 @@ class WriteContext {
 
         // Only on event routes: a materialized id may legitimately be revised several times in
         // one batch (a window preview followed by its close).
-        const identity = JSON.stringify([operation.orderingKey, operation.id])
         if (resolved.mode === 'event') {
+          const identity = this.#options.messageOrdering
+            ? JSON.stringify([operation.orderingKey, operation.id])
+            : operation.id
           if (seenIds.has(identity)) {
             throw new PubsubTargetError(PUBSUB_ERROR_CODES.DUPLICATE_DRAFT_ID, [
               `Route "${resolved.stream}" produced two operations with id "${operation.id}" in one batch.`,
@@ -841,13 +852,18 @@ class WriteContext {
     // Every limit the service enforces is checked HERE, before the operation becomes durable.
     // A message PubSub will reject is not a lost message but a stuck one: it sits at the head
     // of its partition's outbox and fails identically on every restart.
-    assertWireLimits(
-      {
-        orderingKey,
-        uidNamespace: uidAttribute ? namespace : undefined,
-      },
-      { topic: resolved.topic, route: resolved.stream },
-    )
+    if (orderingKey !== '' || !this.#checkedUnorderedRoutes.has(resolved.stream)) {
+      assertWireLimits(
+        {
+          orderingKey,
+          uidNamespace: uidAttribute ? namespace : undefined,
+        },
+        { topic: resolved.topic, route: resolved.stream },
+      )
+      if (orderingKey === '') {
+        this.#checkedUnorderedRoutes.add(resolved.stream)
+      }
+    }
 
     const payload = encodeRow(draft.data)
 
@@ -981,7 +997,9 @@ class WriteContext {
     const attributes = buildAttributes(row, this.#attributeOptions())
     const wire = { rowId: row.rowId, topic: row.topic, orderingKey: row.orderingKey, attributes, payload }
 
-    assertPublishRequestSize({ ...wire, payloadBytes: payload.byteLength }, { route: row.route })
+    if (payload.byteLength > SAFE_UNCHECKED_PAYLOAD_BYTES) {
+      assertPublishRequestSize({ ...wire, payloadBytes: payload.byteLength }, { route: row.route })
+    }
 
     return wire
   }
@@ -1002,12 +1020,17 @@ class WriteContext {
 
   #assertOperationSize(operation: PendingOperation, encode: CdcEncoder | undefined, route: string): void {
     const preview = { ...operation, rowId: 0, seq: MAX_SEQUENCE_VALUE }
-    // Both `_finalized` and `_uid` grow with the numbers they carry, so the bound is taken at
-    // their widest decimal form — the check has to hold for every later head too.
-    const attributes = buildAttributes(preview, this.#attributeOptions(MAX_SEQUENCE_VALUE))
     // A custom encoder can change the document arbitrarily, so it must run before commit.
     // The canonical path can derive the exact size from the already encoded row instead.
     const payloadBytes = encode ? encodeCdcMessage(preview, encode).byteLength : canonicalCdcMessageBytes(preview)
+
+    // `validateUserAttributes` and `assertWireLimits` already bounded all non-payload fields
+    // to < 131 KiB, so payloads <= 9 MiB cannot exceed PubSub's 10 MiB single-message limit.
+    if (payloadBytes <= SAFE_UNCHECKED_PAYLOAD_BYTES) return
+
+    // Both `_finalized` and `_uid` grow with the numbers they carry, so the bound is taken at
+    // their widest decimal form — the check has to hold for every later head too.
+    const attributes = buildAttributes(preview, this.#attributeOptions(MAX_SEQUENCE_VALUE))
 
     assertPublishRequestSize(
       { topic: preview.topic, orderingKey: preview.orderingKey, attributes, payloadBytes },
