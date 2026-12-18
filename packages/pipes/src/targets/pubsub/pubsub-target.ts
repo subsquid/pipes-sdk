@@ -501,9 +501,7 @@ class WriteContext {
         }),
       )
 
-      for (const operation of operations) {
-        this.#metrics.ops.inc({ id: ctx.id, topic: operation.topic, operation: operation.op }, 1)
-      }
+      this.#recordOpsMetric(ctx.id, operations)
 
       let publishAckAt: number | undefined
       try {
@@ -523,6 +521,42 @@ class WriteContext {
       }
     } finally {
       span.end()
+    }
+  }
+
+  /** Batch `metrics.ops.inc` per `(topic, op)` instead of invoking prom-client once per row. */
+  #recordOpsMetric(id: string, operations: PendingOperation[]): void {
+    const metrics = this.#metrics
+    if (!metrics || operations.length === 0) return
+
+    const first = operations[0]!
+    let homogeneous = true
+    for (let i = 1; i < operations.length; i++) {
+      const op = operations[i]!
+      if (op.topic !== first.topic || op.op !== first.op) {
+        homogeneous = false
+        break
+      }
+    }
+
+    if (homogeneous) {
+      metrics.ops.inc({ id, topic: first.topic, operation: first.op }, operations.length)
+      return
+    }
+
+    const counts = new Map<string, { topic: string; op: PubsubOp; count: number }>()
+    for (const operation of operations) {
+      const key = `${operation.topic}\0${operation.op}`
+      const entry = counts.get(key)
+      if (entry) {
+        entry.count++
+      } else {
+        counts.set(key, { topic: operation.topic, op: operation.op, count: 1 })
+      }
+    }
+
+    for (const { topic, op, count } of counts.values()) {
+      metrics.ops.inc({ id, topic, operation: op }, count)
     }
   }
 

@@ -1278,4 +1278,60 @@ describe('SqlitePubsubState', () => {
       expect((await state.getCursor())?.latest).toEqual(block(101))
     })
   })
+
+  describe('hot outbox handoff', () => {
+    withStateFile(
+      'returns just-committed rows without re-reading SQLite, then invalidates on confirm and stacked commits',
+      async ({ openState }) => {
+        const { state } = await openState()
+        const sharedAttrs = { table: 'instructions', chain: 'solana' }
+
+        await commit(state, {
+          operations: [
+            operation({ id: 'a', attributes: sharedAttrs, payload: encoder.encode('{"slot":1}') }),
+            operation({ id: 'b', attributes: sharedAttrs, payload: encoder.encode('{"slot":2}') }),
+          ],
+          ledger: [block(100)],
+          cursor: block(100),
+          finalized: block(100),
+        })
+
+        const first = await state.pending()
+        expect(first.map((r) => ({ rowId: r.rowId, id: r.id, seq: r.seq }))).toEqual([
+          { rowId: 1, id: 'a', seq: 1 },
+          { rowId: 2, id: 'b', seq: 2 },
+        ])
+        expect(first[0].attributes).toEqual({ chain: 'solana', table: 'instructions' })
+
+        // Mutating the returned array must not corrupt the cached handoff.
+        first.pop()
+        expect((await state.pending()).map((r) => r.id)).toEqual(['a', 'b'])
+
+        // Stacked commit while outbox is non-empty invalidates hot cache and reads all rows in order.
+        await commit(state, {
+          operations: [operation({ id: 'c', payload: encoder.encode('{"slot":3}') })],
+          ledger: [block(101)],
+          cursor: block(101),
+          finalized: block(101),
+        })
+        expect((await state.pending()).map((r) => r.id)).toEqual(['a', 'b', 'c'])
+
+        // Confirming a prefix refreshes disk state and invalidates cache.
+        await state.confirm([1, 2])
+        expect((await state.pending()).map((r) => r.id)).toEqual(['c'])
+
+        // Clearing the outbox re-enables the hot handoff for the next batch.
+        await state.confirm([3])
+        await commit(state, {
+          operations: [operation({ id: 'd', payload: encoder.encode('{"slot":4}') })],
+          ledger: [block(102)],
+          cursor: block(102),
+          finalized: block(102),
+        })
+        expect((await state.pending()).map((r) => ({ rowId: r.rowId, id: r.id, seq: r.seq }))).toEqual([
+          { rowId: 4, id: 'd', seq: 4 },
+        ])
+      },
+    )
+  })
 })

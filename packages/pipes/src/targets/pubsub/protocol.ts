@@ -350,7 +350,60 @@ export function canonicalCdcMessageBytes(operation: CdcOperation): number {
   return operation.payload.byteLength + metadataBytes - 2 + separatorBytes
 }
 
+const OPEN_BRACE = 0x7b // '{'
+const CLOSE_BRACE = 0x7d // '}'
+const DOUBLE_QUOTE = 0x22 // '"'
+const UNDERSCORE = 0x5f // '_'
+
+/**
+ * Fast path for the default canonical CDC wire encoding when `operation.payload` is already
+ * canonical JSON and every top-level key sorts strictly after the `_`-prefixed CDC fields.
+ *
+ * In UTF-16 code-unit order, `_` is 95 (0x5F). In canonical UTF-8 JSON, the first byte of the
+ * first key (`payload[2]`) is `> 0x5F` iff that key's first UTF-16 code unit is strictly `> 95`:
+ * - ASCII `0x60..0x7F` (`\``, `a..z`, ...) have code units `96..127 > 95`.
+ * - Multi-byte UTF-8 leading bytes (`>= 0xC2`) decode to code points `>= U+0080`, whose leading
+ *   UTF-16 code unit is `>= 0x80` (or a high surrogate `0xD800..0xDBFF`), all `> 95`.
+ * - Backslash escapes (`0x5C`), empty key `""` (`0x22`), digits, uppercase `A..Z`, `$`, and `_`
+ *   all have first byte `<= 0x5F` and fall back to full decode + re-encode.
+ *
+ * Because keys in `operation.payload` are already sorted ascending, the first key sorting after
+ * `_` guarantees every key sorts after `_CHANGE_SEQUENCE_NUMBER`, `_CHANGE_TYPE`, and `_id`.
+ */
+function spliceCanonicalCdcMessage(operation: CdcOperation): Uint8Array | undefined {
+  const payload = operation.payload
+  const len = payload.byteLength
+  if (len < 2 || payload[0] !== OPEN_BRACE) return undefined
+
+  const seqHex = changeSequenceNumber(operation.seq, operation)
+  const changeType = operation.op === 'upsert' ? 'UPSERT' : 'DELETE'
+  const idJson = JSON.stringify(operation.id)
+
+  if (len === 2 && payload[1] === CLOSE_BRACE) {
+    return toBytes(
+      `{"${CDC_FIELDS.changeSequenceNumber}":"${seqHex}","${CDC_FIELDS.changeType}":"${changeType}","${CDC_FIELDS.id}":${idJson}}`,
+    )
+  }
+
+  if (len > 2 && payload[1] === DOUBLE_QUOTE && payload[2]! > UNDERSCORE) {
+    const prefix = toBytes(
+      `{"${CDC_FIELDS.changeSequenceNumber}":"${seqHex}","${CDC_FIELDS.changeType}":"${changeType}","${CDC_FIELDS.id}":${idJson},`,
+    )
+    const out = new Uint8Array(prefix.byteLength + len - 1)
+    out.set(prefix, 0)
+    out.set(payload.subarray(1), prefix.byteLength)
+    return out
+  }
+
+  return undefined
+}
+
 export function encodeCdcMessage(operation: CdcOperation, encode?: CdcEncoder): Uint8Array {
+  if (!encode) {
+    const spliced = spliceCanonicalCdcMessage(operation)
+    if (spliced) return spliced
+  }
+
   const message = buildCdcMessage(operation)
 
   return toBytes(encode ? encode(message) : canonicalJson(message))
