@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util'
+
 import type { BigQuery, Job, TableField } from '@google-cloud/bigquery'
 import { adapt, managedwriter } from '@google-cloud/bigquery-storage'
 // JSONEncoder is the SDK's row-to-proto-bytes encoder, used internally by JSONWriter. The
@@ -66,6 +68,12 @@ export type BigQueryStoreOptions = {
    * callers leave it undefined and get the real `managedwriter.Writer`.
    */
   protoWriterFactory?: ProtoWriterFactory
+  /**
+   * Optional custom protobuf row encoder factory. When omitted (default), rows are encoded with
+   * `@google-cloud/bigquery-storage`'s `JSONEncoder`. Invoked once per table and
+   * cached; return `undefined` to fall back to the default `JSONEncoder` for a table (e.g. `sync`).
+   */
+  rowEncoderFactory?: RowEncoderFactory
 }
 
 /**
@@ -97,11 +105,45 @@ const defaultProtoWriterFactory: ProtoWriterFactory = ({ connection, protoDescri
 
 type Row = { [key: string]: unknown }
 
+/**
+ * Row-to-protobuf encoder for BigQuery Storage Write API `AppendRows`.
+ *
+ * `encodeRows` returns one proto2 wire-encoded `Uint8Array` per input row matching
+ * `protoDescriptor` (or the SDK-generated descriptor passed to `RowEncoderFactory`).
+ * A different number of results stops the write with `E2215`.
+ */
+export type RowEncoder = {
+  encodeRows(rows: Row[]): Uint8Array[]
+  /**
+   * Optional proto2 descriptor matching `encodeRows`'s wire format. When omitted, the
+   * writer uses the descriptor generated from the table's BigQuery schema.
+   */
+  protoDescriptor?: ReturnType<typeof adapt.convertStorageSchemaToProto2Descriptor>
+}
+
+/**
+ * Factory that builds a `RowEncoder` for a table's BigQuery schema and proto2 descriptor.
+ * Invoked once per table and cached for the lifetime of `BigQueryWriter`.
+ * Return `undefined` to keep the default `JSONEncoder` for that table (e.g. `sync`).
+ */
+export type RowEncoderFactory = (opts: {
+  table: string
+  schema: TableField[]
+  protoDescriptor: ReturnType<typeof adapt.convertStorageSchemaToProto2Descriptor>
+}) => RowEncoder | undefined
+
 /** Per-table commit summary returned from `commitBatch` for log/observability use. */
 export type CommitTableStats = {
   rows: number
   /** Exact proto-encoded byte size sent to AppendRows (sum across all chunks). */
   bytes: number
+}
+
+/** The encoder of a table and the descriptor its bytes match. The stream of the table must use the same descriptor. */
+type TableCodec = {
+  schema: TableField[]
+  encoder: RowEncoder
+  protoDescriptor: ReturnType<typeof buildProtoDescriptor>
 }
 
 /** Per-table long-lived Committed stream state, cached across batches. */
@@ -183,6 +225,8 @@ export class BigQueryWriter {
   readonly #dataset: string
   readonly #syncTable: string
   readonly #protoWriterFactory: ProtoWriterFactory
+  readonly #rowEncoderFactory?: RowEncoderFactory
+  readonly #codecs: Map<string, TableCodec> = new Map()
   readonly #buffer: Map<string, Row[]> = new Map()
   // Lazily populated proto-encoded buffers, keyed by table name. `getBufferStats` fills this
   // on the first read, so the byte total is accurate; `commitBatch` reuses the cache so we don't
@@ -214,6 +258,7 @@ export class BigQueryWriter {
       options.trackedTables.map((t) => [t.table, normalizePartitionColumn(t.schema, t.blockNumberColumn)]),
     )
     this.#protoWriterFactory = options.protoWriterFactory ?? defaultProtoWriterFactory
+    this.#rowEncoderFactory = options.rowEncoderFactory
   }
 
   /** Attaches the pipe's logger, so retries and stalled appends are reported. */
@@ -276,6 +321,55 @@ export class BigQueryWriter {
     return stats
   }
 
+  #codecFor(table: string, schema: TableField[]): TableCodec {
+    // The caller can change its array in place, so never keep or compare the array itself.
+    const snapshot = structuredClone(schema)
+
+    const cached = this.#codecs.get(table)
+    if (cached) {
+      if (!isDeepStrictEqual(cached.schema, snapshot)) {
+        throw new BigQueryTargetError(
+          BIGQUERY_ERROR_CODES.WRITE_SCHEMA_CHANGED,
+          `The schema for table '${table}' is different from the schema of its first write. ` +
+            `A BigQueryWriter keeps one schema per table. Create a new BigQueryWriter to write with a new schema.`,
+        )
+      }
+
+      return cached
+    }
+
+    const defaultDescriptor = buildProtoDescriptor(snapshot)
+    const custom = this.#rowEncoderFactory?.({
+      table,
+      schema: structuredClone(snapshot),
+      protoDescriptor: defaultDescriptor,
+    })
+    const codec: TableCodec = {
+      schema: snapshot,
+      encoder: custom ?? (new JSONEncoder({ protoDescriptor: defaultDescriptor }) as RowEncoder),
+      protoDescriptor: custom?.protoDescriptor ?? defaultDescriptor,
+    }
+    this.#codecs.set(table, codec)
+
+    return codec
+  }
+
+  #encode(table: string, schema: TableField[], rows: Row[]): Uint8Array[] {
+    const rowCount = rows.length
+    const encoded = this.#codecFor(table, schema).encoder.encodeRows(rows)
+
+    // A short result would save the cursor past rows that were never sent.
+    if (encoded.length !== rowCount) {
+      throw new BigQueryTargetError(
+        BIGQUERY_ERROR_CODES.ENCODED_ROW_COUNT,
+        `The row encoder for table '${table}' returned ${encoded.length} encoded row(s) for ${rowCount} input row(s). ` +
+          `encodeRows must return exactly one Uint8Array per input row.`,
+      )
+    }
+
+    return encoded
+  }
+
   /** Encode rows to proto bytes (cached per table) — used by both `getBufferStats` and `commitBatch`. */
   #encodeIfNeeded(table: string, rows: Row[]): Uint8Array[] {
     const cached = this.#encodedBuffer.get(table)
@@ -287,9 +381,8 @@ export class BigQueryWriter {
         `Internal: no schema registered for tracked table '${table}'`,
       )
     }
-    const protoDescriptor = buildProtoDescriptor(schema)
-    const encoder = new JSONEncoder({ protoDescriptor })
-    const encoded = encoder.encodeRows(rows as Parameters<typeof encoder.encodeRows>[0])
+
+    const encoded = this.#encode(table, schema, rows)
     this.#encodedBuffer.set(table, encoded)
 
     return encoded
@@ -326,11 +419,8 @@ export class BigQueryWriter {
             `Internal: no schema registered for tracked table '${table}'`,
           )
         }
-        // Pass cached encoded buffers if `getBufferStats` already populated them; otherwise
-        // `#commitTable` encodes inline. `#encodeIfNeeded` returns the cached entry directly,
-        // no re-encoding cost on the commit path.
         const encoded = this.#encodeIfNeeded(table, rows)
-        const stats = await this.#commitTable(this.#tablePath(table), schema, rows, {}, encoded)
+        const stats = await this.#commitTable(table, schema, encoded)
 
         return [table, stats] as const
       }),
@@ -347,7 +437,8 @@ export class BigQueryWriter {
    * cleanup interval.
    */
   async commitSyncRow(schema: TableField[], row: Row): Promise<void> {
-    await this.#commitTable(this.#tablePath(this.#syncTable), schema, [row])
+    const encoded = this.#encode(this.#syncTable, schema, [row])
+    await this.#commitTable(this.#syncTable, schema, encoded)
   }
 
   /**
@@ -364,22 +455,17 @@ export class BigQueryWriter {
    * (ABORTED, UNAVAILABLE, RESOURCE_EXHAUSTED) succeed within the retry budget.
    */
   async #commitTable(
-    tableFqnPath: string,
+    table: string,
     schema: TableField[],
-    rows: Row[],
+    encodedRows: Uint8Array[],
     writerOptions: { missingValueInterpretations?: MissingValueInterpretations } = {},
-    preEncoded?: Uint8Array[],
   ): Promise<CommitTableStats> {
-    if (rows.length === 0) return { rows: 0, bytes: 0 }
+    if (encodedRows.length === 0) return { rows: 0, bytes: 0 }
 
-    const encodedRows =
-      preEncoded ??
-      new JSONEncoder({ protoDescriptor: buildProtoDescriptor(schema) }).encodeRows(
-        rows as Parameters<JSONEncoder['encodeRows']>[0],
-      )
+    const tableFqnPath = this.#tablePath(table)
     const totalBytes = encodedRows.reduce((sum, b) => sum + b.byteLength, 0)
 
-    const stream = await this.#getOrCreateStream(tableFqnPath, schema, writerOptions)
+    const stream = await this.#getOrCreateStream(table, schema, writerOptions)
 
     for (const chunk of chunkBuffersByByteSize(encodedRows)) {
       const chunkOffset = stream.nextOffset // capture for the retry closure
@@ -398,7 +484,7 @@ export class BigQueryWriter {
       stream.nextOffset += chunk.length
     }
 
-    return { rows: rows.length, bytes: totalBytes }
+    return { rows: encodedRows.length, bytes: totalBytes }
   }
 
   /**
@@ -441,7 +527,7 @@ export class BigQueryWriter {
   }
 
   /**
-   * Returns the cached Committed-stream state for `tableFqnPath`, opening one on first
+   * Returns the cached Committed-stream state for `table`, opening one on first
    * call. The writer + underlying gRPC connection are kept alive for the rest of the
    * process lifetime and torn down by `close()`.
    *
@@ -450,14 +536,15 @@ export class BigQueryWriter {
    * `{ timestamp: 'DEFAULT_VALUE' }`; for tracked tables it's always empty.
    */
   async #getOrCreateStream(
-    tableFqnPath: string,
+    table: string,
     schema: TableField[],
     writerOptions: { missingValueInterpretations?: MissingValueInterpretations },
   ): Promise<StreamState> {
+    const tableFqnPath = this.#tablePath(table)
     const cached = this.#streams.get(tableFqnPath)
     if (cached) return cached
 
-    const protoDescriptor = buildProtoDescriptor(schema)
+    const { protoDescriptor } = this.#codecFor(table, schema)
     const streamId = await doWithRetry(
       () =>
         this.#writer.createWriteStream({

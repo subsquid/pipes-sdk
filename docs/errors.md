@@ -688,6 +688,21 @@ The target cannot interpret a stored cursor. Recovery stops before changing data
 Restore a valid checkpoint together with its corresponding data, or use a fresh
 state and destination for a deliberate reindex.
 
+### E2215 · Row encoder returned a wrong number of rows
+
+The `encodeRows` of a custom `rowEncoderFactory` encoder returned more or fewer encoded rows than it
+received. The target stops before it sends the rows, and the cursor does not move.
+
+**Fix** — return exactly one `Uint8Array` per input row, in the same order. Filter rows in `onData`,
+not in the encoder.
+
+### E2216 · Table schema changed between writes
+
+One `BigQueryWriter` received two different schemas for the same table. The open write stream maps
+columns by the first schema, so the second write is refused.
+
+**Fix** — pass the same schema on every write, or create a new `BigQueryWriter` for the new schema.
+
 ## Parquet target
 
 ### E2301 · No tables declared

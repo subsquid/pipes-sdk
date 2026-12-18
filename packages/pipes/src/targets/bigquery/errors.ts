@@ -54,4 +54,8 @@ export const BIGQUERY_ERROR_CODES = {
   APPEND_ROW_REJECTED: 'E2213',
   /** Persisted cursor state cannot be interpreted safely. */
   STATE_CORRUPT: 'E2214',
+  /** A row encoder did not return exactly one encoded row per input row. */
+  ENCODED_ROW_COUNT: 'E2215',
+  /** A write used a schema that differs from the schema of the table's first write. */
+  WRITE_SCHEMA_CHANGED: 'E2216',
 } as const
