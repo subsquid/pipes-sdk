@@ -56,6 +56,18 @@ afterEach(() => {
 })
 
 describe('partitionRows', () => {
+  it('returns empty for an empty batch and fast-paths a single homogeneous partition', () => {
+    expect(partitionRows([])).toEqual([])
+
+    const single = [
+      { topic: 'blocks', orderingKey: '' },
+      { topic: 'blocks', orderingKey: '' },
+    ]
+    const partitions = partitionRows(single)
+    expect(partitions).toHaveLength(1)
+    expect(partitions[0]).toBe(single)
+  })
+
   it('keeps identities apart that a separator-joined key would merge', () => {
     const partitions = partitionRows([
       { topic: 'a', orderingKey: 'b c' },
@@ -147,6 +159,30 @@ describe('GooglePubsubPublisher', () => {
     ])
 
     expect(result.confirmed).toEqual([2])
+  })
+
+  it('reports the earliest failed index even when a later publish rejects first', async () => {
+    const { client } = fakeClient(async (id) => {
+      if (id === 'b') {
+        await new Promise((resolve) => setTimeout(resolve, 15))
+        throw new Error('earlier failure')
+      }
+      if (id === 'c') {
+        throw new Error('later failure')
+      }
+
+      return 'message-id'
+    })
+    const publisher = new GooglePubsubPublisher(client, { messageOrdering: false, topicSetup: 'none' })
+
+    const result = await publisher.drain([
+      row({ rowId: 1, payload: new TextEncoder().encode('{"_id":"a"}') }),
+      row({ rowId: 2, payload: new TextEncoder().encode('{"_id":"b"}') }),
+      row({ rowId: 3, payload: new TextEncoder().encode('{"_id":"c"}') }),
+    ])
+
+    expect(result.confirmed).toEqual([1])
+    expect(result.error).toMatchObject({ message: 'earlier failure' })
   })
 
   it('refuses a missing topic under the default setup', async () => {
