@@ -7,6 +7,7 @@ import {
   normalizeFinalized,
   resolveForkCursor,
 } from '~/core/index.js'
+import { BatchedInsert, insertStatements } from '~/drivers/sqlite/batched-insert.js'
 import { SqliteOptions, SqliteSync, isStorageFailure, loadSqlite, rollbackQuietly } from '~/drivers/sqlite/sqlite.js'
 
 import { PUBSUB_ERROR_CODES, PubsubTargetError } from './errors.js'
@@ -200,6 +201,47 @@ function lockedError(path: string, cause: unknown): PubsubTargetError {
   ])
 }
 
+const OUTBOX_INSERT = insertStatements('outbox', [
+  'route',
+  'topic',
+  'op',
+  'id',
+  'ordering_key',
+  'seq',
+  'attributes',
+  'payload',
+  'block_number',
+])
+
+const MANIFEST_INSERT = insertStatements('manifest', [
+  'route',
+  'topic',
+  'ordering_key',
+  'seq',
+  'block_number',
+  'mode',
+  'op',
+  'id',
+  'attributes',
+  'payload',
+])
+
+function consecutiveRanges(rowIds: number[]): [first: number, last: number][] {
+  const ranges: [number, number][] = []
+  let current: [number, number] | undefined
+
+  for (const id of [...rowIds].sort((a, b) => a - b)) {
+    if (current && id <= current[1] + 1) {
+      current[1] = id
+    } else {
+      current = [id, id]
+      ranges.push(current)
+    }
+  }
+
+  return ranges
+}
+
 /**
  * The seam the storage-fault suites inject a driver through — a full or failing volume cannot
  * be staged against a real file. Symbol-keyed so it stays out of the option surface consumers
@@ -265,6 +307,8 @@ export class SqlitePubsubState implements PubsubState {
   #compaction?: NodeJS.Immediate
   /** The last sequence number handed out in the open write transaction, not yet stored. */
   #stagedSeq?: number
+  /** While false, a fold skips its manifest scan. Never set back to false while the state is open. */
+  #mayHoldMaterializedRows = false
 
   constructor(options: SqlitePubsubStateOptions) {
     this.#options = options
@@ -350,6 +394,11 @@ export class SqlitePubsubState implements PubsubState {
 
         // A previous run may have stopped before compaction caught up.
         this.#foldedThrough = Number(this.getMetaSync(META_FOLDED_THROUGH) ?? '-1')
+        this.#mayHoldMaterializedRows = Boolean(
+          db.get("SELECT 1 FROM manifest WHERE mode = 'materialized' AND block_number > ? LIMIT 1", [
+            this.#foldedThrough,
+          ]),
+        )
         this.#scheduleCompaction()
       }
 
@@ -622,24 +671,6 @@ export class SqlitePubsubState implements PubsubState {
     return this.#stagedSeq
   }
 
-  #enqueue(operation: PendingOperation, seq: number): void {
-    this.#db!.exec(
-      `INSERT INTO outbox (route, topic, op, id, ordering_key, seq, attributes, payload, block_number)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        operation.route,
-        operation.topic,
-        operation.op,
-        operation.id,
-        operation.orderingKey,
-        seq,
-        stableAttributes(operation.attributes),
-        asBlob(operation.payload),
-        operation.blockNumber,
-      ],
-    )
-  }
-
   // ─── per-batch transaction (CN-17) ──────────────────────────────────────────
 
   async commit({ operations, ledger, cursor, finalized, forkCapable }: CommitInput): Promise<void> {
@@ -649,14 +680,39 @@ export class SqlitePubsubState implements PubsubState {
     const foldTo = finalized && finalized.number > this.#foldedThrough ? finalized.number : undefined
 
     this.#transaction('BEGIN IMMEDIATE', ROLLED_BACK.commit, () => {
+      const outbox = new BatchedInsert(db, OUTBOX_INSERT)
+      const manifest = new BatchedInsert(db, MANIFEST_INSERT)
+      // A route that passes one attributes object for all its rows has it serialized once.
+      let serializedFrom: Record<string, string> | undefined
+      let attributes = ''
+
       for (const operation of operations) {
         const seq = this.#nextSeq(operation)
-        this.#enqueue(operation, seq)
+        const payload = asBlob(operation.payload)
+        if (operation.attributes !== serializedFrom) {
+          serializedFrom = operation.attributes
+          attributes = stableAttributes(operation.attributes)
+        }
+
+        outbox.add({
+          route: operation.route,
+          topic: operation.topic,
+          op: operation.op,
+          id: operation.id,
+          ordering_key: operation.orderingKey,
+          seq,
+          attributes,
+          payload,
+          block_number: operation.blockNumber,
+        })
+
+        // The identity checks and #saveInverse read `manifest`, so they need the rows added so far.
+        if (operation.mode === 'materialized' || operation.inverse) manifest.flush()
 
         if (operation.mode === 'materialized') {
           this.#assertIdentitySourceStable(operation)
-          this.#assertIdentityStable(operation)
-          if (!forkCapable) this.#updateMaterializedIdentity(operation)
+          this.#assertIdentityStable(operation, attributes)
+          if (!forkCapable) this.#updateMaterializedIdentity(operation, attributes)
         }
 
         if (!operation.rollbackable) {
@@ -670,8 +726,8 @@ export class SqlitePubsubState implements PubsubState {
               ordering_key: operation.orderingKey,
               id: operation.id,
               op: operation.op,
-              attributes: stableAttributes(operation.attributes),
-              payload: asBlob(operation.payload),
+              attributes,
+              payload,
               block_number: operation.blockNumber,
             })
           }
@@ -679,28 +735,29 @@ export class SqlitePubsubState implements PubsubState {
           continue
         }
 
+        if (operation.mode === 'materialized') this.#mayHoldMaterializedRows = true
+
         if (operation.inverse) {
           this.#saveInverse(operation, operation.inverse)
         }
 
-        db.exec(
-          `INSERT INTO manifest (route, topic, ordering_key, seq, block_number, mode, op, id, attributes, payload)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            operation.route,
-            operation.topic,
-            operation.orderingKey,
-            seq,
-            operation.blockNumber,
-            operation.mode,
-            operation.op,
-            operation.id,
-            stableAttributes(operation.attributes),
-            // DELETE compensations must retain the original row's primary-key columns.
-            asBlob(operation.payload),
-          ],
-        )
+        manifest.add({
+          route: operation.route,
+          topic: operation.topic,
+          ordering_key: operation.orderingKey,
+          seq,
+          block_number: operation.blockNumber,
+          mode: operation.mode,
+          op: operation.op,
+          id: operation.id,
+          attributes,
+          // DELETE compensations must retain the original row's primary-key columns.
+          payload,
+        })
       }
+
+      outbox.flush()
+      manifest.flush()
 
       for (const block of ledger) {
         db.exec(
@@ -792,7 +849,7 @@ export class SqlitePubsubState implements PubsubState {
    * never receives a revision carrying new ones; if a fork is possible, its repair also uses the
    * identity the row was first published under.
    */
-  #assertIdentityStable(operation: PendingOperation): void {
+  #assertIdentityStable(operation: PendingOperation, attributes: string): void {
     const db = this.#db!
     const id = operation.id
 
@@ -812,7 +869,6 @@ export class SqlitePubsubState implements PubsubState {
 
     if (!known) return
 
-    const attributes = stableAttributes(operation.attributes)
     if (
       known.route === operation.route &&
       known.topic === operation.topic &&
@@ -843,7 +899,7 @@ export class SqlitePubsubState implements PubsubState {
    * Without forks there is no manifest or payload baseline, but filter safety still needs one
    * durable identity per live materialized id. A delete ends that lifetime and frees the id.
    */
-  #updateMaterializedIdentity(operation: PendingOperation): void {
+  #updateMaterializedIdentity(operation: PendingOperation, attributes: string): void {
     const db = this.#db!
     const id = operation.id
 
@@ -855,7 +911,7 @@ export class SqlitePubsubState implements PubsubState {
     db.exec(
       `INSERT OR IGNORE INTO materialized_identity (id, route, topic, ordering_key, attributes)
        VALUES (?, ?, ?, ?, ?)`,
-      [id, operation.route, operation.topic, operation.orderingKey, stableAttributes(operation.attributes)],
+      [id, operation.route, operation.topic, operation.orderingKey, attributes],
     )
   }
 
@@ -872,18 +928,20 @@ export class SqlitePubsubState implements PubsubState {
     const db = this.#db!
     const previous = this.#foldedThrough
 
-    const latest = db.all<ManifestDbRow>(
-      `SELECT m.* FROM manifest m
-       WHERE m.mode = 'materialized' AND m.block_number > ? AND m.block_number <= ?
-         AND m.seq = (
-           SELECT MAX(seq) FROM manifest x
-           WHERE x.topic = m.topic AND x.ordering_key = m.ordering_key AND x.id = m.id AND x.block_number <= ?
-         )`,
-      [previous, finalizedNumber, finalizedNumber],
-    )
+    if (this.#mayHoldMaterializedRows) {
+      const latest = db.all<ManifestDbRow>(
+        `SELECT m.* FROM manifest m
+         WHERE m.mode = 'materialized' AND m.block_number > ? AND m.block_number <= ?
+           AND m.seq = (
+             SELECT MAX(seq) FROM manifest x
+             WHERE x.topic = m.topic AND x.ordering_key = m.ordering_key AND x.id = m.id AND x.block_number <= ?
+           )`,
+        [previous, finalizedNumber, finalizedNumber],
+      )
 
-    for (const row of latest) {
-      this.#saveBaseline(row)
+      for (const row of latest) {
+        this.#saveBaseline(row)
+      }
     }
 
     this.setMetaSync(META_FOLDED_THROUGH, String(finalizedNumber))
@@ -927,34 +985,48 @@ export class SqlitePubsubState implements PubsubState {
       )
       deleted = rows.length
 
-      db.exec('DELETE FROM manifest WHERE rowid IN (SELECT value FROM json_each(?))', [
-        JSON.stringify(rows.map((row) => row.row_id)),
-      ])
-
-      // Delete the inverses that no fork can use any more: those whose id has no manifest row
-      // above `through`. An inverse is always written together with a manifest row of the same
-      // id, so a dead inverse always has dead manifest rows. Checking the ids of the rows this
-      // chunk deletes therefore finds every dead inverse by the time compaction ends.
-      db.exec(
-        `DELETE FROM rollback_inverse
-         WHERE (topic, ordering_key, id) IN (
-           SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')
-           FROM json_each(?)
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM manifest m
-           WHERE m.topic = rollback_inverse.topic
-             AND m.ordering_key = rollback_inverse.ordering_key
-             AND m.id = rollback_inverse.id
-             AND m.block_number > ?
-         )`,
-        [JSON.stringify(rows.map((row) => [row.topic, row.ordering_key, row.id])), through],
-      )
+      if (deleted > 0) {
+        db.exec('DELETE FROM manifest WHERE rowid IN (SELECT value FROM json_each(?))', [
+          JSON.stringify(rows.map((row) => row.row_id)),
+        ])
+        this.#deleteDeadInverses(rows, through)
+      }
 
       db.exec('DELETE FROM ledger_blocks WHERE number <= ?', [through])
     })
 
     return deleted === COMPACTION_CHUNK_ROWS
+  }
+
+  /**
+   * Deletes the inverses that no fork can use any more: those whose id has no manifest row above
+   * `through`. An inverse is always written together with a manifest row of the same id, so a
+   * dead inverse always has dead manifest rows. Checking the ids of the manifest rows that one
+   * chunk deletes therefore finds every dead inverse by the time compaction ends.
+   */
+  #deleteDeadInverses(deleted: { topic: string; ordering_key: string; id: string }[], through: number): void {
+    const db = this.#db!
+
+    // The DELETE costs more than this check, even when it matches nothing.
+    if (!db.get('SELECT 1 FROM rollback_inverse LIMIT 1')) {
+      return
+    }
+
+    db.exec(
+      `DELETE FROM rollback_inverse
+       WHERE (topic, ordering_key, id) IN (
+         SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')
+         FROM json_each(?)
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM manifest m
+         WHERE m.topic = rollback_inverse.topic
+           AND m.ordering_key = rollback_inverse.ordering_key
+           AND m.id = rollback_inverse.id
+           AND m.block_number > ?
+       )`,
+      [JSON.stringify(deleted.map((row) => [row.topic, row.ordering_key, row.id])), through],
+    )
   }
 
   /**
@@ -1026,10 +1098,13 @@ export class SqlitePubsubState implements PubsubState {
     if (!rowIds.length) return
 
     const db = this.#db!
+    // The row ids of one committed batch are consecutive, so a full confirmation is one statement.
+    // For such ids, a range DELETE is faster than `IN (SELECT value FROM json_each(?))`.
+    const ranges = consecutiveRanges(rowIds)
 
     this.#transaction('BEGIN IMMEDIATE', ROLLED_BACK.confirm, () => {
-      for (const rowId of rowIds) {
-        db.exec('DELETE FROM outbox WHERE row_id = ?', [rowId])
+      for (const range of ranges) {
+        db.exec('DELETE FROM outbox WHERE row_id BETWEEN ? AND ?', range)
       }
     })
   }

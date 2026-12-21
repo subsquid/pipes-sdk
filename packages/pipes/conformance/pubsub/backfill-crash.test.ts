@@ -30,7 +30,7 @@ const POINTS = {
   },
   published: { name: 'the bus took the batch, its answer unread', step: PUBLISH, inBatch: 13, at: 1, when: 'after' },
   insideConfirm: {
-    name: 'inside the confirmation, after one outbox row is deleted',
+    name: 'inside the confirmation, after the outbox rows are deleted',
     step: '^delete outbox$',
     inBatch: 13,
     at: 1,
@@ -181,14 +181,7 @@ describe('Pub/Sub (class C) · S1 backfill · killed at each commit step (CT-2)'
 
     const { store, batches, killed } = await crashAt({ scenario, simulator, pubsub, model, point: POINTS.afterConfirm })
 
-    expect(killed.sent.slice(-6)).toEqual([
-      PUBLISH,
-      'begin',
-      'delete outbox',
-      'delete outbox',
-      'delete outbox',
-      'commit',
-    ])
+    expect(killed.sent.slice(-4)).toEqual([PUBLISH, 'begin', 'delete outbox', 'commit'])
     expect(store.state?.current).toStrictEqual(batches[1].current)
     expect(seqsOf(store.outbox)).toEqual([])
     expect(seqsOf(store.wire)).toEqual([...FIRST, ...SECOND])
