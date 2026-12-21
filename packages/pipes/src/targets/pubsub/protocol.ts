@@ -377,7 +377,47 @@ export function canonicalCdcMessageBytes(operation: CdcOperation): number {
   return operation.payload.byteLength + metadataBytes - 2 + separatorBytes
 }
 
+const OPEN_BRACE = 0x7b // '{'
+const CLOSE_BRACE = 0x7d // '}'
+const DOUBLE_QUOTE = 0x22 // '"'
+const COMMA = 0x2c // ','
+const UNDERSCORE = 0x5f // '_'
+
+/**
+ * Puts the CDC fields in front of the stored canonical row without a decode. Valid only when all
+ * keys sort after the CDC fields, that is, when the first byte of the first key is above `_`.
+ */
+function spliceCanonicalCdcMessage(operation: CdcOperation): Uint8Array | undefined {
+  const payload = operation.payload
+  const isEmptyRow = payload.byteLength === 2 && payload[0] === OPEN_BRACE && payload[1] === CLOSE_BRACE
+  const firstKeySortsAfterMetadata =
+    payload.byteLength > 2 && payload[0] === OPEN_BRACE && payload[1] === DOUBLE_QUOTE && payload[2]! > UNDERSCORE
+
+  if (!isEmptyRow && !firstKeySortsAfterMetadata) {
+    return undefined
+  }
+
+  const metadata = toBytes(canonicalJson(buildCdcMetadata(operation)))
+  if (isEmptyRow) {
+    return metadata
+  }
+
+  const message = new Uint8Array(metadata.byteLength + payload.byteLength - 1)
+  message.set(metadata)
+  message[metadata.byteLength - 1] = COMMA
+  message.set(payload.subarray(1), metadata.byteLength)
+
+  return message
+}
+
 export function encodeCdcMessage(operation: CdcOperation, encode?: CdcEncoder): Uint8Array {
+  if (!encode) {
+    const spliced = spliceCanonicalCdcMessage(operation)
+    if (spliced) {
+      return spliced
+    }
+  }
+
   const message = buildCdcMessage(operation)
 
   return toBytes(encode ? encode(message) : canonicalJson(message))
