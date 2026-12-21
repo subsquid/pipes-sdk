@@ -12,9 +12,24 @@ import { POSTGRES_ERROR_CODES, PostgresTargetError } from './errors.js'
 
 export const SNAPSHOT_BLOCK_COLUMN = '___sqd__block_number'
 export const SNAPSHOT_OPERATION_COLUMN = '___sqd__operation'
+export const SNAPSHOT_PIPE_COLUMN = '___sqd__pipe_id'
+
+/** An older SDK version did not record the pipe, so the owner of its undo records is not known. */
+const UNKNOWN_PIPE_ID = ''
 
 const quote = (name: string) => `"${name}"`
-const literal = (value: string) => `'${value.replaceAll("'", "''")}'`
+export const literal = (value: string) => `'${value.replaceAll("'", "''")}'`
+
+/**
+ * Selects the undo records of one pipe. The records of an unknown pipe count as its own: without
+ * them, the first fork after an SDK upgrade does not undo the blocks from before the upgrade.
+ */
+export const ownedBy = (pipeId: string) =>
+  `${quote(SNAPSHOT_PIPE_COLUMN)} IN (${literal(pipeId)}, ${literal(UNKNOWN_PIPE_ID)})`
+
+/** Selects the undo records that a fork of the pipe to `blockNumber` replays. */
+export const undoneByFork = (pipeId: string, blockNumber: number) =>
+  `${ownedBy(pipeId)} AND ${quote(SNAPSHOT_BLOCK_COLUMN)} > ${blockNumber}`
 
 /** The set-up script raises each refusal with its SDK code as the SQLSTATE. */
 const SETUP_REFUSAL_CODES = new Set<string>([
@@ -129,13 +144,17 @@ export function buildSnapshotPlan(table: Table, resolveColumnName: (col: Column)
   }
 }
 
+/** The pipe is in the key: two pipes can each record the same row in the same block. */
+const snapshotKeyOf = (plan: SnapshotPlan) => [SNAPSHOT_PIPE_COLUMN, SNAPSHOT_BLOCK_COLUMN, ...plan.primaryKeys]
+
 /** Each snapshot column records the `attnum` of its tracked column, so a column that comes back under an old name is a new column. */
 const IDENTITY_PREFIX = 'sqd:attnum='
 
 /**
  * A snapshot table outlives the tracked schema that it had at its creation, so
- * `CREATE TABLE IF NOT EXISTS` alone is not sufficient. Undo data are the rows above
- * `finalizedBlock`: a fork does not go below that block. When the snapshot table differs from the
+ * `CREATE TABLE IF NOT EXISTS` alone is not sufficient. Undo data are the rows of this pipe above
+ * `finalizedBlock`, because a fork does not go below that block, and all rows of other pipes,
+ * because their finalized blocks are not known here. When the snapshot table differs from the
  * plan (key, a column added or removed, or a column that is a different tracked column now):
  * - With no undo data, the script drops the table and makes it again from the plan.
  * - With undo data, it permits only two changes, each of which keeps every restore correct:
@@ -148,10 +167,12 @@ const IDENTITY_PREFIX = 'sqd:attnum='
  * With or without undo data, it refuses a snapshot column that the tracked table keeps but the plan
  * does not, from an older build: a trigger from that plan writes no value for the column.
  *
- * On each start, it also refuses a before-image with `NULL` in a column that is `NOT NULL` in the
- * database, because a rollback cannot restore that row. And it refuses a table with the snapshot
- * name that is not a snapshot table: Postgres cuts a name at 63 bytes, so the name can find the
- * tracked table.
+ * A snapshot table from an SDK version that did not record the pipe gets the pipe column in place.
+ *
+ * On each start, it also refuses a before-image of this pipe with `NULL` in a column that is
+ * `NOT NULL` in the database, because a rollback cannot restore that row. And it refuses a table
+ * with the snapshot name that is not a snapshot table: Postgres cuts a name at 63 bytes, so the
+ * name can find the tracked table.
  *
  * Run it under read committed and after `generateTrackedLockSQL`. The checks then see each row that
  * a writer committed, and no trigger adds a row later.
@@ -159,22 +180,26 @@ const IDENTITY_PREFIX = 'sqd:attnum='
  * A start with no schema change takes no lock on the snapshot table that conflicts with a writer:
  * the `NOT NULL` check reads the table under `ACCESS SHARE`.
  */
-function generateSnapshotTableSQL(plan: SnapshotPlan, finalizedBlock: number | undefined) {
+function generateSnapshotTableSQL(plan: SnapshotPlan, pipeId: string, finalizedBlock: number | undefined) {
   const { columns, primaryKeys } = plan
   const snapshot = snapshotTable(plan)
 
   const block = quote(SNAPSHOT_BLOCK_COLUMN)
   const operation = quote(SNAPSHOT_OPERATION_COLUMN)
+  const pipeColumn = `${quote(SNAPSHOT_PIPE_COLUMN)} TEXT NOT NULL DEFAULT ${literal(UNKNOWN_PIPE_ID)}`
 
-  const snapshotKeyColumns = [SNAPSHOT_BLOCK_COLUMN, ...primaryKeys]
+  const snapshotKeyColumns = snapshotKeyOf(plan)
   const snapshotKey = snapshotKeyColumns.map(quote).join(',')
 
   const textArray = (values: string[]) => `ARRAY[${values.map(literal).join(', ')}]::text[]`
   // Postgres cuts a name at 63 bytes. The cast to name cuts it too, so a long name matches the catalog.
   const nameArray = (values: string[]) => `ARRAY[${values.map(literal).join(', ')}]::name[]`
 
-  const liveRows = finalizedBlock === undefined ? 'true' : `${block} > ${finalizedBlock}`
+  const own = ownedBy(pipeId)
+  const aboveFinalized = finalizedBlock === undefined ? 'true' : `${block} > ${finalizedBlock}`
+  const liveRows = `(${aboveFinalized} OR NOT ${own})`
   const beforeImages = `${liveRows} AND ${operation} <> 'INSERT'`
+  const ownBeforeImages = `${own} AND ${aboveFinalized} AND ${operation} <> 'INSERT'`
 
   // A restore leaves a generated column out, so it needs no snapshot value.
   const restoredColumns = columns.filter((col) => !col.generated).map((col) => col.name)
@@ -186,6 +211,7 @@ function generateSnapshotTableSQL(plan: SnapshotPlan, finalizedBlock: number | u
   ${colsDDL},
   ${operation} TEXT NOT NULL,
   ${block} BIGINT NOT NULL,
+  ${pipeColumn},
   PRIMARY KEY (${snapshotKey})
 )`
 
@@ -195,14 +221,18 @@ DECLARE
   snapshot regclass := to_regclass(${literal(snapshot)});
   expected_key name[] := ${nameArray(snapshotKeyColumns)};
   snapshot_columns name[] := ${nameArray(columns.map((col) => col.name))};
-  system_columns name[] := ${nameArray([SNAPSHOT_OPERATION_COLUMN, SNAPSHOT_BLOCK_COLUMN])};
+  system_columns name[] := ${nameArray([SNAPSHOT_OPERATION_COLUMN, SNAPSHOT_BLOCK_COLUMN, SNAPSHOT_PIPE_COLUMN])};
+  -- Each snapshot table has these two, also one from before the pipe column.
+  marker_columns name[] := ${nameArray([SNAPSHOT_OPERATION_COLUMN, SNAPSHOT_BLOCK_COLUMN])};
   restored_columns name[] := ${nameArray(restoredColumns)};
   add_columns text[] := ${textArray(addColumns)};
   create_table text := ${literal(createTable)};
   identity_prefix text := ${literal(IDENTITY_PREFIX)};
   live_rows text := ${literal(liveRows)};
   before_images text := ${literal(beforeImages)};
+  own_before_images text := ${literal(ownBeforeImages)};
   key_match text := ${literal(keyMatch(primaryKeys))};
+  key_change text;
   key_columns name[];
   missing_columns name[];
   missing_add text[];
@@ -220,11 +250,28 @@ DECLARE
 BEGIN
   IF snapshot IS NOT NULL THEN
     IF snapshot = tracked OR (SELECT count(*) FROM pg_attribute a
-      WHERE a.attrelid = snapshot AND a.attname = ANY (system_columns) AND NOT a.attisdropped) < 2
+      WHERE a.attrelid = snapshot AND a.attname = ANY (marker_columns) AND NOT a.attisdropped) < 2
     THEN
       RAISE EXCEPTION 'The snapshot table name of % finds the table %, which is not a snapshot table. Postgres cuts a name at 63 bytes, so the snapshot table name of a long table name can find the tracked table. Give the tracked table a shorter name, or rename the other table.',
         tracked, snapshot
         USING ERRCODE = ${literal(POSTGRES_ERROR_CODES.SNAPSHOT_TABLE_CONFLICT)};
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_attribute a WHERE a.attrelid = snapshot AND a.attname = ${literal(SNAPSHOT_PIPE_COLUMN)} AND NOT a.attisdropped
+    ) THEN
+      EXECUTE format('ALTER TABLE %s ADD COLUMN %s', snapshot, ${literal(pipeColumn)});
+
+      FOR key_change IN
+        SELECT format('ALTER TABLE %s DROP CONSTRAINT %I, ADD PRIMARY KEY (%I, %s)', snapshot, c.conname, ${literal(SNAPSHOT_PIPE_COLUMN)},
+          string_agg(quote_ident(a.attname), ', ' ORDER BY array_position(c.conkey, a.attnum)))
+        FROM pg_constraint c
+        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+        WHERE c.conrelid = snapshot AND c.contype = 'p'
+        GROUP BY c.conname
+      LOOP
+        EXECUTE key_change;
+      END LOOP;
     END IF;
 
     SELECT array_agg(a.attname) INTO key_columns
@@ -342,7 +389,7 @@ BEGIN
 
   EXECUTE format(
     'SELECT array_remove(ARRAY[%s]::text[], NULL), max(%I) FROM %s WHERE %s AND (%s)',
-    null_cases, ${literal(SNAPSHOT_BLOCK_COLUMN)}, snapshot, before_images, null_filter
+    null_cases, ${literal(SNAPSHOT_BLOCK_COLUMN)}, snapshot, own_before_images, null_filter
   ) INTO null_columns, null_block;
 
   IF null_block IS NOT NULL THEN
@@ -367,37 +414,41 @@ export function generateTrackedLockSQL(plans: SnapshotPlan[]) {
   return `LOCK TABLE ${plans.map(trackedTable).join(', ')} IN ACCESS EXCLUSIVE MODE;`
 }
 
-export function generateTriggerSQL(plan: SnapshotPlan, finalizedBlock?: number) {
+export function generateTriggerSQL(plan: SnapshotPlan, pipeId: string, finalizedBlock?: number) {
   const { name, columns } = plan
   const tracked = trackedTable(plan)
   const snapshot = snapshotTable(plan)
   const triggerFunction = `maybe_snapshot_${name}`
-  const snapshotKey = [SNAPSHOT_BLOCK_COLUMN, ...plan.primaryKeys].map(quote).join(',')
+  const snapshotKey = snapshotKeyOf(plan).map(quote).join(',')
 
   const colNames = columns.map((c) => quote(c.name)).join(', ')
   const oldCols = columns.map((c) => `OLD.${quote(c.name)}`).join(', ')
   const newCols = columns.map((c) => `NEW.${quote(c.name)}`).join(', ')
 
+  // A key column can have the name of a variable, such as block_num or tg_op. use_column makes
+  // ON CONFLICT read the column. The VALUES lists see no column, so they still read the variables.
   return `
 -- ===== SNAPSHOT SETUP FOR ${plan.snapshotName} =====
-${generateSnapshotTableSQL(plan, finalizedBlock)}
+${generateSnapshotTableSQL(plan, pipeId, finalizedBlock)}
 
 CREATE OR REPLACE FUNCTION ${triggerFunction}() RETURNS trigger AS ${dollarQuote(`
+#variable_conflict use_column
 DECLARE
   snapshot_enabled BOOLEAN := COALESCE(NULLIF(current_setting('sqd.snapshot_enabled', true), '')::boolean, false);
   block_num BIGINT := COALESCE(NULLIF(current_setting('sqd.snapshot_block_number', true), '')::BIGINT, -1);
+  pipe_id TEXT := COALESCE(current_setting('sqd.snapshot_pipe_id', true), ${literal(UNKNOWN_PIPE_ID)});
 BEGIN
    IF snapshot_enabled = true THEN
      IF TG_OP = 'INSERT' THEN
         -- No prior value exists; record the key under 'INSERT' so undo drops the row.
-        INSERT INTO ${snapshot} (${colNames}, "${SNAPSHOT_BLOCK_COLUMN}", "${SNAPSHOT_OPERATION_COLUMN}")
-        VALUES (${newCols}, block_num, 'INSERT')
+        INSERT INTO ${snapshot} (${colNames}, "${SNAPSHOT_BLOCK_COLUMN}", "${SNAPSHOT_OPERATION_COLUMN}", "${SNAPSHOT_PIPE_COLUMN}")
+        VALUES (${newCols}, block_num, 'INSERT', pipe_id)
         ON CONFLICT (${snapshotKey}) DO NOTHING;
      ELSE
         -- UPDATE/DELETE: keep the before-image (OLD) so undo restores the pre-change row.
         -- DO NOTHING preserves the earliest before-image when a row changes twice in one block.
-        INSERT INTO ${snapshot} (${colNames}, "${SNAPSHOT_BLOCK_COLUMN}", "${SNAPSHOT_OPERATION_COLUMN}")
-        VALUES (${oldCols}, block_num, TG_OP)
+        INSERT INTO ${snapshot} (${colNames}, "${SNAPSHOT_BLOCK_COLUMN}", "${SNAPSHOT_OPERATION_COLUMN}", "${SNAPSHOT_PIPE_COLUMN}")
+        VALUES (${oldCols}, block_num, TG_OP, pipe_id)
         ON CONFLICT (${snapshotKey}) DO NOTHING;
      END IF;
    END IF;
@@ -427,18 +478,18 @@ FOR EACH ROW EXECUTE FUNCTION ${triggerFunction}();
  * above the fork must still be judged by its first snapshot, otherwise the later UPDATE would
  * resurrect a row that never existed at the cursor.
  */
-const earliestSnapshotPerRow = (plan: SnapshotPlan, blockNumber: number, selection: string) => `
+const earliestSnapshotPerRow = (plan: SnapshotPlan, undone: string, selection: string) => `
   SELECT DISTINCT ON (${plan.primaryKeys.map(quote).join(', ')}) ${selection}
   FROM ${snapshotTable(plan)}
-  WHERE ${quote(SNAPSHOT_BLOCK_COLUMN)} > ${blockNumber}
+  WHERE ${undone}
   ORDER BY ${plan.primaryKeys.map(quote).join(', ')}, ${quote(SNAPSHOT_BLOCK_COLUMN)} ASC`
 
 /** A row first seen above the fork ('INSERT') had no prior value, so rewinding drops it. */
-export function generateForkDeleteSQL(plan: SnapshotPlan, blockNumber: number) {
+export function generateForkDeleteSQL(plan: SnapshotPlan, pipeId: string, blockNumber: number) {
   const primaryKeys = plan.primaryKeys.map(quote).join(', ')
   return `
 DELETE FROM ${trackedTable(plan)} t
-USING (${earliestSnapshotPerRow(plan, blockNumber, `${primaryKeys}, ${quote(SNAPSHOT_OPERATION_COLUMN)}`)}
+USING (${earliestSnapshotPerRow(plan, undoneByFork(pipeId, blockNumber), `${primaryKeys}, ${quote(SNAPSHOT_OPERATION_COLUMN)}`)}
 ) s
 WHERE s.${quote(SNAPSHOT_OPERATION_COLUMN)} = 'INSERT' AND ${keyMatch(plan.primaryKeys)};`
 }
@@ -448,7 +499,7 @@ WHERE s.${quote(SNAPSHOT_OPERATION_COLUMN)} = 'INSERT' AND ${keyMatch(plan.prima
  * pulling rows into JS and writing them back through the ORM would re-encode values that the driver
  * already returned in wire format.
  */
-export function generateForkRestoreSQL(plan: SnapshotPlan, blockNumber: number) {
+export function generateForkRestoreSQL(plan: SnapshotPlan, pipeId: string, blockNumber: number) {
   const primaryKeys = plan.primaryKeys.map(quote).join(', ')
 
   const writable = plan.columns.filter((c) => !c.generated)
@@ -465,7 +516,7 @@ export function generateForkRestoreSQL(plan: SnapshotPlan, blockNumber: number) 
   return `
 INSERT INTO ${trackedTable(plan)} (${colNames})${overriding}
 SELECT ${colNames}
-FROM (${earliestSnapshotPerRow(plan, blockNumber, '*')}
+FROM (${earliestSnapshotPerRow(plan, undoneByFork(pipeId, blockNumber), '*')}
 ) s
 WHERE s.${quote(SNAPSHOT_OPERATION_COLUMN)} <> 'INSERT'
 ON CONFLICT (${primaryKeys}) ${onConflict};`

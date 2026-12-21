@@ -23,6 +23,7 @@ import { MockChainPortal, MockPortal, MockResponse, blockDecoder, mockPortal } f
 import { withPortal } from '~/testing/portal-fixture.js'
 
 import { drizzleTarget } from './index.js'
+import type { StateOptions } from './postgres-state.js'
 
 const dsnUrl = process.env['TEST_POSTGRES_DSN'] || `postgresql://postgres:postgres@localhost:5432/postgres`
 const pool = new Pool({
@@ -235,6 +236,18 @@ describe('Drizzle target', () => {
           },
         ]
       `)
+    })
+
+    // At block 0 the safe block of the retention is the current block.
+    withPortal('keeps the cursor of a batch that ends at block 0', async ({ portal: serve }) => {
+      const chain = await serve({ latest: 0, finalized: 0 })
+
+      await evmPortalStream({ id: 'test', portal: chain.url, outputs: blockDecoder({ from: 0, to: 0 }) }).pipeTo(
+        drizzleTarget({ db, tables: [], settings: { state: { schema: 'test' } }, onData: async () => {} }),
+      )
+
+      const cursors = await getAllFromSyncTable('test')
+      expect(cursors).toMatchObject([{ id: 'test', current_number: '0' }])
     })
 
     it('should continue from the last block after stop', async () => {
@@ -1559,6 +1572,8 @@ describe('Drizzle target', () => {
       );
     `
 
+    const systemColumns = ['___sqd__operation', '___sqd__block_number', '___sqd__pipe_id']
+
     const keyRefusal = { code: 'E2109' }
     const missingValueRefusal = { code: 'E2110' }
 
@@ -1749,7 +1764,7 @@ describe('Drizzle target', () => {
       const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
 
       await expect(writeBeforeFork(chain.url)).rejects.toThrowErrorMatchingInlineSnapshot(`
-        [TargetConfiguration: Snapshot table items__snapshots has the primary key {itemId,___sqd__block_number}, but the tracked table needs {___sqd__block_number,item_id}. The snapshot table holds undo data for unfinalized blocks, and a rebuild deletes this data. Restore the previous primary key of the tracked table. As an alternative, delete all rows of the snapshot table: a fork then cannot undo the writes of these blocks.
+        [TargetConfiguration: Snapshot table items__snapshots has the primary key {itemId,___sqd__block_number,___sqd__pipe_id}, but the tracked table needs {___sqd__pipe_id,___sqd__block_number,item_id}. The snapshot table holds undo data for unfinalized blocks, and a rebuild deletes this data. Restore the previous primary key of the tracked table. As an alternative, delete all rows of the snapshot table: a fork then cannot undo the writes of these blocks.
 
         See: https://docs.sqd.dev/en/sdk/pipes-sdk/errors/E2109]
       `)
@@ -1772,7 +1787,7 @@ describe('Drizzle target', () => {
       await execute(`UPDATE items__snapshots SET "___sqd__block_number" = 2`)
       await startTarget(chain.url, [itemsBefore])
 
-      expect(await snapshotColumns()).toEqual(['item_id', 'a', '___sqd__operation', '___sqd__block_number'])
+      expect(await snapshotColumns()).toEqual(['item_id', 'a', ...systemColumns])
     })
 
     // The target keeps its tracker between runs, so each run must build the set-up script again.
@@ -2031,6 +2046,7 @@ describe('Drizzle target', () => {
         { name: 'a', identity: 'sqd:attnum=3' },
         { name: '___sqd__operation', identity: null },
         { name: '___sqd__block_number', identity: null },
+        { name: '___sqd__pipe_id', identity: null },
       ])
     })
 
@@ -2048,7 +2064,7 @@ describe('Drizzle target', () => {
       // Block 1 is final, so no fork restores this row, and a rename needs no snapshot change.
       await startTarget(chain.url, [itemsRenamedToB])
 
-      expect(await snapshotColumns()).toEqual(['item_id', 'b', '___sqd__operation', '___sqd__block_number'])
+      expect(await snapshotColumns()).toEqual(['item_id', 'b', ...systemColumns])
     })
 
     withPortal(
@@ -2060,7 +2076,7 @@ describe('Drizzle target', () => {
         await execute(`ALTER TABLE items DROP COLUMN a`)
         await startTarget(chain.url, [itemsKeyOnly])
 
-        expect(await snapshotColumns()).toEqual(['item_id', '___sqd__operation', '___sqd__block_number'])
+        expect(await snapshotColumns()).toEqual(['item_id', ...systemColumns])
 
         await execute(`ALTER TABLE items ADD COLUMN a integer NOT NULL DEFAULT 100`)
 
@@ -2351,6 +2367,257 @@ describe('Drizzle target', () => {
         { x: 1, y: 2, block: '5' },
       ])
     })
+  })
+
+  describe('pipes that share a tracked table', () => {
+    const shared = pgTable('shared', {
+      id: integer('id').primaryKey(),
+      value: integer('value').notNull(),
+    })
+
+    const sharedWithNote = pgTable('shared', {
+      id: integer('id').primaryKey(),
+      value: integer('value').notNull(),
+      note: integer('note'),
+    })
+
+    // A key column can have the name of a variable of the trigger.
+    const keyedBy = (column: string) =>
+      pgTable('shared', { id: integer(column).primaryKey(), value: integer('value').notNull() })
+
+    type SharedRow = typeof shared.$inferSelect
+    type Writes = Record<number, SharedRow>
+
+    beforeEach(async () => {
+      await execute(`
+        DROP SCHEMA IF EXISTS "public" CASCADE;
+        CREATE SCHEMA IF NOT EXISTS "public";
+        CREATE TABLE shared (
+          id integer PRIMARY KEY,
+          value integer NOT NULL
+        );
+      `)
+    })
+
+    /** Runs a pipe up to block `to`. It upserts the row that `writes` gives for each block. */
+    async function runPipe(
+      portal: MockPortal,
+      id: string,
+      {
+        to,
+        writes = {},
+        table = shared,
+        state,
+        onStart,
+      }: {
+        to: number
+        writes?: Writes
+        table?: typeof shared | typeof sharedWithNote | ReturnType<typeof keyedBy>
+        state?: StateOptions
+        onStart?: () => Promise<unknown>
+      },
+    ) {
+      await evmPortalStream({ id, portal: portal.url, outputs: blockDecoder({ from: 0, to }) }).pipeTo(
+        drizzleTarget({
+          db,
+          tables: [table],
+          settings: { state },
+          onStart,
+          onData: async ({ tx, data }) => {
+            for (const { number } of data) {
+              const row = writes[number]
+              if (!row) {
+                continue
+              }
+
+              await tx
+                .insert(table)
+                .values(row)
+                .onConflictDoUpdate({ target: table.id, set: { value: row.value } })
+            }
+          },
+        }),
+      )
+    }
+
+    /** Replaces block 2 of the chain and runs the pipe to block 3, with no new writes. */
+    async function forkBlockTwo(
+      chain: MockChainPortal,
+      id: string,
+      options: Omit<Parameters<typeof runPipe>[2], 'to'> = {},
+    ) {
+      chain.fork(1)
+      chain.setHead({ latest: 3 })
+
+      await runPipe(chain, id, { to: 3, ...options })
+    }
+
+    async function readShared(): Promise<SharedRow[]> {
+      const { rows } = await execute<SharedRow>(`SELECT id, value FROM shared ORDER BY id`)
+
+      return rows
+    }
+
+    /** The layout of the snapshot table in the SDK versions that did not record the pipe. */
+    async function removePipeColumn() {
+      await execute(`
+        ALTER TABLE shared__snapshots DROP COLUMN "___sqd__pipe_id";
+        ALTER TABLE shared__snapshots ADD PRIMARY KEY ("___sqd__block_number", id);
+      `)
+    }
+
+    const unfinalizedBlockTwo = { latest: 2, finalized: 1, blocksPerResponse: 1 }
+
+    // The quote also checks that the pipe id is escaped.
+    withPortal.for(['pipe-b', "pipe's-b"])(
+      'a fork undoes only the writes of its own pipe (%s)',
+      async (other, { portal: serve }) => {
+        const chainA = await serve(unfinalizedBlockTwo)
+        const chainB = await serve(unfinalizedBlockTwo)
+
+        await runPipe(chainA, 'pipe-a', { to: 2, writes: { 2: { id: 1, value: 10 } } })
+        await runPipe(chainB, other, { to: 2, writes: { 1: { id: 2, value: 20 }, 2: { id: 2, value: 21 } } })
+
+        await forkBlockTwo(chainA, 'pipe-a')
+        expect(await readShared()).toEqual([{ id: 2, value: 21 }])
+
+        await forkBlockTwo(chainB, other)
+        expect(await readShared()).toEqual([{ id: 2, value: 20 }])
+      },
+    )
+
+    withPortal('the retention of one pipe keeps the undo records of another', async ({ portal: serve }) => {
+      const chainA = await serve({ latest: 10, finalized: 10 })
+      const chainB = await serve(unfinalizedBlockTwo)
+
+      await runPipe(chainB, 'pipe-b', { to: 2, writes: { 1: { id: 2, value: 20 }, 2: { id: 2, value: 21 } } })
+      await runPipe(chainA, 'pipe-a', { to: 10, state: { unfinalizedBlocksRetention: 1 } })
+
+      await forkBlockTwo(chainB, 'pipe-b')
+      expect(await readShared()).toEqual([{ id: 2, value: 20 }])
+    })
+
+    // Block 2 is final for pipe A only, so its start finds no undo data of its own.
+    withPortal('a start after a schema change keeps the undo records of another pipe', async ({ portal: serve }) => {
+      const chainA = await serve({ latest: 10, finalized: 10 })
+      const chainB = await serve(unfinalizedBlockTwo)
+
+      await runPipe(chainA, 'pipe-a', { to: 10 })
+      await runPipe(chainB, 'pipe-b', { to: 2, writes: { 1: { id: 2, value: 20 }, 2: { id: 2, value: 21 } } })
+
+      await execute(`ALTER TABLE shared ADD COLUMN note integer DEFAULT 7`)
+      await runPipe(chainA, 'pipe-a', { to: 10, table: sharedWithNote })
+
+      await forkBlockTwo(chainB, 'pipe-b', { table: sharedWithNote })
+      const { rows } = await execute(`SELECT * FROM shared`)
+      expect(rows).toEqual([{ id: 2, value: 20, note: 7 }])
+    })
+
+    withPortal('a before-image that blocks one pipe does not block another', async ({ portal: serve }) => {
+      const chainA = await serve(unfinalizedBlockTwo)
+      const chainB = await serve(unfinalizedBlockTwo)
+
+      await execute(`ALTER TABLE shared ALTER COLUMN value DROP NOT NULL; INSERT INTO shared VALUES (2, NULL)`)
+      await runPipe(chainA, 'pipe-a', { to: 2 })
+      await runPipe(chainB, 'pipe-b', { to: 2, writes: { 2: { id: 2, value: 21 } } })
+      await execute(`ALTER TABLE shared ALTER COLUMN value SET NOT NULL`)
+
+      await expect(runPipe(chainB, 'pipe-b', { to: 2 })).rejects.toMatchObject({ code: 'E2110' })
+      await expect(runPipe(chainA, 'pipe-a', { to: 2 })).resolves.toBeUndefined()
+    })
+
+    withPortal('undoes the blocks from before the SDK recorded the pipe', async ({ portal: serve }) => {
+      const chain = await serve(unfinalizedBlockTwo)
+
+      await runPipe(chain, 'pipe-a', { to: 2, writes: { 1: { id: 1, value: 10 }, 2: { id: 1, value: 11 } } })
+      await removePipeColumn()
+
+      await forkBlockTwo(chain, 'pipe-a')
+      expect(await readShared()).toEqual([{ id: 1, value: 10 }])
+    })
+
+    withPortal('undoes the blocks from before a migration of the legacy cursor', async ({ portal: serve }) => {
+      const chain = await serve(unfinalizedBlockTwo)
+
+      await runPipe(chain, 'pipe-a', {
+        to: 2,
+        writes: { 1: { id: 1, value: 10 }, 2: { id: 1, value: 11 } },
+        state: { id: 'stream' },
+      })
+
+      await forkBlockTwo(chain, 'pipe-a')
+      expect(await readShared()).toEqual([{ id: 1, value: 10 }])
+    })
+
+    withPortal('keeps the undo records with the migrated cursor after a failed start', async ({ portal: serve }) => {
+      const chain = await serve(unfinalizedBlockTwo)
+
+      await runPipe(chain, 'pipe-a', {
+        to: 2,
+        writes: { 1: { id: 1, value: 10 }, 2: { id: 1, value: 11 } },
+        state: { id: 'stream' },
+      })
+
+      const failedStart = async () => {
+        throw new Error('the start failed')
+      }
+      await expect(runPipe(chain, 'pipe-a', { to: 2, onStart: failedStart })).rejects.toThrow('the start failed')
+
+      await forkBlockTwo(chain, 'pipe-a')
+      expect(await readShared()).toEqual([{ id: 1, value: 10 }])
+    })
+
+    withPortal('checks the before-images that a migration of the legacy cursor moves', async ({ portal: serve }) => {
+      const chain = await serve(unfinalizedBlockTwo)
+
+      await execute(`ALTER TABLE shared ALTER COLUMN value DROP NOT NULL; INSERT INTO shared VALUES (1, NULL)`)
+      await runPipe(chain, 'pipe-a', { to: 2, writes: { 2: { id: 1, value: 11 } }, state: { id: 'stream' } })
+      await execute(`ALTER TABLE shared ALTER COLUMN value SET NOT NULL`)
+
+      await expect(runPipe(chain, 'pipe-a', { to: 2 })).rejects.toMatchObject({ code: 'E2110' })
+    })
+
+    withPortal('does not change a table that has only the name of the snapshot table', async ({ portal: serve }) => {
+      const chain = await serve(unfinalizedBlockTwo)
+
+      await runPipe(chain, 'pipe-a', { to: 2, writes: { 2: { id: 1, value: 11 } }, state: { id: 'stream' } })
+      await execute(`
+        DROP TABLE shared__snapshots;
+        CREATE TABLE shared__snapshots ("___sqd__pipe_id" text);
+        INSERT INTO shared__snapshots VALUES ('stream');
+      `)
+
+      await expect(runPipe(chain, 'pipe-a', { to: 2 })).rejects.toMatchObject({ code: 'E2112' })
+      const { rows } = await execute(`SELECT "___sqd__pipe_id" AS pipe FROM shared__snapshots`)
+      expect(rows).toEqual([{ pipe: 'stream' }])
+    })
+
+    withPortal('keeps a table with the snapshot table name and no operation column', async ({ portal: serve }) => {
+      const chain = await serve(unfinalizedBlockTwo)
+
+      await execute(`CREATE TABLE shared__snapshots ("___sqd__pipe_id" text, "___sqd__block_number" bigint)`)
+
+      await expect(runPipe(chain, 'pipe-a', { to: 2 })).rejects.toMatchObject({ code: 'E2112' })
+      const { rows } = await execute(`SELECT to_regclass('shared__snapshots') IS NOT NULL AS kept`)
+      expect(rows).toEqual([{ kept: true }])
+    })
+
+    withPortal.for(['pipe_id', 'block_num', 'snapshot_enabled', 'tg_op', 'new'])(
+      'undoes the writes to a table whose key column is named %s',
+      async (column, { portal: serve }) => {
+        const chain = await serve(unfinalizedBlockTwo)
+        const table = keyedBy(column)
+
+        await execute(
+          `DROP TABLE shared; CREATE TABLE shared ("${column}" integer PRIMARY KEY, value integer NOT NULL)`,
+        )
+        await runPipe(chain, 'pipe-a', { to: 2, table, writes: { 1: { id: 1, value: 10 }, 2: { id: 1, value: 11 } } })
+
+        await forkBlockTwo(chain, 'pipe-a', { table })
+        const { rows } = await execute(`SELECT "${column}" AS id, value FROM shared`)
+        expect(rows).toEqual([{ id: 1, value: 10 }])
+      },
+    )
   })
 
   describe('class-T batch transaction retry', () => {

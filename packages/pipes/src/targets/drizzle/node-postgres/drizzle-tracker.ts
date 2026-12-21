@@ -13,7 +13,9 @@ import {
   generateForkRestoreSQL,
   generateTrackedLockSQL,
   generateTriggerSQL,
+  ownedBy,
   snapshotTable,
+  undoneByFork,
 } from './rollback.js'
 
 /** @internal */
@@ -38,37 +40,42 @@ export class DrizzleTracker {
    * The statements of the trigger set-up, in the order to run them. Build them on each start: the
    * checks in them read the stored schema, and they depend on the finalized block of that start.
    */
-  setupSQL(finalizedBlock: number | undefined): string[] {
+  setupSQL({ pipeId, finalizedBlock }: { pipeId: string; finalizedBlock?: number }): string[] {
     const plans = [...this.#plans.values()]
     if (!plans.length) {
       return []
     }
 
-    return [generateTrackedLockSQL(plans), ...plans.map((plan) => generateTriggerSQL(plan, finalizedBlock))]
+    return [generateTrackedLockSQL(plans), ...plans.map((plan) => generateTriggerSQL(plan, pipeId, finalizedBlock))]
   }
 
-  async cleanup(tx: Transaction, blockNumber: number) {
+  snapshotTables(): string[] {
+    return [...this.#plans.values()].map(snapshotTable)
+  }
+
+  async cleanup(tx: Transaction, pipeId: string, blockNumber: number) {
     const statements = [...this.#plans.values()].map(
-      (plan) => `DELETE FROM ${snapshotTable(plan)} WHERE "${SNAPSHOT_BLOCK_COLUMN}" <= ${blockNumber};`,
+      (plan) =>
+        `DELETE FROM ${snapshotTable(plan)} WHERE ${ownedBy(pipeId)} AND "${SNAPSHOT_BLOCK_COLUMN}" <= ${blockNumber};`,
     )
     if (!statements.length) return
 
     await tx.execute(statements.join('\n'))
   }
 
-  async fork(tx: Transaction, cursor: BlockCursor) {
+  async fork(tx: Transaction, pipeId: string, cursor: BlockCursor) {
     const plans = [...this.#plans.values()]
     if (!plans.length) return
 
-    const deletes = plans.map((plan) => generateForkDeleteSQL(plan, cursor.number))
+    const deletes = plans.map((plan) => generateForkDeleteSQL(plan, pipeId, cursor.number))
     // Reversed: a restored child row needs its parent back first.
     const restores = plans
       .slice()
       .reverse()
-      .map((plan) => generateForkRestoreSQL(plan, cursor.number))
+      .map((plan) => generateForkRestoreSQL(plan, pipeId, cursor.number))
     // Drop the consumed snapshots; those at or below the cursor stay for a later deeper rollback.
     const dropSnapshots = plans.map(
-      (plan) => `DELETE FROM ${snapshotTable(plan)} WHERE "${SNAPSHOT_BLOCK_COLUMN}" > ${cursor.number};`,
+      (plan) => `DELETE FROM ${snapshotTable(plan)} WHERE ${undoneByFork(pipeId, cursor.number)};`,
     )
 
     // No bind parameters, so the driver sends the whole script in one round trip.

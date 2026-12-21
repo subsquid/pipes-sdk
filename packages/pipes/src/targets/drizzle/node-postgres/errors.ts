@@ -19,7 +19,7 @@ export class PostgresTargetError extends PipeError {
 export const POSTGRES_ERROR_CODES = {
   /** The provided Drizzle db instance has no underlying client (`$client`). */
   DRIZZLE_CLIENT_MISSING: 'E2101',
-  /** `unfinalizedBlocksRetention` is not a positive number. */
+  /** `unfinalizedBlocksRetention` is not a positive integer. */
   RETENTION_INVALID: 'E2102',
   /** Could not acquire the advisory lock — another process holds this state id. */
   ADVISORY_LOCK_FAILED: 'E2103',

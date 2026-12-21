@@ -163,6 +163,16 @@ describe('PostgresState — resume state & cursor persistence', () => {
 
     expect(safeBlockNumber).toBe(0)
   })
+
+  it('uses the default retention for an explicit undefined', async () => {
+    const client = { query: async () => ({ rows: [] }) }
+    const state = new PostgresState(client as any, { unfinalizedBlocksRetention: undefined })
+    const tx = { execute: async () => ({ rowCount: 0 }) }
+
+    const { safeBlockNumber } = await state.saveCursor(tx as any, ctxFor(block(5000), block(6000), []))
+
+    expect(safeBlockNumber).toBe(4000)
+  })
 })
 
 describe('PostgresState — fork', () => {
@@ -279,22 +289,22 @@ describe('PostgresState — cursor key binding', () => {
 
 describe('PostgresState — legacy cursor migration', () => {
   // In-memory sync table keyed by id. SELECTs answer for the id they were queried with; the
-  // migration UPDATE re-keys the legacy rows atomically, honouring its NOT EXISTS guard.
+  // migration statement re-keys the legacy rows atomically, honouring its NOT EXISTS guard.
   function keyedClient(rowsById: Record<string, any[]>) {
     const updates: { params?: unknown[] }[] = []
     const client = {
       query: async (text: string, params?: unknown[]) => {
-        if (text.startsWith('UPDATE')) {
+        if (text.startsWith('WITH moved')) {
           const [newId, oldId] = params as [string, string]
           const legacy = rowsById[oldId] ?? []
 
-          if (rowsById[newId]?.length || !legacy.length) return { rowCount: 0 }
+          if (rowsById[newId]?.length || !legacy.length) return { rows: [{ moved: 0 }] }
 
           updates.push({ params })
           rowsById[newId] = legacy.map((r) => ({ ...r, id: newId }))
           delete rowsById[oldId]
 
-          return { rowCount: legacy.length }
+          return { rows: [{ moved: legacy.length }] }
         }
 
         const id = params?.[0] as string
@@ -360,6 +370,32 @@ describe('PostgresState — legacy cursor migration', () => {
 
     expect(resume).toEqual({ latest: { number: 50, hash: '0x50' }, finalized: null })
     expect(updates).toHaveLength(0)
+  })
+
+  it('stops the start when the migration cannot find a snapshot table', async () => {
+    const created: string[] = []
+    const client = {
+      query: async (text: string) => {
+        if (text.startsWith('WITH moved')) {
+          throw Object.assign(new Error('relation "items__snapshots" does not exist'), { code: '42P01' })
+        }
+        if (text.includes('unnest')) {
+          return { rows: [{ name: '"items__snapshots"' }] }
+        }
+        if (text.includes('CREATE TABLE')) {
+          created.push(text)
+        }
+
+        return { rows: [] }
+      },
+    }
+    const state = new PostgresState(client as any, {})
+    state.bindCursorKey('pipe-x')
+
+    const start = state.getCursor({ logger: testLogger(), snapshotTables: ['"items__snapshots"'] })
+
+    await expect(start).rejects.toMatchObject({ code: '42P01' })
+    expect(created).toEqual([])
   })
 
   it('starts fresh when neither the pipe key nor the legacy key holds a cursor', async () => {
