@@ -53,7 +53,7 @@ describe('labelOf', () => {
     ],
     ['\n      INSERT INTO outbox (route, topic) VALUES (?, ?)', 'insert outbox'],
     ['INSERT OR IGNORE INTO materialized_identity (id) VALUES (?)', 'insert materialized_identity'],
-    ['DELETE FROM outbox WHERE row_id = ?', 'delete outbox'],
+    ['DELETE FROM outbox WHERE row_id BETWEEN ? AND ?', 'delete outbox'],
     ['PRAGMA synchronous = FULL;', 'pragma'],
     ['CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)', 'create'],
   ])('names %j as %j', ([sql, label]) => {

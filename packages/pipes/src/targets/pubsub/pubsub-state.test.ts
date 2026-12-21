@@ -879,6 +879,39 @@ describe('SqlitePubsubState', () => {
       expect(text(pending[0].payload)).toBe('A')
     })
 
+    withStateFile('baselines a materialized row that becomes final after a restart', async ({ openState }) => {
+      const first = await openState()
+      await commit(first.state, {
+        operations: [
+          operation({ id: 'candle-1', mode: 'materialized', blockNumber: 100, payload: encoder.encode('A') }),
+        ],
+        ledger: [block(100)],
+        cursor: block(100),
+        finalized: block(90),
+      })
+      await first.state.close()
+
+      // The restarted producer commits no materialized row before block 100 becomes final.
+      const { state } = await openState()
+      await commit(state, { operations: [], ledger: [], cursor: block(100), finalized: block(100) })
+      await state.compact()
+      await commit(state, {
+        operations: [
+          operation({ id: 'candle-1', mode: 'materialized', blockNumber: 101, payload: encoder.encode('B') }),
+        ],
+        ledger: [block(101)],
+        cursor: block(101),
+        finalized: block(100),
+      })
+      await state.confirm((await state.pending()).map((row) => row.rowId))
+
+      await state.fork([block(100), block(101, 'b')])
+
+      const pending = await state.pending()
+      expect(pending).toHaveLength(1)
+      expect(text(pending[0].payload)).toBe('A')
+    })
+
     withStateFile(
       'drops the baseline of a materialized id whose last finalized revision was a delete',
       async ({ openState }) => {
@@ -1279,54 +1312,102 @@ describe('SqlitePubsubState', () => {
     })
   })
 
-  describe('batched inserts and range-delete confirms', () => {
-    withStateFile(
-      'batches >100 outbox and manifest inserts and coalesces contiguous confirm ranges',
-      async ({ openState }) => {
-        const { state } = await openState()
-        const sharedAttrs = { table: 'instructions', chain: 'solana' }
-        const ops = Array.from({ length: 205 }, (_, i) =>
-          operation({
-            id: `row-${i + 1}`,
-            blockNumber: 100 + Math.floor(i / 50),
-            attributes: sharedAttrs,
-            payload: encoder.encode(`{"i":${i + 1}}`),
-          }),
-        )
+  describe('batched writes', () => {
+    /** A state, and a count of the statements it ran whose SQL text starts with a given prefix. */
+    async function openCounting(openState: OpenState) {
+      const executed: string[] = []
+      const driver = new FaultyDriver()
+      driver.faultOn = (sql) => {
+        executed.push(sql)
 
-        await commit(state, {
-          operations: ops,
-          ledger: [block(100), block(101), block(102), block(103), block(104)],
-          cursor: block(104),
-          finalized: block(99),
+        return undefined
+      }
+      const { state } = await openState({ driver: driver.load })
+
+      return { state, count: (prefix: string) => executed.filter((sql) => sql.startsWith(prefix)).length }
+    }
+
+    function eventRows(count: number): PendingOperation[] {
+      return Array.from({ length: count }, (_, i) =>
+        operation({ id: `row-${i + 1}`, blockNumber: 101, payload: encoder.encode(`{"i":${i + 1}}`) }),
+      )
+    }
+
+    async function commitAt101(state: SqlitePubsubState, operations: PendingOperation[]) {
+      await commit(state, { operations, ledger: [block(100), block(101)], cursor: block(101), finalized: block(90) })
+    }
+
+    withStateFile('writes 205 rows with two 100-row INSERTs and five single ones per table', async ({ openState }) => {
+      const { state, count } = await openCounting(openState)
+
+      await commitAt101(state, eventRows(205))
+
+      expect(count('INSERT INTO outbox')).toBe(7)
+      expect(count('INSERT INTO manifest')).toBe(7)
+      expect(await state.stats()).toEqual({ outbox: 205, manifest: 205 })
+
+      const pending = await state.pending()
+      expect(pending.map((row) => row.id)).toEqual(eventRows(205).map((row) => row.id))
+      expect(pending.map((row) => row.seq)).toEqual(Array.from({ length: 205 }, (_, i) => i + 1))
+      expect(text(pending[204].payload)).toBe('{"i":205}')
+    })
+
+    withStateFile('confirms a whole batch with one DELETE', async ({ openState }) => {
+      const { state, count } = await openCounting(openState)
+      await commitAt101(state, eventRows(205))
+
+      await state.confirm((await state.pending()).map((row) => row.rowId))
+
+      expect(count('DELETE FROM outbox')).toBe(1)
+      expect(await state.pending()).toEqual([])
+    })
+
+    withStateFile('confirms row ids given in any order, with repeats and gaps', async ({ openState }) => {
+      const { state, count } = await openCounting(openState)
+      await commitAt101(state, eventRows(10))
+      const rowIds = (await state.pending()).map((row) => row.rowId)
+
+      await state.confirm([rowIds[6], rowIds[1], rowIds[2], rowIds[1], rowIds[8]])
+
+      // Rows 2-3, row 7 and row 9 make three ranges.
+      expect(count('DELETE FROM outbox')).toBe(3)
+      expect((await state.pending()).map((row) => row.id)).toEqual([
+        'row-1',
+        'row-4',
+        'row-5',
+        'row-6',
+        'row-8',
+        'row-10',
+      ])
+    })
+
+    withStateFile('checks a materialized revision against the earlier rows of its own batch', async ({ openState }) => {
+      const { state } = await openState()
+      const candle = (token: string) => operation({ id: 'candle-1', mode: 'materialized', attributes: { token } })
+
+      await expect(
+        commitAt101(state, [operation({ id: 'evt-1' }), candle('A'), operation({ id: 'evt-2' }), candle('B')]),
+      ).rejects.toMatchObject({ code: PUBSUB_ERROR_CODES.MATERIALIZED_ID_MOVED })
+    })
+
+    withStateFile('keeps the first inverse of an id that one batch writes twice', async ({ openState }) => {
+      const { state } = await openState()
+      const candle = (inverse: string) =>
+        operation({
+          id: 'candle-1',
+          mode: 'materialized',
+          blockNumber: 101,
+          inverse: { op: 'upsert', payload: encoder.encode(inverse) },
         })
 
-        const pending = await state.pending()
-        expect(pending).toHaveLength(205)
-        expect(await state.stats()).toEqual({ outbox: 205, manifest: 205 })
+      await commitAt101(state, [candle('FIRST'), candle('SECOND')])
+      await state.confirm((await state.pending()).map((row) => row.rowId))
 
-        // Confirm two disjoint ranges + a single row to exercise both BETWEEN and = paths.
-        await state.confirm([
-          ...pending.slice(0, 100).map((r) => r.rowId),
-          pending[105].rowId,
-          ...pending.slice(110, 200).map((r) => r.rowId),
-        ])
+      await state.fork([block(100), block(101, 'b')])
 
-        const remaining = await state.pending()
-        expect(remaining).toHaveLength(14)
-        await state.confirm(remaining.map((r) => r.rowId))
-        expect(await state.pending()).toEqual([])
-
-        // Advancing finality on an event-only state folds and compacts cleanly without materialized/inverse scans.
-        await commit(state, {
-          operations: [],
-          ledger: [],
-          cursor: block(104),
-          finalized: block(104),
-        })
-        await state.compact()
-        expect(await state.stats()).toEqual({ outbox: 0, manifest: 0 })
-      },
-    )
+      const pending = await state.pending()
+      expect(pending).toHaveLength(1)
+      expect(text(pending[0].payload)).toBe('FIRST')
+    })
   })
 })
