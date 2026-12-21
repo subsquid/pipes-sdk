@@ -11,7 +11,7 @@ import { DrizzleTracker } from './drizzle-tracker.js'
 import { POSTGRES_ERROR_CODES, PostgresTargetError } from './errors.js'
 import { PostgresState, StateOptions } from './postgres-state.js'
 import { isTransientPgError } from './retry.js'
-import { asSetupRefusal, orderTablesForDelete } from './rollback.js'
+import { asSetupRefusal, literal, orderTablesForDelete } from './rollback.js'
 
 export type Transaction = PgTransaction<NodePgQueryResultHKT, any, any>
 
@@ -20,7 +20,9 @@ export type Transaction = PgTransaction<NodePgQueryResultHKT, any, any>
  *
  * @param options - Configuration options
  * @param options.db - Drizzle database instance
- * @param options.tables - Array of Drizzle tables that will be used for tracking rollbacks
+ * @param options.tables - Array of Drizzle tables that will be used for tracking rollbacks. Several
+ * pipes can write one table, but each row must have only one writer pipe: a fork of a pipe resets
+ * each row that it wrote, and with it the changes that another pipe made to that row.
  * @param options.onStart - Optional callback that runs before processing starts
  * @param options.onData - Callback that processes each batch of data within a transaction
  * @param options.onBeforeRollback - Optional callback that runs before a rollback is performed
@@ -85,17 +87,18 @@ export function drizzleTarget<T>({
       // so progress is isolated per pipe. Must run before getCursor so read and write agree.
       state.bindCursorKey(id)
 
-      const cursor = await state.getCursor({
-        logger,
-      })
-
-      await onStart?.({ db })
-
       for (const table of sortedTables) {
         tracker.add(table)
       }
 
-      const setup = tracker.setupSQL(cursor?.finalized?.number)
+      const cursor = await state.getCursor({
+        logger,
+        snapshotTables: tracker.snapshotTables(),
+      })
+
+      await onStart?.({ db })
+
+      const setup = tracker.setupSQL({ pipeId: state.cursorKey, finalizedBlock: cursor?.finalized?.number })
 
       // A snapshot table rebuild must see the rows that writers committed after this transaction began.
       const triggerSetupConfig: PgTransactionConfig = { ...config, isolationLevel: 'read committed' }
@@ -152,6 +155,7 @@ export function drizzleTarget<T>({
                 await tx.execute(`
                   SET LOCAL sqd.snapshot_enabled = ${snapshotEnabled};
                   SET LOCAL sqd.snapshot_block_number = ${ctx.stream.state.current.number};
+                  SET LOCAL sqd.snapshot_pipe_id = ${literal(state.cursorKey)};
                 `)
 
                 await target.measure('data handler', async (profiler) => {
@@ -170,7 +174,7 @@ export function drizzleTarget<T>({
                   logger.debug(`Safe block number updated to ${safeBlockNumber}`)
 
                   await target.measure({ name: 'cleanup snapshots', labels: 'db' }, () => {
-                    return tracker.cleanup(tx, safeBlockNumber)
+                    return tracker.cleanup(tx, state.cursorKey, safeBlockNumber)
                   })
                 }
               }, config),
@@ -193,7 +197,7 @@ export function drizzleTarget<T>({
 
       await db.transaction(async (tx) => {
         await onBeforeRollback?.({ tx, cursor })
-        await tracker.fork(tx, cursor)
+        await tracker.fork(tx, state.cursorKey, cursor)
         await state.saveForkCursor(tx, cursor)
         // Drop the now-dead sync rows above the safe cursor so the resume row stays the last write
         // and reprocessing can re-insert those block numbers without a primary-key collision.

@@ -29,14 +29,11 @@ describe('PostgresTargetError', () => {
     }
   })
 
-  it('PostgresState with non-positive retention throws RETENTION_INVALID (E2102)', () => {
-    try {
-      new PostgresState({} as any, { unfinalizedBlocksRetention: -1 })
-      throw new Error('expected throw')
-    } catch (e) {
-      expect(e).toBeInstanceOf(PostgresTargetError)
-      expect((e as PostgresTargetError).code).toBe(POSTGRES_ERROR_CODES.RETENTION_INVALID)
-    }
+  it.each([0, -1, 1.5, NaN, Infinity])('PostgresState refuses a retention of %s (E2102)', (retention) => {
+    const create = () => new PostgresState({} as any, { unfinalizedBlocksRetention: retention })
+
+    expect(create).toThrow(PostgresTargetError)
+    expect(create).toThrow(expect.objectContaining({ code: POSTGRES_ERROR_CODES.RETENTION_INVALID }))
   })
 
   it('buildSnapshotPlan on a table without a primary key throws MISSING_PRIMARY_KEY (E2105)', () => {

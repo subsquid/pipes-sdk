@@ -32,6 +32,12 @@ describe('CursorKey', () => {
     expect(() => key.bind('  ')).toThrow(expect.objectContaining({ code: 'E0001' }))
   })
 
+  // A blank key is no key: a target can also give the empty string a meaning of its own.
+  it('refuses to bind a blank explicit id', () => {
+    expect(() => new CursorKey('').bind('pipe-x')).toThrow(expect.objectContaining({ code: 'E0001' }))
+    expect(() => new CursorKey(' ').bind('pipe-x')).toThrow(expect.objectContaining({ code: 'E0001' }))
+  })
+
   it('honours a custom default', () => {
     const key = new CursorKey(undefined, 'custom-default')
 

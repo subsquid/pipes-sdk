@@ -283,7 +283,7 @@ known-suspect in the current implementation (see gap register).
 | INV-2, INV-12 (floor) | CT-1/2 | C | adversarial regression/genesis tests; source, cache and class-T fork tests split a response without the finalized header against `F`, also when the cache delivered `F`; class T keeps the current floor at a fork |
 | INV-10 (frame condition) | CT-1 | P | CT-1 S1: a restart with nothing left to read leaves the class-K store byte-identical, the reads of the class-T and class-A stores unchanged, and the class-C state and bus unchanged; no idle soak (CT-7) |
 | INV-13, INV-14 (fork safety) | CT-3 | C | at batch boundaries; mid-flush U; the fork search stops at `F`, and the pipe halts before the sink removes data (WP-44) |
-| INV-15, INV-35, LIV-10 (isolation) | CT-8 | U ⚠ | no co-resident/dual-instance tests; the Parquet binding's refusal of a directory under another key's state is unit-tested, two first runs started together pass it (ADR-16) |
+| INV-15, INV-35, LIV-10 (isolation) | CT-8 | P ⚠ | fork, retention and set-up of two pipes on one tracked table are tested for class T; no co-resident tests for the other classes, and no dual-instance tests; the Parquet binding's refusal of a directory under another key's state is unit-tested, two first runs started together pass it (ADR-16) |
 | INV-21, INV-23 (fidelity, selection) | CT-5 | C | validator fixtures incl. chain edge shapes |
 | INV-22 (determinism) | CT-1 | P | CT-1 S1: two runs under different response partitionings commit the same rows (class K); no cross-implementation diff |
 | INV-30…INV-32 (reporting) | CT-1/4 | P ⚠ | metric registration tested; honesty cross-check U; OB signals unimplemented, OB-13 log-only (GAP-28) |

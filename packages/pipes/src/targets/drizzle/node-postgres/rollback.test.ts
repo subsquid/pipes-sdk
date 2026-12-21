@@ -130,10 +130,10 @@ describe('generateTriggerSQL', () => {
       itemValue: integer().notNull(),
     })
 
-    const sql = generateTriggerSQL(buildSnapshotPlan(items, resolver('snake_case')))
+    const sql = generateTriggerSQL(buildSnapshotPlan(items, resolver('snake_case')), 'pipe-a')
 
-    expect(sql).toContain('VALUES (NEW."item_id", NEW."item_value", block_num, \'INSERT\')')
-    expect(sql).toContain('VALUES (OLD."item_id", OLD."item_value", block_num, TG_OP)')
+    expect(sql).toContain('VALUES (NEW."item_id", NEW."item_value", block_num, \'INSERT\', pipe_id)')
+    expect(sql).toContain('VALUES (OLD."item_id", OLD."item_value", block_num, TG_OP, pipe_id)')
     expect(sql).not.toContain('itemId')
     expect(sql).not.toContain('itemValue')
   })
@@ -144,7 +144,7 @@ describe('generateTriggerSQL', () => {
       itemValue: integer('item_value').notNull(),
     })
 
-    expect(generateTriggerSQL(buildSnapshotPlan(items, resolver()))).toMatchInlineSnapshot(`
+    expect(generateTriggerSQL(buildSnapshotPlan(items, resolver()), 'pipe-a')).toMatchInlineSnapshot(`
       "
       -- ===== SNAPSHOT SETUP FOR items__snapshots =====
 
@@ -152,9 +152,11 @@ describe('generateTriggerSQL', () => {
       DECLARE
         tracked regclass := to_regclass('"items"');
         snapshot regclass := to_regclass('"items__snapshots"');
-        expected_key name[] := ARRAY['___sqd__block_number', 'item_id']::name[];
+        expected_key name[] := ARRAY['___sqd__pipe_id', '___sqd__block_number', 'item_id']::name[];
         snapshot_columns name[] := ARRAY['item_id', 'item_value']::name[];
-        system_columns name[] := ARRAY['___sqd__operation', '___sqd__block_number']::name[];
+        system_columns name[] := ARRAY['___sqd__operation', '___sqd__block_number', '___sqd__pipe_id']::name[];
+        -- Each snapshot table has these two, also one from before the pipe column.
+        marker_columns name[] := ARRAY['___sqd__operation', '___sqd__block_number']::name[];
         restored_columns name[] := ARRAY['item_id', 'item_value']::name[];
         add_columns text[] := ARRAY['ADD COLUMN "item_id" integer', 'ADD COLUMN "item_value" integer']::text[];
         create_table text := 'CREATE TABLE "items__snapshots" (
@@ -162,12 +164,15 @@ describe('generateTriggerSQL', () => {
         "item_value" integer,
         "___sqd__operation" TEXT NOT NULL,
         "___sqd__block_number" BIGINT NOT NULL,
-        PRIMARY KEY ("___sqd__block_number","item_id")
+        "___sqd__pipe_id" TEXT NOT NULL DEFAULT '''',
+        PRIMARY KEY ("___sqd__pipe_id","___sqd__block_number","item_id")
       )';
         identity_prefix text := 'sqd:attnum=';
-        live_rows text := 'true';
-        before_images text := 'true AND "___sqd__operation" <> ''INSERT''';
+        live_rows text := '(true OR NOT "___sqd__pipe_id" IN (''pipe-a'', ''''))';
+        before_images text := '(true OR NOT "___sqd__pipe_id" IN (''pipe-a'', '''')) AND "___sqd__operation" <> ''INSERT''';
+        own_before_images text := '"___sqd__pipe_id" IN (''pipe-a'', '''') AND true AND "___sqd__operation" <> ''INSERT''';
         key_match text := 't."item_id" = s."item_id"';
+        key_change text;
         key_columns name[];
         missing_columns name[];
         missing_add text[];
@@ -185,11 +190,28 @@ describe('generateTriggerSQL', () => {
       BEGIN
         IF snapshot IS NOT NULL THEN
           IF snapshot = tracked OR (SELECT count(*) FROM pg_attribute a
-            WHERE a.attrelid = snapshot AND a.attname = ANY (system_columns) AND NOT a.attisdropped) < 2
+            WHERE a.attrelid = snapshot AND a.attname = ANY (marker_columns) AND NOT a.attisdropped) < 2
           THEN
             RAISE EXCEPTION 'The snapshot table name of % finds the table %, which is not a snapshot table. Postgres cuts a name at 63 bytes, so the snapshot table name of a long table name can find the tracked table. Give the tracked table a shorter name, or rename the other table.',
               tracked, snapshot
               USING ERRCODE = 'E2112';
+          END IF;
+
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_attribute a WHERE a.attrelid = snapshot AND a.attname = '___sqd__pipe_id' AND NOT a.attisdropped
+          ) THEN
+            EXECUTE format('ALTER TABLE %s ADD COLUMN %s', snapshot, '"___sqd__pipe_id" TEXT NOT NULL DEFAULT ''''');
+
+            FOR key_change IN
+              SELECT format('ALTER TABLE %s DROP CONSTRAINT %I, ADD PRIMARY KEY (%I, %s)', snapshot, c.conname, '___sqd__pipe_id',
+                string_agg(quote_ident(a.attname), ', ' ORDER BY array_position(c.conkey, a.attnum)))
+              FROM pg_constraint c
+              JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+              WHERE c.conrelid = snapshot AND c.contype = 'p'
+              GROUP BY c.conname
+            LOOP
+              EXECUTE key_change;
+            END LOOP;
           END IF;
 
           SELECT array_agg(a.attname) INTO key_columns
@@ -307,7 +329,7 @@ describe('generateTriggerSQL', () => {
 
         EXECUTE format(
           'SELECT array_remove(ARRAY[%s]::text[], NULL), max(%I) FROM %s WHERE %s AND (%s)',
-          null_cases, '___sqd__block_number', snapshot, before_images, null_filter
+          null_cases, '___sqd__block_number', snapshot, own_before_images, null_filter
         ) INTO null_columns, null_block;
 
         IF null_block IS NOT NULL THEN
@@ -320,22 +342,24 @@ describe('generateTriggerSQL', () => {
 
 
       CREATE OR REPLACE FUNCTION maybe_snapshot_items() RETURNS trigger AS $sqd$
+      #variable_conflict use_column
       DECLARE
         snapshot_enabled BOOLEAN := COALESCE(NULLIF(current_setting('sqd.snapshot_enabled', true), '')::boolean, false);
         block_num BIGINT := COALESCE(NULLIF(current_setting('sqd.snapshot_block_number', true), '')::BIGINT, -1);
+        pipe_id TEXT := COALESCE(current_setting('sqd.snapshot_pipe_id', true), '');
       BEGIN
          IF snapshot_enabled = true THEN
            IF TG_OP = 'INSERT' THEN
               -- No prior value exists; record the key under 'INSERT' so undo drops the row.
-              INSERT INTO "items__snapshots" ("item_id", "item_value", "___sqd__block_number", "___sqd__operation")
-              VALUES (NEW."item_id", NEW."item_value", block_num, 'INSERT')
-              ON CONFLICT ("___sqd__block_number","item_id") DO NOTHING;
+              INSERT INTO "items__snapshots" ("item_id", "item_value", "___sqd__block_number", "___sqd__operation", "___sqd__pipe_id")
+              VALUES (NEW."item_id", NEW."item_value", block_num, 'INSERT', pipe_id)
+              ON CONFLICT ("___sqd__pipe_id","___sqd__block_number","item_id") DO NOTHING;
            ELSE
               -- UPDATE/DELETE: keep the before-image (OLD) so undo restores the pre-change row.
               -- DO NOTHING preserves the earliest before-image when a row changes twice in one block.
-              INSERT INTO "items__snapshots" ("item_id", "item_value", "___sqd__block_number", "___sqd__operation")
-              VALUES (OLD."item_id", OLD."item_value", block_num, TG_OP)
-              ON CONFLICT ("___sqd__block_number","item_id") DO NOTHING;
+              INSERT INTO "items__snapshots" ("item_id", "item_value", "___sqd__block_number", "___sqd__operation", "___sqd__pipe_id")
+              VALUES (OLD."item_id", OLD."item_value", block_num, TG_OP, pipe_id)
+              ON CONFLICT ("___sqd__pipe_id","___sqd__block_number","item_id") DO NOTHING;
            END IF;
          END IF;
 
@@ -366,11 +390,13 @@ describe('set-up checks', () => {
   const plan = buildSnapshotPlan(items, resolver())
 
   it('count each row as undo data when the finalized block is not known', () => {
-    expect(generateTriggerSQL(plan)).toContain(`live_rows text := 'true';`)
+    expect(generateTriggerSQL(plan, 'pipe-a')).toContain(`live_rows text := '(true OR `)
   })
 
-  it('count only the rows above the finalized block', () => {
-    expect(generateTriggerSQL(plan, 100)).toContain(`live_rows text := '"___sqd__block_number" > 100';`)
+  it('count the own rows above the finalized block and all rows of other pipes', () => {
+    expect(generateTriggerSQL(plan, 'pipe-a', 100)).toContain(
+      `live_rows text := '("___sqd__block_number" > 100 OR NOT "___sqd__pipe_id" IN (''pipe-a'', ''''))';`,
+    )
   })
 
   it('lock each tracked table in one statement', () => {
@@ -416,13 +442,13 @@ describe('fork statements', () => {
   })
 
   it('drops rows whose earliest snapshot above the fork is an INSERT', () => {
-    expect(generateForkDeleteSQL(buildSnapshotPlan(items, resolver('snake_case')), 7)).toMatchInlineSnapshot(`
+    expect(generateForkDeleteSQL(buildSnapshotPlan(items, resolver('snake_case')), 'pipe-a', 7)).toMatchInlineSnapshot(`
       "
       DELETE FROM "items" t
       USING (
         SELECT DISTINCT ON ("item_id") "item_id", "___sqd__operation"
         FROM "items__snapshots"
-        WHERE "___sqd__block_number" > 7
+        WHERE "___sqd__pipe_id" IN ('pipe-a', '') AND "___sqd__block_number" > 7
         ORDER BY "item_id", "___sqd__block_number" ASC
       ) s
       WHERE s."___sqd__operation" = 'INSERT' AND t."item_id" = s."item_id";"
@@ -430,14 +456,16 @@ describe('fork statements', () => {
   })
 
   it('restores before-images without routing values through the ORM', () => {
-    expect(generateForkRestoreSQL(buildSnapshotPlan(items, resolver('snake_case')), 7)).toMatchInlineSnapshot(`
+    expect(
+      generateForkRestoreSQL(buildSnapshotPlan(items, resolver('snake_case')), 'pipe-a', 7),
+    ).toMatchInlineSnapshot(`
       "
       INSERT INTO "items" ("item_id", "item_value")
       SELECT "item_id", "item_value"
       FROM (
         SELECT DISTINCT ON ("item_id") *
         FROM "items__snapshots"
-        WHERE "___sqd__block_number" > 7
+        WHERE "___sqd__pipe_id" IN ('pipe-a', '') AND "___sqd__block_number" > 7
         ORDER BY "item_id", "___sqd__block_number" ASC
       ) s
       WHERE s."___sqd__operation" <> 'INSERT'
@@ -453,7 +481,7 @@ describe('fork statements', () => {
       doubled: integer('doubled').generatedAlwaysAs(sql`"amount" * 2`),
     })
 
-    const sql_ = generateForkRestoreSQL(buildSnapshotPlan(gen, resolver()), 1)
+    const sql_ = generateForkRestoreSQL(buildSnapshotPlan(gen, resolver()), 'pipe-a', 1)
 
     expect(sql_).not.toContain('doubled')
     expect(sql_).toContain('INSERT INTO "gen" ("id", "amount")')
@@ -466,7 +494,7 @@ describe('fork statements', () => {
       amount: integer('amount').notNull(),
     })
 
-    expect(generateForkRestoreSQL(buildSnapshotPlan(ident, resolver()), 1)).toContain(
+    expect(generateForkRestoreSQL(buildSnapshotPlan(ident, resolver()), 'pipe-a', 1)).toContain(
       'INSERT INTO "ident" ("id", "amount") OVERRIDING SYSTEM VALUE',
     )
   })
@@ -477,7 +505,7 @@ describe('fork statements', () => {
       primaryKey({ columns: [t.from, t.to] }),
     ])
 
-    expect(generateForkRestoreSQL(buildSnapshotPlan(edges, resolver()), 1)).toContain(
+    expect(generateForkRestoreSQL(buildSnapshotPlan(edges, resolver()), 'pipe-a', 1)).toContain(
       'ON CONFLICT ("from", "to") DO NOTHING',
     )
   })

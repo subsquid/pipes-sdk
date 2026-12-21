@@ -139,8 +139,15 @@ A weaker level does not guarantee serial equivalence with other writers. Stateme
 one batch can observe different snapshots. Concurrent updates can be lost. The undo log
 can then record a history that has no serial equivalent. Undo log: per tracked
 table a `<table>__snapshots` before/after-image table + row trigger, gated per
-transaction to unfinalized blocks; fork replays images newest-first. Retention:
-P-PG-UNFINALIZED-RETENTION blocks of snapshots. Legacy migration: single guarded
+transaction to unfinalized blocks; fork replays images newest-first. Each record carries
+the cursor key of its pipe (`___sqd__pipe_id`, first in the primary key), and fork
+and retention act on the bound key only (INV-35). The set-up keeps the records of other keys:
+it rebuilds the table only when it holds none of them. A record from before
+this column has an empty key, and every pipe on the table treats it as its own. Pipes on
+one table must write disjoint rows: a fork resets each row that its pipe wrote. A legacy
+cursor migration moves the records of the legacy key in the same statement. Retention:
+P-PG-UNFINALIZED-RETENTION blocks of snapshots, a positive integer; it never removes the
+cursor of the current commit. Legacy migration: single guarded
 `UPDATE` (atomic).
 
 **IB-22 — Parquet binding (class K).** State sidecar `_sqd_parquet_state.<id>.json`

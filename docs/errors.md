@@ -459,9 +459,9 @@ The `db` passed to `drizzleTarget` has no underlying client (`$client`).
 
 ### E2102 · Invalid retention
 
-`unfinalizedBlocksRetention` is not a positive number.
+`unfinalizedBlocksRetention` is not a positive integer.
 
-**Fix** — set it to a value greater than 0.
+**Fix** — set it to an integer greater than 0, or remove it to use the default of 1000 blocks.
 
 ### E2103 · Advisory lock not acquired
 
@@ -510,6 +510,9 @@ The `<table>__snapshots` table of a tracked table has a different set of primary
 tracked table needs, and it holds undo data for unfinalized blocks. The target makes the snapshot
 table again only when it holds no undo data, because that deletes the data. The pipe stops at its
 start and changes nothing.
+
+The undo data of each other pipe that writes the table also counts, for final blocks too. This includes
+a pipe that does not run any more.
 
 **Fix** — restore the previous primary key of the tracked table. As an alternative, delete all rows of
 the snapshot table and start the pipe again. After the delete, a fork cannot undo the writes of the
@@ -560,6 +563,10 @@ after a schema change:
 2. If the migration removed a column and added it again with the same name, drop that column from
    the snapshot table.
 3. Start the pipe. The target adds the column again, fills it, and writes the comments.
+
+The first start on an SDK version that records the pipe of each undo record adds the column
+`___sqd__pipe_id` to the snapshot table. This start also needs the owner of the snapshot table. If
+several pipes write one table, upgrade all of them together.
 
 ### E2112 · Snapshot table name finds a different table
 

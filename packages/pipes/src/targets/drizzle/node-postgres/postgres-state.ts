@@ -19,6 +19,7 @@ import { Transaction } from '~/targets/drizzle/node-postgres/drizzle-target.js'
 import { syncTable, tableNotExists } from '~/targets/drizzle/node-postgres/tables.js'
 
 import { POSTGRES_ERROR_CODES, PostgresTargetError } from './errors.js'
+import { SNAPSHOT_BLOCK_COLUMN, SNAPSHOT_OPERATION_COLUMN, SNAPSHOT_PIPE_COLUMN } from './rollback.js'
 
 type DeleteResult = {
   rowCount: number
@@ -86,8 +87,14 @@ export type StateOptions = {
    */
   id?: string
 
+  /**
+   * How many blocks below the finalized block keep their cursors and undo records.
+   * A positive integer, in blocks. Defaults to 1000.
+   */
   unfinalizedBlocksRetention?: number
 }
+
+const DEFAULT_RETENTION = 1000
 
 export class PostgresState {
   options: Required<StateOptions>
@@ -108,14 +115,18 @@ export class PostgresState {
     this.options = {
       schema: 'public',
       table: 'sync',
-      unfinalizedBlocksRetention: 1000,
       ...options,
       // override after spread so an explicit `undefined` cannot clobber the default
       id: options?.id ?? LEGACY_DEFAULT_CURSOR_ID,
+      unfinalizedBlocksRetention: options?.unfinalizedBlocksRetention ?? DEFAULT_RETENTION,
     }
 
-    if (this.options?.unfinalizedBlocksRetention && this.options?.unfinalizedBlocksRetention <= 0) {
-      throw new PostgresTargetError(POSTGRES_ERROR_CODES.RETENTION_INVALID, 'Retention strategy must be greater than 0')
+    const retention = this.options.unfinalizedBlocksRetention
+    if (!Number.isInteger(retention) || retention <= 0) {
+      throw new PostgresTargetError(
+        POSTGRES_ERROR_CODES.RETENTION_INVALID,
+        `unfinalizedBlocksRetention must be a positive integer, but it is ${retention}`,
+      )
     }
 
     this.#key = new CursorKey(options?.id)
@@ -136,7 +147,7 @@ export class PostgresState {
     this.#key.bind(sourceId)
   }
 
-  /** The id every sync row is keyed by. Exposed for tests. */
+  /** The id that keys every sync row and every undo record of this pipe. */
   get cursorKey(): string {
     return this.#key.value
   }
@@ -210,9 +221,12 @@ export class PostgresState {
       logger.debug(`Cleaning up old offsets less than ${safeBlockNumber} block for ${this.#key.value} row...`)
 
       const res = await parentSpan.measure({ name: 'cleanup cursors', labels: 'db' }, async () => {
+        // The second bound keeps the cursor of this batch: at block 0 the safe block is the current block.
         return tx.execute<DeleteResult>(sql`
           DELETE FROM ${sql.raw(this.#sync.fqnName)}
-          WHERE "id" = ${this.#key.value} AND "current_number" <= ${safeBlockNumber}
+          WHERE "id" = ${this.#key.value}
+            AND "current_number" <= ${safeBlockNumber}
+            AND "current_number" < ${current.number}
         `)
       })
 
@@ -226,12 +240,17 @@ export class PostgresState {
     }
   }
 
-  async getCursor({ logger }: { logger: Logger }): Promise<TargetState | undefined> {
+  /** `snapshotTables` hold the undo records that a legacy cursor migration moves with the cursor. */
+  async getCursor({
+    logger,
+    snapshotTables = [],
+  }: {
+    logger: Logger
+    snapshotTables?: string[]
+  }): Promise<TargetState | undefined> {
+    let primary: TargetState | undefined
     try {
-      const primary = await this.#readLatest()
-      if (primary) return primary
-
-      return await this.#migrateLegacyCursor(logger)
+      primary = await this.#readLatest()
     } catch (e) {
       if (!tableNotExists(e)) {
         throw e
@@ -240,9 +259,16 @@ export class PostgresState {
       logger.debug(`Creating table ${this.#sync.fqnName} for state management...`)
       await doWithRetry(() => this.client.query(syncTable(this.#sync)))
       logger.debug(`Table ${this.#sync.fqnName} created!`)
+
+      return
     }
 
-    return
+    if (primary) {
+      return primary
+    }
+
+    // Outside the try: a snapshot table that the migration cannot find must stop the start, not reset the cursor.
+    return this.#migrateLegacyCursor(logger, snapshotTables)
   }
 
   async #readLatest(): Promise<TargetState | undefined> {
@@ -295,19 +321,34 @@ export class PostgresState {
    * the rows and the others match nothing and start fresh. Skipped when an explicit `options.id`
    * is set — a pinned key either already holds its own rows or deliberately names a fresh cursor,
    * and inheriting the shared legacy cursor would be wrong.
+   *
+   * The same statement moves the undo records of the legacy key, so a failed start cannot leave
+   * them behind. A snapshot table without the pipe column holds no such records.
    */
-  async #migrateLegacyCursor(logger: Logger): Promise<TargetState | undefined> {
+  async #migrateLegacyCursor(logger: Logger, snapshotTables: string[]): Promise<TargetState | undefined> {
     if (this.#key.isExplicit || this.#key.value === LEGACY_DEFAULT_CURSOR_ID) return
 
-    const res = await this.client.query<{ rowCount?: number }>(
-      `UPDATE ${this.#sync.fqnName} SET id = $1
-       WHERE id = $2 AND NOT EXISTS (SELECT 1 FROM ${this.#sync.fqnName} WHERE id = $1)`,
+    const keyed = snapshotTables.length ? await this.#keyedSnapshotTables(snapshotTables) : []
+    const pipe = `"${SNAPSHOT_PIPE_COLUMN}"`
+    const undoMoves = keyed.map(
+      (table, i) => `,
+       undo_${i} AS (UPDATE ${table} SET ${pipe} = $1 WHERE ${pipe} = $2 AND EXISTS (SELECT 1 FROM moved))`,
+    )
+
+    const res = await this.client.query<SelectResult<{ moved: number }>>(
+      `WITH moved AS (
+         UPDATE ${this.#sync.fqnName} SET id = $1
+         WHERE id = $2 AND NOT EXISTS (SELECT 1 FROM ${this.#sync.fqnName} WHERE id = $1)
+         RETURNING 1
+       )${undoMoves.join('')}
+       SELECT count(*)::int AS moved FROM moved`,
       [this.#key.value, LEGACY_DEFAULT_CURSOR_ID],
     )
-    if (!res.rowCount) return
+    const moved = res.rows[0]?.moved ?? 0
+    if (!moved) return
 
     logger.warn(
-      `Found ${res.rowCount} sync row(s) under the legacy default id "${LEGACY_DEFAULT_CURSOR_ID}" in ` +
+      `Found ${moved} sync row(s) under the legacy default id "${LEGACY_DEFAULT_CURSOR_ID}" in ` +
         `${this.#sync.fqnName}; migrated them to this pipe's id "${this.#key.value}" and resuming from the ` +
         `migrated cursor. If several pipes shared this table under the legacy default, this cursor belonged ` +
         `to only one of them — pin an explicit id per pipe before upgrading the rest, and reset this pipe's ` +
@@ -315,6 +356,21 @@ export class PostgresState {
     )
 
     return this.#readLatest()
+  }
+
+  /** Only tables with all the marker columns: the set-up accepts them, so it cannot refuse a table that this start changed. */
+  async #keyedSnapshotTables(tables: string[]): Promise<string[]> {
+    const markers = [SNAPSHOT_PIPE_COLUMN, SNAPSHOT_BLOCK_COLUMN, SNAPSHOT_OPERATION_COLUMN]
+    const { rows } = await this.client.query<SelectResult<{ name: string }>>(
+      `SELECT t.name FROM unnest($1::text[]) AS t(name)
+       WHERE (
+         SELECT count(*) FROM pg_attribute a
+         WHERE a.attrelid = to_regclass(t.name) AND a.attname = ANY ($2::name[]) AND NOT a.attisdropped
+       ) = cardinality($2::name[])`,
+      [tables, markers],
+    )
+
+    return rows.map((row) => row.name)
   }
 
   /** Persist the fork commit point; each sync row holds only the chain fragment since the previous row. */
