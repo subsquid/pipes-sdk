@@ -1278,4 +1278,55 @@ describe('SqlitePubsubState', () => {
       expect((await state.getCursor())?.latest).toEqual(block(101))
     })
   })
+
+  describe('batched inserts and range-delete confirms', () => {
+    withStateFile(
+      'batches >100 outbox and manifest inserts and coalesces contiguous confirm ranges',
+      async ({ openState }) => {
+        const { state } = await openState()
+        const sharedAttrs = { table: 'instructions', chain: 'solana' }
+        const ops = Array.from({ length: 205 }, (_, i) =>
+          operation({
+            id: `row-${i + 1}`,
+            blockNumber: 100 + Math.floor(i / 50),
+            attributes: sharedAttrs,
+            payload: encoder.encode(`{"i":${i + 1}}`),
+          }),
+        )
+
+        await commit(state, {
+          operations: ops,
+          ledger: [block(100), block(101), block(102), block(103), block(104)],
+          cursor: block(104),
+          finalized: block(99),
+        })
+
+        const pending = await state.pending()
+        expect(pending).toHaveLength(205)
+        expect(await state.stats()).toEqual({ outbox: 205, manifest: 205 })
+
+        // Confirm two disjoint ranges + a single row to exercise both BETWEEN and = paths.
+        await state.confirm([
+          ...pending.slice(0, 100).map((r) => r.rowId),
+          pending[105].rowId,
+          ...pending.slice(110, 200).map((r) => r.rowId),
+        ])
+
+        const remaining = await state.pending()
+        expect(remaining).toHaveLength(14)
+        await state.confirm(remaining.map((r) => r.rowId))
+        expect(await state.pending()).toEqual([])
+
+        // Advancing finality on an event-only state folds and compacts cleanly without materialized/inverse scans.
+        await commit(state, {
+          operations: [],
+          ledger: [],
+          cursor: block(104),
+          finalized: block(104),
+        })
+        await state.compact()
+        expect(await state.stats()).toEqual({ outbox: 0, manifest: 0 })
+      },
+    )
+  })
 })

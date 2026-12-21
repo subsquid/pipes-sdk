@@ -200,6 +200,39 @@ function lockedError(path: string, cause: unknown): PubsubTargetError {
   ])
 }
 
+const OUTBOX_INSERT_BATCH_SIZE = 100
+const OUTBOX_INSERT_SQL =
+  'INSERT INTO outbox (route, topic, op, id, ordering_key, seq, attributes, payload, block_number) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+const OUTBOX_BATCH_INSERT_SQL =
+  'INSERT INTO outbox (route, topic, op, id, ordering_key, seq, attributes, payload, block_number) VALUES ' +
+  Array.from({ length: OUTBOX_INSERT_BATCH_SIZE }, () => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ')
+const MANIFEST_INSERT_SQL =
+  'INSERT INTO manifest (route, topic, ordering_key, seq, block_number, mode, op, id, attributes, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+const MANIFEST_BATCH_INSERT_SQL =
+  'INSERT INTO manifest (route, topic, ordering_key, seq, block_number, mode, op, id, attributes, payload) VALUES ' +
+  Array.from({ length: OUTBOX_INSERT_BATCH_SIZE }, () => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ')
+
+function coalesceRowIdRanges(rowIds: number[]): [lo: number, hi: number][] {
+  const sorted = [...rowIds].sort((a, b) => a - b)
+  const ranges: [number, number][] = []
+  let lo = sorted[0]!
+  let hi = lo
+
+  for (let i = 1; i < sorted.length; i++) {
+    const next = sorted[i]!
+    if (next <= hi + 1) {
+      if (next > hi) hi = next
+    } else {
+      ranges.push([lo, hi])
+      lo = next
+      hi = next
+    }
+  }
+  ranges.push([lo, hi])
+
+  return ranges
+}
+
 /**
  * The seam the storage-fault suites inject a driver through — a full or failing volume cannot
  * be staged against a real file. Symbol-keyed so it stays out of the option surface consumers
@@ -265,6 +298,10 @@ export class SqlitePubsubState implements PubsubState {
   #compaction?: NodeJS.Immediate
   /** The last sequence number handed out in the open write transaction, not yet stored. */
   #stagedSeq?: number
+  /** Whether any `materialized` manifest row may exist above `#foldedThrough`. */
+  #hasMaterializedManifest = false
+  /** Whether any `rollback_inverse` row may exist on disk. */
+  #hasInverseRows = false
 
   constructor(options: SqlitePubsubStateOptions) {
     this.#options = options
@@ -350,6 +387,12 @@ export class SqlitePubsubState implements PubsubState {
 
         // A previous run may have stopped before compaction caught up.
         this.#foldedThrough = Number(this.getMetaSync(META_FOLDED_THROUGH) ?? '-1')
+        this.#hasMaterializedManifest = Boolean(
+          db.get("SELECT 1 FROM manifest WHERE mode = 'materialized' AND block_number > ? LIMIT 1", [
+            this.#foldedThrough,
+          ]),
+        )
+        this.#hasInverseRows = Boolean(db.get('SELECT 1 FROM rollback_inverse LIMIT 1'))
         this.#scheduleCompaction()
       }
 
@@ -622,22 +665,36 @@ export class SqlitePubsubState implements PubsubState {
     return this.#stagedSeq
   }
 
-  #enqueue(operation: PendingOperation, seq: number): void {
-    this.#db!.exec(
-      `INSERT INTO outbox (route, topic, op, id, ordering_key, seq, attributes, payload, block_number)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        operation.route,
-        operation.topic,
-        operation.op,
-        operation.id,
-        operation.orderingKey,
-        seq,
-        stableAttributes(operation.attributes),
-        asBlob(operation.payload),
-        operation.blockNumber,
-      ],
-    )
+  #flushOutboxBatch(batch: unknown[]): void {
+    if (batch.length === 0) return
+
+    const db = this.#db!
+    if (batch.length === OUTBOX_INSERT_BATCH_SIZE * 9) {
+      db.exec(OUTBOX_BATCH_INSERT_SQL, batch)
+      batch.length = 0
+      return
+    }
+
+    for (let i = 0; i < batch.length; i += 9) {
+      db.exec(OUTBOX_INSERT_SQL, batch.slice(i, i + 9))
+    }
+    batch.length = 0
+  }
+
+  #flushManifestBatch(batch: unknown[]): void {
+    if (batch.length === 0) return
+
+    const db = this.#db!
+    if (batch.length === OUTBOX_INSERT_BATCH_SIZE * 10) {
+      db.exec(MANIFEST_BATCH_INSERT_SQL, batch)
+      batch.length = 0
+      return
+    }
+
+    for (let i = 0; i < batch.length; i += 10) {
+      db.exec(MANIFEST_INSERT_SQL, batch.slice(i, i + 10))
+    }
+    batch.length = 0
   }
 
   // ─── per-batch transaction (CN-17) ──────────────────────────────────────────
@@ -647,13 +704,41 @@ export class SqlitePubsubState implements PubsubState {
 
     // Only a finalized head that moved forward has anything new to fold.
     const foldTo = finalized && finalized.number > this.#foldedThrough ? finalized.number : undefined
+    let sawMaterialized = false
+    let sawInverse = false
 
     this.#transaction('BEGIN IMMEDIATE', ROLLED_BACK.commit, () => {
+      const outboxBatch: unknown[] = []
+      const manifestBatch: unknown[] = []
+      let lastAttrObj: Record<string, string> | undefined
+      let lastAttrJson = '{}'
+
       for (const operation of operations) {
         const seq = this.#nextSeq(operation)
-        this.#enqueue(operation, seq)
+        if (operation.attributes !== lastAttrObj) {
+          lastAttrObj = operation.attributes
+          lastAttrJson = stableAttributes(operation.attributes)
+        }
+        const payloadBlob = asBlob(operation.payload)
+
+        outboxBatch.push(
+          operation.route,
+          operation.topic,
+          operation.op,
+          operation.id,
+          operation.orderingKey,
+          seq,
+          lastAttrJson,
+          payloadBlob,
+          operation.blockNumber,
+        )
+        if (outboxBatch.length === OUTBOX_INSERT_BATCH_SIZE * 9) {
+          this.#flushOutboxBatch(outboxBatch)
+        }
 
         if (operation.mode === 'materialized') {
+          // Materialized stability checks query `manifest`, so flush any staged manifest rows first.
+          this.#flushManifestBatch(manifestBatch)
           this.#assertIdentitySourceStable(operation)
           this.#assertIdentityStable(operation)
           if (!forkCapable) this.#updateMaterializedIdentity(operation)
@@ -670,8 +755,8 @@ export class SqlitePubsubState implements PubsubState {
               ordering_key: operation.orderingKey,
               id: operation.id,
               op: operation.op,
-              attributes: stableAttributes(operation.attributes),
-              payload: asBlob(operation.payload),
+              attributes: lastAttrJson,
+              payload: payloadBlob,
               block_number: operation.blockNumber,
             })
           }
@@ -679,28 +764,35 @@ export class SqlitePubsubState implements PubsubState {
           continue
         }
 
+        if (operation.mode === 'materialized') sawMaterialized = true
+
         if (operation.inverse) {
+          // `#saveInverse` checks `NOT EXISTS (... FROM manifest ...)`, so flush staged rows first.
+          this.#flushManifestBatch(manifestBatch)
           this.#saveInverse(operation, operation.inverse)
+          sawInverse = true
         }
 
-        db.exec(
-          `INSERT INTO manifest (route, topic, ordering_key, seq, block_number, mode, op, id, attributes, payload)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            operation.route,
-            operation.topic,
-            operation.orderingKey,
-            seq,
-            operation.blockNumber,
-            operation.mode,
-            operation.op,
-            operation.id,
-            stableAttributes(operation.attributes),
-            // DELETE compensations must retain the original row's primary-key columns.
-            asBlob(operation.payload),
-          ],
+        manifestBatch.push(
+          operation.route,
+          operation.topic,
+          operation.orderingKey,
+          seq,
+          operation.blockNumber,
+          operation.mode,
+          operation.op,
+          operation.id,
+          lastAttrJson,
+          // DELETE compensations must retain the original row's primary-key columns.
+          payloadBlob,
         )
+        if (manifestBatch.length === OUTBOX_INSERT_BATCH_SIZE * 10) {
+          this.#flushManifestBatch(manifestBatch)
+        }
       }
+
+      this.#flushOutboxBatch(outboxBatch)
+      this.#flushManifestBatch(manifestBatch)
 
       for (const block of ledger) {
         db.exec(
@@ -713,9 +805,12 @@ export class SqlitePubsubState implements PubsubState {
       this.#saveCursor(cursor, finalized)
 
       if (foldTo !== undefined) {
-        this.#foldFinalized(foldTo)
+        this.#foldFinalized(foldTo, this.#hasMaterializedManifest || sawMaterialized)
       }
     })
+
+    if (sawMaterialized) this.#hasMaterializedManifest = true
+    if (sawInverse) this.#hasInverseRows = true
 
     if (foldTo !== undefined) {
       this.#foldedThrough = foldTo
@@ -868,22 +963,24 @@ export class SqlitePubsubState implements PubsubState {
    * Only rows above the previous mark are scanned: the target marks an operation rollbackable
    * only above the finalized head, and that head never moves back, so no live row is below it.
    */
-  #foldFinalized(finalizedNumber: number): void {
+  #foldFinalized(finalizedNumber: number, scanMaterialized: boolean): void {
     const db = this.#db!
     const previous = this.#foldedThrough
 
-    const latest = db.all<ManifestDbRow>(
-      `SELECT m.* FROM manifest m
-       WHERE m.mode = 'materialized' AND m.block_number > ? AND m.block_number <= ?
-         AND m.seq = (
-           SELECT MAX(seq) FROM manifest x
-           WHERE x.topic = m.topic AND x.ordering_key = m.ordering_key AND x.id = m.id AND x.block_number <= ?
-         )`,
-      [previous, finalizedNumber, finalizedNumber],
-    )
+    if (scanMaterialized) {
+      const latest = db.all<ManifestDbRow>(
+        `SELECT m.* FROM manifest m
+         WHERE m.mode = 'materialized' AND m.block_number > ? AND m.block_number <= ?
+           AND m.seq = (
+             SELECT MAX(seq) FROM manifest x
+             WHERE x.topic = m.topic AND x.ordering_key = m.ordering_key AND x.id = m.id AND x.block_number <= ?
+           )`,
+        [previous, finalizedNumber, finalizedNumber],
+      )
 
-    for (const row of latest) {
-      this.#saveBaseline(row)
+      for (const row of latest) {
+        this.#saveBaseline(row)
+      }
     }
 
     this.setMetaSync(META_FOLDED_THROUGH, String(finalizedNumber))
@@ -927,29 +1024,31 @@ export class SqlitePubsubState implements PubsubState {
       )
       deleted = rows.length
 
-      db.exec('DELETE FROM manifest WHERE rowid IN (SELECT value FROM json_each(?))', [
-        JSON.stringify(rows.map((row) => row.row_id)),
-      ])
+      if (deleted > 0) {
+        db.exec('DELETE FROM manifest WHERE rowid IN (SELECT value FROM json_each(?))', [
+          JSON.stringify(rows.map((row) => row.row_id)),
+        ])
 
-      // Delete the inverses that no fork can use any more: those whose id has no manifest row
-      // above `through`. An inverse is always written together with a manifest row of the same
-      // id, so a dead inverse always has dead manifest rows. Checking the ids of the rows this
-      // chunk deletes therefore finds every dead inverse by the time compaction ends.
-      db.exec(
-        `DELETE FROM rollback_inverse
-         WHERE (topic, ordering_key, id) IN (
-           SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')
-           FROM json_each(?)
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM manifest m
-           WHERE m.topic = rollback_inverse.topic
-             AND m.ordering_key = rollback_inverse.ordering_key
-             AND m.id = rollback_inverse.id
-             AND m.block_number > ?
-         )`,
-        [JSON.stringify(rows.map((row) => [row.topic, row.ordering_key, row.id])), through],
-      )
+        // Delete the inverses that no fork can use any more: those whose id has no manifest row
+        // above `through`. Skip the join completely when this producer has never stored an inverse.
+        if (this.#hasInverseRows) {
+          db.exec(
+            `DELETE FROM rollback_inverse
+             WHERE (topic, ordering_key, id) IN (
+               SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')
+               FROM json_each(?)
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM manifest m
+               WHERE m.topic = rollback_inverse.topic
+                 AND m.ordering_key = rollback_inverse.ordering_key
+                 AND m.id = rollback_inverse.id
+                 AND m.block_number > ?
+             )`,
+            [JSON.stringify(rows.map((row) => [row.topic, row.ordering_key, row.id])), through],
+          )
+        }
+      }
 
       db.exec('DELETE FROM ledger_blocks WHERE number <= ?', [through])
     })
@@ -1026,10 +1125,15 @@ export class SqlitePubsubState implements PubsubState {
     if (!rowIds.length) return
 
     const db = this.#db!
+    const ranges = coalesceRowIdRanges(rowIds)
 
     this.#transaction('BEGIN IMMEDIATE', ROLLED_BACK.confirm, () => {
-      for (const rowId of rowIds) {
-        db.exec('DELETE FROM outbox WHERE row_id = ?', [rowId])
+      for (const [lo, hi] of ranges) {
+        if (lo === hi) {
+          db.exec('DELETE FROM outbox WHERE row_id = ?', [lo])
+        } else {
+          db.exec('DELETE FROM outbox WHERE row_id BETWEEN ? AND ?', [lo, hi])
+        }
       }
     })
   }
