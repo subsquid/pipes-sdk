@@ -769,33 +769,41 @@ describe('stop lifecycle', () => {
   // A 204 head poll puts a zero-block batch and flushes it, so the read loop sees a batch it
   // never yields and nothing downstream closes its span.
   withPortal('ends the batch span for the empty batch a 204 head poll delivers', async ({ portal: serve }) => {
-    const portal = await serve([
-      {
-        statusCode: 200,
-        data: [{ header: { number: 1, hash: '0x1', timestamp: 1000 } }],
-        head: { finalized: { number: 0, hash: '0x0' } },
+    const blockOneRead = Promise.withResolvers<void>()
+    let headPolls = 0
+    const chain = await serve({
+      latest: 1,
+      finalized: 0,
+      delay: async ({ query }) => {
+        if (query.fromBlock !== 2) {
+          return
+        }
+
+        headPolls++
+        // A batch that waits in the buffer takes the empty batch in, so the read loop never sees it.
+        if (headPolls === 1) {
+          await blockOneRead.promise
+        } else {
+          chain.setHead({ latest: 2 })
+        }
       },
-      { statusCode: 204 },
-      {
-        statusCode: 200,
-        data: [{ header: { number: 2, hash: '0x2', timestamp: 2000 } }],
-        head: { finalized: { number: 0, hash: '0x0' } },
-      },
-    ])
+    })
 
     const spans = spanCounter()
+    const blocks: number[] = []
 
-    const blocks = await readAll(
-      evmPortalStream({
-        id: 'test',
-        portal: portal.url,
-        profiler: spans.hooks,
-        outputs: blockDecoder({ from: 0, to: 2 }),
-      }),
-    )
+    for await (const { data } of evmPortalStream({
+      id: 'test',
+      portal: chain.url,
+      profiler: spans.hooks,
+      outputs: blockDecoder({ from: 1, to: 2 }),
+    })) {
+      blocks.push(...data.map((block) => block.number))
+      blockOneRead.resolve()
+    }
 
     // Two yielded, one dropped from the 204, one armed for the batch that never arrives.
-    expect(blocks.length).toBe(2)
+    expect(blocks).toEqual([1, 2])
     expect(spans.started['batch']).toBe(4)
     expect(spans.unbalanced()).toEqual([])
   })
