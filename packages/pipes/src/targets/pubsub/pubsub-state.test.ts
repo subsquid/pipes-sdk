@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path'
 import { describe, expect } from 'vitest'
 
 import { BlockCursor } from '~/core/index.js'
-import { SqliteOptions, SqliteSync, loadSqlite } from '~/drivers/sqlite/sqlite.js'
+import { loadSqlite } from '~/drivers/sqlite/sqlite.js'
 import { testLogger } from '~/testing/index.js'
 
 import { PUBSUB_ERROR_CODES, PubsubTargetError } from './errors.js'
@@ -14,55 +14,20 @@ import {
   PendingOperation,
   SqlitePubsubState,
 } from './pubsub-state.js'
-import { downgradeToSchemaV3, inspectStateFile, withStatePath } from './test-support.js'
+import {
+  type Fault,
+  FaultyDriver,
+  type SqliteDriver,
+  downgradeToSchemaV3,
+  inspectStateFile,
+  withStatePath,
+} from './test-support.js'
 
 const encoder = new TextEncoder()
 const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes)
 
-type SqlitePubsubStateDriver = (options: SqliteOptions) => Promise<SqliteSync>
-
-type Fault = { error: Error; selfRollback: boolean }
-
-/**
- * A real driver with one statement rigged to fail. `selfRollback` models the SQLITE_FULL /
- * SQLITE_IOERR class, where SQLite unwinds the transaction before handing the error back.
- */
-class FaultyDriver {
-  #inner?: SqliteSync
-  faultOn?: (sql: string) => Fault | undefined
-
-  readonly load: SqlitePubsubStateDriver = async (options) => {
-    const inner = await loadSqlite(options)
-    this.#inner = inner
-
-    return {
-      get: (sql, params) => inner.get(sql, params),
-      all: (sql, params) => inner.all(sql, params),
-      stream: (sql, params) => inner.stream(sql, params),
-      close: () => inner.close(),
-      exec: (sql, params) => {
-        const fault = this.faultOn?.(sql)
-        if (!fault) {
-          return inner.exec(sql, params)
-        }
-
-        if (fault.selfRollback) {
-          inner.exec('ROLLBACK')
-        }
-
-        throw fault.error
-      },
-    }
-  }
-
-  /** Reads bypass the fault, so a test can assert what the failed transaction left behind. */
-  count(table: string): number {
-    return this.#inner!.get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`)!.n
-  }
-}
-
 type OpenOptions = {
-  driver?: SqlitePubsubStateDriver
+  driver?: SqliteDriver
   /** Default `test-pipe`. */
   cursorKey?: string
   allowColdStart?: boolean
@@ -169,6 +134,20 @@ describe('SqlitePubsubState', () => {
 
     const cursor = await state.getCursor()
     expect(cursor).toHaveProperty('finalized', null)
+  })
+
+  withStateFile('rewinds to the last finalized block when the source stopped reporting one', async ({ openState }) => {
+    const { state } = await openState()
+    const ledger = [block(100), block(101)]
+    await commit(state, { operations: [], ledger, cursor: block(101), finalized: block(100) })
+    await commit(state, { operations: [], ledger: [], cursor: block(101), finalized: null })
+
+    const safe = await state.fork([block(99, 'b')])
+
+    expect(safe).toBeNull()
+    await state.close()
+    const reopened = await openState()
+    expect(await reopened.state.getCursor()).toEqual({ latest: block(100), finalized: block(100) })
   })
 
   withStateFile('assigns one producer-wide sequence across topics and ordering keys', async ({ openState }) => {
