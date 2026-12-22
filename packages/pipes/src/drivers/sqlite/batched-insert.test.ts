@@ -4,13 +4,12 @@ import { join } from 'node:path'
 
 import { describe, expect, test } from 'vitest'
 
-import { BatchedInsert } from './batched-insert.js'
+import { BatchedInsert, insertStatements } from './batched-insert.js'
 import { SqliteSync, loadSqlite } from './sqlite.js'
 
 const ROW_SQL = 'INSERT INTO t (id, v) VALUES (?, ?)'
 const THREE_ROW_SQL = 'INSERT INTO t (id, v) VALUES (?, ?), (?, ?), (?, ?)'
 
-/** A table `t (id, v)`, a 3-row inserter for it, and the SQL text of every statement the inserter ran. */
 const withInsert = test.extend<{ db: SqliteSync; executed: string[]; insert: BatchedInsert<'id' | 'v'> }>({
   db: async ({}, use) => {
     const dir = mkdtempSync(join(tmpdir(), 'batched-insert-'))
@@ -37,7 +36,7 @@ const withInsert = test.extend<{ db: SqliteSync; executed: string[]; insert: Bat
       },
     }
 
-    await use(new BatchedInsert(recording, { table: 't', columns: ['id', 'v'], rowsPerStatement: 3 }))
+    await use(new BatchedInsert(recording, insertStatements('t', ['id', 'v'], 3)))
   },
 })
 

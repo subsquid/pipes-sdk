@@ -1313,7 +1313,6 @@ describe('SqlitePubsubState', () => {
   })
 
   describe('batched writes', () => {
-    /** A state, and a count of the statements it ran whose SQL text starts with a given prefix. */
     async function openCounting(openState: OpenState) {
       const executed: string[] = []
       const driver = new FaultyDriver()

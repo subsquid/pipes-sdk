@@ -181,7 +181,6 @@ describe('Pub/Sub (class C) · S1 backfill · killed at each commit step (CT-2)'
 
     const { store, batches, killed } = await crashAt({ scenario, simulator, pubsub, model, point: POINTS.afterConfirm })
 
-    // The batch's three rows have consecutive row ids, so one range DELETE confirms them all.
     expect(killed.sent.slice(-4)).toEqual([PUBLISH, 'begin', 'delete outbox', 'commit'])
     expect(store.state?.current).toStrictEqual(batches[1].current)
     expect(seqsOf(store.outbox)).toEqual([])

@@ -7,7 +7,7 @@ import {
   normalizeFinalized,
   resolveForkCursor,
 } from '~/core/index.js'
-import { BatchedInsert } from '~/drivers/sqlite/batched-insert.js'
+import { BatchedInsert, insertStatements } from '~/drivers/sqlite/batched-insert.js'
 import { SqliteOptions, SqliteSync, isStorageFailure, loadSqlite, rollbackQuietly } from '~/drivers/sqlite/sqlite.js'
 
 import { PUBSUB_ERROR_CODES, PubsubTargetError } from './errors.js'
@@ -201,7 +201,7 @@ function lockedError(path: string, cause: unknown): PubsubTargetError {
   ])
 }
 
-const OUTBOX_COLUMNS = [
+const OUTBOX_INSERT = insertStatements('outbox', [
   'route',
   'topic',
   'op',
@@ -211,9 +211,9 @@ const OUTBOX_COLUMNS = [
   'attributes',
   'payload',
   'block_number',
-] as const
+])
 
-const MANIFEST_COLUMNS = [
+const MANIFEST_INSERT = insertStatements('manifest', [
   'route',
   'topic',
   'ordering_key',
@@ -224,9 +224,8 @@ const MANIFEST_COLUMNS = [
   'id',
   'attributes',
   'payload',
-] as const
+])
 
-/** Merges row ids into ranges of consecutive ids, for example [5, 1, 2, 3] into [1, 3] and [5, 5]. */
 function consecutiveRanges(rowIds: number[]): [first: number, last: number][] {
   const ranges: [number, number][] = []
   let current: [number, number] | undefined
@@ -308,10 +307,7 @@ export class SqlitePubsubState implements PubsubState {
   #compaction?: NodeJS.Immediate
   /** The last sequence number handed out in the open write transaction, not yet stored. */
   #stagedSeq?: number
-  /**
-   * False while `manifest` is known to hold no materialized row above `#foldedThrough`, which lets
-   * a fold skip its scan. Never set back to false while the state is open.
-   */
+  /** While false, a fold skips its manifest scan. Never set back to false while the state is open. */
   #mayHoldMaterializedRows = false
 
   constructor(options: SqlitePubsubStateOptions) {
@@ -684,8 +680,8 @@ export class SqlitePubsubState implements PubsubState {
     const foldTo = finalized && finalized.number > this.#foldedThrough ? finalized.number : undefined
 
     this.#transaction('BEGIN IMMEDIATE', ROLLED_BACK.commit, () => {
-      const outbox = new BatchedInsert(db, { table: 'outbox', columns: OUTBOX_COLUMNS })
-      const manifest = new BatchedInsert(db, { table: 'manifest', columns: MANIFEST_COLUMNS })
+      const outbox = new BatchedInsert(db, OUTBOX_INSERT)
+      const manifest = new BatchedInsert(db, MANIFEST_INSERT)
       // A route that passes one attributes object for all its rows has it serialized once.
       let serializedFrom: Record<string, string> | undefined
       let attributes = ''
@@ -715,8 +711,8 @@ export class SqlitePubsubState implements PubsubState {
 
         if (operation.mode === 'materialized') {
           this.#assertIdentitySourceStable(operation)
-          this.#assertIdentityStable(operation)
-          if (!forkCapable) this.#updateMaterializedIdentity(operation)
+          this.#assertIdentityStable(operation, attributes)
+          if (!forkCapable) this.#updateMaterializedIdentity(operation, attributes)
         }
 
         if (!operation.rollbackable) {
@@ -853,7 +849,7 @@ export class SqlitePubsubState implements PubsubState {
    * never receives a revision carrying new ones; if a fork is possible, its repair also uses the
    * identity the row was first published under.
    */
-  #assertIdentityStable(operation: PendingOperation): void {
+  #assertIdentityStable(operation: PendingOperation, attributes: string): void {
     const db = this.#db!
     const id = operation.id
 
@@ -873,7 +869,6 @@ export class SqlitePubsubState implements PubsubState {
 
     if (!known) return
 
-    const attributes = stableAttributes(operation.attributes)
     if (
       known.route === operation.route &&
       known.topic === operation.topic &&
@@ -904,7 +899,7 @@ export class SqlitePubsubState implements PubsubState {
    * Without forks there is no manifest or payload baseline, but filter safety still needs one
    * durable identity per live materialized id. A delete ends that lifetime and frees the id.
    */
-  #updateMaterializedIdentity(operation: PendingOperation): void {
+  #updateMaterializedIdentity(operation: PendingOperation, attributes: string): void {
     const db = this.#db!
     const id = operation.id
 
@@ -916,7 +911,7 @@ export class SqlitePubsubState implements PubsubState {
     db.exec(
       `INSERT OR IGNORE INTO materialized_identity (id, route, topic, ordering_key, attributes)
        VALUES (?, ?, ?, ?, ?)`,
-      [id, operation.route, operation.topic, operation.orderingKey, stableAttributes(operation.attributes)],
+      [id, operation.route, operation.topic, operation.orderingKey, attributes],
     )
   }
 
@@ -1012,9 +1007,10 @@ export class SqlitePubsubState implements PubsubState {
   #deleteDeadInverses(deleted: { topic: string; ordering_key: string; id: string }[], through: number): void {
     const db = this.#db!
 
-    // Only routes with `rollbackWhenMissing` store inverses. A state without them skips the
-    // DELETE, which costs more than this check even when it matches nothing.
-    if (!db.get('SELECT 1 FROM rollback_inverse LIMIT 1')) return
+    // The DELETE costs more than this check, even when it matches nothing.
+    if (!db.get('SELECT 1 FROM rollback_inverse LIMIT 1')) {
+      return
+    }
 
     db.exec(
       `DELETE FROM rollback_inverse
@@ -1102,7 +1098,7 @@ export class SqlitePubsubState implements PubsubState {
     if (!rowIds.length) return
 
     const db = this.#db!
-    // The row ids of one committed batch are consecutive, so confirming all of it takes one statement.
+    // The row ids of one committed batch are consecutive, so a full confirmation is one statement.
     const ranges = consecutiveRanges(rowIds)
 
     this.#transaction('BEGIN IMMEDIATE', ROLLED_BACK.confirm, () => {
