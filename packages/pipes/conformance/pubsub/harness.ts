@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { expect } from 'vitest'
+import { describe, expect } from 'vitest'
 
 import type { BlockCursor } from '~/core/index.js'
 import { type MockChainPortal, testLogger } from '~/testing/index.js'
@@ -19,24 +19,38 @@ import { type Bus, type BusMessage, startBus } from './bus.js'
 import type { KillEvidence, StepJournalEntry, StepKillPoint } from './kill-switch.js'
 import { PROJECT_ID, TOPIC, streamPubsub } from './pipe.js'
 import { readPubsubSnapshot, wireOperations } from './probe.js'
+import { PUBSUB_STATES, type PubsubStateVariant, SQLITE_STATE } from './states.js'
 
 const KILLED_RUN = fileURLToPath(new URL('./killed-run.ts', import.meta.url))
 
-/** What a class-C pipe writes to: the bus it publishes to, and its state file. */
-export type Pubsub = { bus: Bus; statePath: string }
+/** What a class-C pipe writes to: the bus it publishes to, and its state file with the implementation that keeps it. */
+export type Pubsub = { bus: Bus; statePath: string; state: PubsubStateVariant }
 
-/** The scenarios' portals, a bus of the test's own, and a directory for the state file. */
-export const it = scenarios.extend<{ pubsub: Pubsub }>({
-  pubsub: async ({}, use) => {
+/**
+ * The scenarios' portals, a bus of the test's own, and a directory for the state file. `state` is
+ * the default implementation unless the suite sets another (`describeEachState`).
+ */
+export const it = scenarios.extend<{ state: PubsubStateVariant; pubsub: Pubsub }>({
+  state: SQLITE_STATE,
+  pubsub: async ({ state }, use) => {
     const bus = await startBus({ projectId: PROJECT_ID, topics: [TOPIC] })
     const directory = await mkdtemp(path.join(tmpdir(), 'sqd-ct-pubsub-'))
 
-    await use({ bus, statePath: path.join(directory, 'state.sqlite') })
+    await use({ bus, statePath: path.join(directory, 'state.sqlite'), state })
 
     await rm(directory, { recursive: true, force: true })
     await bus.close()
   },
 })
+
+/** Defines a suite once for each state implementation: its tests get that state in `pubsub`. */
+export function describeEachState(title: string, suite: (state: PubsubStateVariant) => void): void {
+  describe.each(PUBSUB_STATES)(`${title} · $name`, (state) => {
+    it.scoped({ state })
+
+    suite(state)
+  })
+}
 
 /** S1 as class C: the full stream, one commit and one publish per batch (CN-17), no fork. */
 export const S1_PUBSUB = s1FullStream('C')
@@ -47,8 +61,13 @@ export const S3_PUBSUB = s3FullStream('C')
 /** A read of a class-C store: the state file and the bus, the consumer's rows in store order. */
 export type PubsubStore = PubsubSnapshot
 
-export function readPubsubStore({ bus, statePath }: Pubsub): PubsubStore {
-  const snapshot = readPubsubSnapshot({ path: statePath, id: PIPE_ID, messages: bus.messages })
+export function readPubsubStore({ bus, statePath, state }: Pubsub): PubsubStore {
+  const snapshot = readPubsubSnapshot({
+    path: statePath,
+    id: PIPE_ID,
+    messages: bus.messages,
+    readOutbox: state.readOutbox,
+  })
 
   return { ...snapshot, rows: inStoreOrder(snapshot.rows) }
 }
@@ -94,6 +113,7 @@ export async function runToEnd<Sim extends { chain: MockChainPortal }>({
     url: onePortalOf(scenario, simulator),
     bus: pubsub.bus,
     statePath: pubsub.statePath,
+    state: pubsub.state,
     coldStart: coldStart(pubsub),
     logger: testLogger(),
     observe: (observation) => follower.batch(observation),
@@ -160,6 +180,7 @@ export async function runKilled<Sim extends { chain: MockChainPortal }>({
       url: onePortalOf(scenario, simulator),
       bus: { endpoint: pubsub.bus.endpoint, projectId: pubsub.bus.projectId },
       statePath: pubsub.statePath,
+      state: pubsub.state.name,
       coldStart: coldStart(pubsub),
     },
   })

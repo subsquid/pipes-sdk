@@ -4,6 +4,7 @@ import { childLogger, journalTo } from '../kill/child.js'
 import type { Observation } from '../scenarios/erc20.js'
 import type { BusAddress } from './pipe.js'
 import { streamPubsub } from './pipe.js'
+import { stateNamed } from './states.js'
 
 export type StoppedRunEntry = { batch: Observation } | { stopped: string }
 
@@ -12,11 +13,12 @@ export type StoppedRunEntry = { batch: Observation } | { stopped: string }
  * bus, with the application catching the stop. The process then ends by itself, or not at all if the
  * target left a handle open.
  */
-const { range, url, bus, statePath, coldStart, journal } = JSON.parse(process.argv[2]) as {
+const { range, url, bus, statePath, state, coldStart, journal } = JSON.parse(process.argv[2]) as {
   range: { from: number; to: number }
   url: string
   bus: BusAddress
   statePath: string
+  state: string
   coldStart: boolean
   journal: string
 }
@@ -29,6 +31,7 @@ try {
     url,
     bus,
     statePath,
+    state: stateNamed(state),
     coldStart,
     logger: childLogger(),
     observe: (observation) => record({ batch: observation }),

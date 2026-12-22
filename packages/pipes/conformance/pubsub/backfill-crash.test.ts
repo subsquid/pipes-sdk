@@ -1,73 +1,75 @@
-import { describe, expect } from 'vitest'
+import { expect } from 'vitest'
 
 import { S1_ROWS } from '../scenarios/backfill.js'
 import { numbers } from '../scenarios/erc20.js'
-import { S1_PUBSUB, crashAt, it, readPubsubStore, resumeToEnd, seqsOf } from './harness.js'
+import { S1_PUBSUB, crashAt, describeEachState, it, readPubsubStore, resumeToEnd, seqsOf } from './harness.js'
 import { PUBLISH, type StepKillPoint } from './kill-switch.js'
+import type { PubsubStateVariant } from './states.js'
 
 /**
  * The class-C commit protocol (CN-17) step by step. Each batch runs one transaction on the state
  * file that takes a sequence number for each operation and enqueues it in the outbox, then writes
  * the cursor; then publishes the outbox; then deletes the confirmed rows from the outbox in a
  * second transaction. A restart publishes the outbox before it reads (CN-46). A point names its
- * batch by its last block: S1's first batch ends at 6, its second at 13.
+ * batch by its last block: S1's first batch ends at 6, its second at 13. A state names its outbox
+ * table itself.
  */
-const POINTS = {
-  insideCommit: {
-    name: 'inside the batch transaction, before its cursor write',
-    step: '^insert cursor$',
-    inBatch: 13,
-    at: 1,
-    when: 'before',
-  },
-  afterCommit: {
-    name: 'after the batch transaction, before the publish',
-    step: '^commit$',
-    inTransaction: '^insert cursor$',
-    inBatch: 13,
-    at: 1,
-    when: 'after',
-  },
-  published: { name: 'the bus took the batch, its answer unread', step: PUBLISH, inBatch: 13, at: 1, when: 'after' },
-  insideConfirm: {
-    name: 'inside the confirmation, after the outbox rows are deleted',
-    step: '^delete outbox$',
-    inBatch: 13,
-    at: 1,
-    when: 'after',
-  },
-  afterConfirm: {
-    name: 'after the confirmation',
-    step: '^commit$',
-    inTransaction: '^delete outbox$',
-    inBatch: 13,
-    at: 1,
-    when: 'after',
-  },
-  firstCommit: {
-    name: 'the first batch, inside its transaction',
-    step: '^insert cursor$',
-    inBatch: 6,
-    at: 1,
-    when: 'before',
-  },
-  firstPublished: {
-    name: 'the first batch, the bus took it, its answer unread',
-    step: PUBLISH,
-    inBatch: 6,
-    at: 1,
-    when: 'after',
-  },
-  recoveryPublished: {
-    name: 'recovery, the bus took the outbox, its answer unread',
-    step: PUBLISH,
-    at: 1,
-    when: 'after',
-  },
-} satisfies Record<string, StepKillPoint>
+const pointsOf = ({ outbox }: PubsubStateVariant) =>
+  ({
+    insideCommit: {
+      name: 'inside the batch transaction, before its cursor write',
+      step: '^insert cursor$',
+      inBatch: 13,
+      at: 1,
+      when: 'before',
+    },
+    afterCommit: {
+      name: 'after the batch transaction, before the publish',
+      step: '^commit$',
+      inTransaction: '^insert cursor$',
+      inBatch: 13,
+      at: 1,
+      when: 'after',
+    },
+    published: { name: 'the bus took the batch, its answer unread', step: PUBLISH, inBatch: 13, at: 1, when: 'after' },
+    insideConfirm: {
+      name: 'inside the confirmation, after the outbox rows are deleted',
+      step: `^delete ${outbox}$`,
+      inBatch: 13,
+      at: 1,
+      when: 'after',
+    },
+    afterConfirm: {
+      name: 'after the confirmation',
+      step: '^commit$',
+      inTransaction: `^delete ${outbox}$`,
+      inBatch: 13,
+      at: 1,
+      when: 'after',
+    },
+    firstCommit: {
+      name: 'the first batch, inside its transaction',
+      step: '^insert cursor$',
+      inBatch: 6,
+      at: 1,
+      when: 'before',
+    },
+    firstPublished: {
+      name: 'the first batch, the bus took it, its answer unread',
+      step: PUBLISH,
+      inBatch: 6,
+      at: 1,
+      when: 'after',
+    },
+    recoveryPublished: {
+      name: 'recovery, the bus took the outbox, its answer unread',
+      step: PUBLISH,
+      at: 1,
+      when: 'after',
+    },
+  }) satisfies Record<string, StepKillPoint>
 
-/** The transaction of the batch that ends at 13, up to its cursor write: an outbox row for each of its three rows. */
-const BATCH_13_WRITES = ['begin', ...Array.from({ length: 3 }, () => 'insert outbox')]
+const BATCH_13_ROWS = 3
 
 /** The rest of that transaction: the cursor, then the sequence counter its rows advanced, stored once. */
 const BATCH_13_COMMIT = ['insert cursor', 'insert meta', 'commit']
@@ -93,7 +95,12 @@ const scenario = S1_PUBSUB
  *   recovered cursor and ends in S1's end state, every copy of a number on the bus byte-identical
  *   to the first (INV-40…INV-42).
  */
-describe('Pub/Sub (class C) · S1 backfill · killed at each commit step (CT-2)', () => {
+describeEachState('Pub/Sub (class C) · S1 backfill · killed at each commit step (CT-2)', (state) => {
+  const POINTS = pointsOf(state)
+
+  /** The transaction of the batch that ends at 13, up to its cursor write. */
+  const BATCH_13_WRITES = ['begin', ...state.outboxInserts(BATCH_13_ROWS)]
+
   it('inside the batch transaction: the state holds the batch before, and none of its numbers', async ({
     simulateS1,
     pubsub,
@@ -165,7 +172,7 @@ describe('Pub/Sub (class C) · S1 backfill · killed at each commit step (CT-2)'
 
     const { store, killed } = await crashAt({ scenario, simulator, pubsub, model, point: POINTS.insideConfirm })
 
-    expect(killed.sent.slice(-3)).toEqual([PUBLISH, 'begin', 'delete outbox'])
+    expect(killed.sent.slice(-3)).toEqual([PUBLISH, 'begin', `delete ${state.outbox}`])
     expect(seqsOf(store.outbox)).toEqual(SECOND)
     expect(seqsOf(store.wire)).toEqual([...FIRST, ...SECOND])
 
@@ -181,7 +188,7 @@ describe('Pub/Sub (class C) · S1 backfill · killed at each commit step (CT-2)'
 
     const { store, batches, killed } = await crashAt({ scenario, simulator, pubsub, model, point: POINTS.afterConfirm })
 
-    expect(killed.sent.slice(-4)).toEqual([PUBLISH, 'begin', 'delete outbox', 'commit'])
+    expect(killed.sent.slice(-4)).toEqual([PUBLISH, 'begin', `delete ${state.outbox}`, 'commit'])
     expect(store.state?.current).toStrictEqual(batches[1].current)
     expect(seqsOf(store.outbox)).toEqual([])
     expect(seqsOf(store.wire)).toEqual([...FIRST, ...SECOND])
@@ -201,7 +208,7 @@ describe('Pub/Sub (class C) · S1 backfill · killed at each commit step (CT-2)'
     const { store, killed } = await crashAt({ scenario, simulator, pubsub, model, point: POINTS.firstCommit })
 
     expect(killed.step).toBe('insert cursor')
-    expect(killed.sent).toContain('insert outbox')
+    expect(killed.sent).toContain(`insert ${state.outbox}`)
     expect(store.state).toBeUndefined()
     expect(store.sequence).toBe(0)
     expect(seqsOf(store.outbox)).toEqual([])

@@ -1162,6 +1162,33 @@ and lands here on any batch spanning more than one block, with no ordering the m
 to avoid it — the barrier admits one multi-block route per producer. Merge the streams into one
 `map`, or turn the barrier off.
 
+### E2430 · Route mode not supported by the state
+
+A route has a mode that the configured state cannot store. `ChunkedSqlitePubsubState` stores only
+`event` routes; a `materialized` route needs the default SQLite state. The target refuses the route
+when it is built, before it opens the state file.
+
+**Fix** — use the default state (`state: { path }`) for a producer with `materialized` routes, or
+change the route to `mode: 'event'`.
+
+### E2431 · State chunk codec not configured
+
+A `ChunkedSqlitePubsubState` file holds chunks that were written with a `codec` other than the one
+the state was opened with. Each chunk records the name of its codec, and the state can only read
+chunks of the configured codec and uncompressed ones. The state refuses to open, so the mismatch
+does not surface later, at the first fork or outbox recovery that reads such a chunk.
+
+**Fix** — open the state with the codec that wrote the chunks. To change the codec, keep the old one
+until the outbox is empty and every block the old chunks cover is final, or start a fresh state.
+
+### E2432 · State chunk codec name reserved
+
+A `ChunkedSqlitePubsubState` was given a custom `codec` with the name `raw`. That name marks the
+uncompressed chunks of the built-in `rawPayloadCodec`, so chunks of the two codecs could not be told
+apart.
+
+**Fix** — give the custom codec another name.
+
 ---
 
 ## Graceful shutdown

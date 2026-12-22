@@ -275,6 +275,17 @@ export function pubsubTarget<T>(options: PubsubTargetOptions<T>) {
       ? new SqlitePubsubState({ path: options.state.path, id: options.settings?.id })
       : options.state
 
+  // Refused before `open`, like NO_ROUTES: the state file is not locked only to fail on its first batch.
+  const { supportedModes } = state
+  const unsupported = supportedModes ? routes.filter((route) => !supportedModes.includes(route.mode)) : []
+  if (supportedModes && unsupported.length) {
+    throw new PubsubTargetError(PUBSUB_ERROR_CODES.UNSUPPORTED_ROUTE_MODE, [
+      `The configured state stores only ${supportedModes.map((mode) => `"${mode}"`).join(', ')} routes, but ` +
+        `${unsupported.map((route) => `route "${route.stream}" has mode "${route.mode}"`).join(', ')}.`,
+      'Use the default SQLite state (`state: { path }`) for these routes, or change their mode.',
+    ])
+  }
+
   let publisher: Publisher | undefined = options.publisher
   // The fork hook runs while `write()` is suspended inside its for-await, so the live write
   // loop's context is the one that must drain the compensations.
