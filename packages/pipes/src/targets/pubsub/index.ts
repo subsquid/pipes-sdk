@@ -1,3 +1,5 @@
+export { type PayloadCodec, rawPayloadCodec } from './chunk-format.js'
+export { ChunkedSqlitePubsubState, type ChunkedSqlitePubsubStateOptions } from './chunked-sqlite-pubsub-state.js'
 export { PUBSUB_ERROR_CODES, PubsubTargetError } from './errors.js'
 export {
   type BigQueryCdcMessage,

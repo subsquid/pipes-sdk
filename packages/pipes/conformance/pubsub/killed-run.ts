@@ -7,7 +7,9 @@ import { type StepJournalEntry, type StepKillRunOptions, armStepKillSwitch } fro
  * as the kill left it. Every batch and every fork is journaled before the target sees it, with a
  * synchronous write, so the journal survives the kill.
  */
-const { range, url, bus, statePath, coldStart, journal, point } = JSON.parse(process.argv[2]) as StepKillRunOptions
+const { range, url, bus, statePath, state, coldStart, journal, point } = JSON.parse(
+  process.argv[2],
+) as StepKillRunOptions
 
 const record = journalTo<StepJournalEntry>(journal)
 
@@ -21,12 +23,14 @@ const { killSwitch } = armStepKillSwitch({
 })
 
 const { streamPubsub } = await import('./pipe.js')
+const { stateNamed } = await import('./states.js')
 
 await streamPubsub({
   range,
   url,
   bus,
   statePath,
+  state: stateNamed(state),
   coldStart,
   logger: childLogger(),
   observe: (observation) => {

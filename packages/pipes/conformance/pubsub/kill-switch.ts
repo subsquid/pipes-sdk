@@ -60,6 +60,8 @@ export type StepKillRunOptions = {
   url: string
   bus: BusAddress
   statePath: string
+  /** The name of the state implementation (`stateNamed`). */
+  state: string
   coldStart: boolean
   journal: string
   point: StepKillPoint

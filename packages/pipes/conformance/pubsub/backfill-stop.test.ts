@@ -8,7 +8,15 @@ import type { ReferenceModel } from '../oracle/reference-model.js'
 import { validatePubsubSnapshot } from '../oracle/validators.js'
 import type { S1Simulator } from '../scenarios/backfill.js'
 import { type ChildRun, type StartChild, startChildFixture } from '../shutdown/spawn.js'
-import { type Pubsub, S1_PUBSUB, it as harness, readPubsubStore, resumeToEnd, runToEnd } from './harness.js'
+import {
+  type Pubsub,
+  S1_PUBSUB,
+  describeEachState,
+  it as harness,
+  readPubsubStore,
+  resumeToEnd,
+  runToEnd,
+} from './harness.js'
 import type { StoppedRunEntry } from './stopped-run.js'
 
 const STOPPED_RUN = fileURLToPath(new URL('./stopped-run.ts', import.meta.url))
@@ -46,6 +54,7 @@ function start(startChild: StartChild, simulator: S1Simulator, pubsub: Pubsub): 
     url: simulator.chain.url,
     bus: { endpoint: pubsub.bus.endpoint, projectId: pubsub.bus.projectId },
     statePath: pubsub.statePath,
+    state: pubsub.state.name,
     coldStart: !existsSync(pubsub.statePath),
   })
 }
@@ -65,7 +74,7 @@ async function followChild(run: ChildRun<StoppedRunEntry>, simulator: S1Simulato
  * A run that a signal stops, then a restart (LIV-6). A stop leaves less to recover than a crash: the
  * batch in flight is confirmed and the outbox is empty, so the restart sends nothing twice.
  */
-describe('Pub/Sub (class C) · S1 backfill · stopped by a signal', () => {
+describeEachState('Pub/Sub (class C) · S1 backfill · stopped by a signal', () => {
   it.for(['SIGTERM', 'SIGINT'] as const)(
     '%s drains the batch, the outbox is empty, and the restart sends nothing twice',
     async (signal, { simulateS1, pubsub, startChild }) => {

@@ -83,6 +83,11 @@ export type CommitInput = {
  */
 export interface PubsubState {
   /**
+   * The route modes this state can store. The target refuses a route of any other mode before
+   * it opens the state (E2430). Leave it out for a state that stores every mode.
+   */
+  readonly supportedModes?: readonly RouteMode[]
+  /**
    * Opens the backing store, validates its schema, and reports whether it started empty (CN-46).
    *
    * `allowColdStart: false` opens an empty store read-only: the bootstrap markers are what make

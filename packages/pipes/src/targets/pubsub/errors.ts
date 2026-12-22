@@ -99,4 +99,10 @@ export const PUBSUB_ERROR_CODES = {
   MULTIPLE_TOPICS: 'E2428',
   /** A batch's operations step backwards in block order, which voids the block boundary. */
   BLOCK_ORDER: 'E2429',
+  /** A route uses a mode that the configured state cannot store. */
+  UNSUPPORTED_ROUTE_MODE: 'E2430',
+  /** The state file holds chunks written with a codec that the state was not given. */
+  STATE_CODEC_UNKNOWN: 'E2431',
+  /** A custom codec uses the name `raw`, which marks the uncompressed chunks of `rawPayloadCodec`. */
+  STATE_CODEC_NAME_RESERVED: 'E2432',
 } as const

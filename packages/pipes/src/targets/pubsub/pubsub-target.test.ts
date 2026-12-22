@@ -1,8 +1,11 @@
+import { existsSync } from 'node:fs'
+
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { evmPortalStream } from '~/evm/evm-portal-source.js'
 import { MockPortal, mockMetricsServer, mockPortal, testLogger } from '~/testing/index.js'
 
+import { ChunkedSqlitePubsubState } from './chunked-sqlite-pubsub-state.js'
 import { PUBSUB_ERROR_CODES } from './errors.js'
 import { PUBSUB_LIMITS } from './protocol.js'
 import { SqlitePubsubState } from './pubsub-state.js'
@@ -935,6 +938,38 @@ describe('pubsubTarget', () => {
       expect(() => windowTopic({ topic: 'candles', emptyWindows: 'upsert' })).toThrow(
         PUBSUB_ERROR_CODES.MISSING_EMPTY_VALUES,
       )
+    })
+  })
+
+  describe('a state that stores only some route modes', () => {
+    it('refuses a route of another mode when the target is built, before the state file exists', () => {
+      const path = tempStatePath()
+
+      expect(() =>
+        pubsubTarget<Blocks>({
+          pubsub: {} as never,
+          publisher: new FakePublisher(),
+          state: new ChunkedSqlitePubsubState({ path }),
+          topics: { blocks: { ...blocksRoute(), mode: 'materialized' } },
+        }),
+      ).toThrowError(
+        expect.objectContaining({
+          code: PUBSUB_ERROR_CODES.UNSUPPORTED_ROUTE_MODE,
+          message: expect.stringContaining('route "blocks" has mode "materialized"'),
+        }),
+      )
+      expect(existsSync(path)).toBe(false)
+    })
+
+    it('accepts the modes the state lists', () => {
+      expect(() =>
+        pubsubTarget<Blocks>({
+          pubsub: {} as never,
+          publisher: new FakePublisher(),
+          state: new ChunkedSqlitePubsubState({ path: tempStatePath() }),
+          topics: { blocks: blocksRoute() },
+        }),
+      ).not.toThrow()
     })
   })
 

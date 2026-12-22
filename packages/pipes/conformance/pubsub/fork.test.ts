@@ -1,8 +1,8 @@
-import { describe, expect } from 'vitest'
+import { expect } from 'vitest'
 
 import { S3 } from '../scenarios/fork.js'
 import { STORM, forkStorm } from '../scenarios/fork-storm.js'
-import { S3_PUBSUB, it, runToEnd, sharingCalls } from './harness.js'
+import { S3_PUBSUB, describeEachState, it, runToEnd, sharingCalls } from './harness.js'
 
 const scenario = S3_PUBSUB
 
@@ -11,7 +11,7 @@ const scenario = S3_PUBSUB
  * fork below the head. The bus cannot take a message back, so the sink compensates (CN-35):
  * `runToEnd` fails any run whose consumer does not end on the chain the portal ends on.
  */
-describe('Pub/Sub (class C) · S3 one fork · one uninterrupted run (CT-1)', () => {
+describeEachState('Pub/Sub (class C) · S3 one fork · one uninterrupted run (CT-1)', () => {
   it('compensates the forked blocks and ends on the chain the portal ends on', async ({ simulateS3, pubsub }) => {
     const simulator = await simulateS3()
 
@@ -35,7 +35,7 @@ describe('Pub/Sub (class C) · S3 one fork · one uninterrupted run (CT-1)', () 
   })
 })
 
-describe('pubsub · repeated forks (CT-3)', () => {
+describeEachState('pubsub · repeated forks (CT-3)', () => {
   it('replaces three branches, rolls back to finality and leaves no superseded rows', { timeout: 300_000 }, async ({
     simulateForkStorm,
     pubsub,

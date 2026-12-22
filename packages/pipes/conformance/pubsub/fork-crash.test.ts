@@ -1,8 +1,17 @@
-import { describe, expect } from 'vitest'
+import { expect } from 'vitest'
 
 import { numbers } from '../scenarios/erc20.js'
 import { S3 } from '../scenarios/fork.js'
-import { type PubsubStore, S3_PUBSUB, crashAt, it, readPubsubStore, resumeToEnd, seqsOf } from './harness.js'
+import {
+  type PubsubStore,
+  S3_PUBSUB,
+  crashAt,
+  describeEachState,
+  it,
+  readPubsubStore,
+  resumeToEnd,
+  seqsOf,
+} from './harness.js'
 import { PUBLISH, type StepKillPoint } from './kill-switch.js'
 
 /**
@@ -77,7 +86,7 @@ function deletedIds(operations: PubsubStore['outbox']): string[] {
  * the changelog up to the recovered cursor (CN-40), and `resumeToEnd` fails unless the restart
  * publishes the outbox first and ends in S3's end state.
  */
-describe('Pub/Sub (class C) · S3 one fork · killed at each commit step (CT-2)', () => {
+describeEachState('Pub/Sub (class C) · S3 one fork · killed at each commit step (CT-2)', ({ outbox, manifest }) => {
   it('inside a batch above the floor: neither its numbers nor its manifest rows nor its blocks are kept', async ({
     simulateS3,
     pubsub,
@@ -93,7 +102,9 @@ describe('Pub/Sub (class C) · S3 one fork · killed at each commit step (CT-2)'
       point: POINTS.aboveFloorCommit,
     })
 
-    expect(killed.sent).toEqual(expect.arrayContaining(['insert outbox', 'insert manifest', 'insert ledger_blocks']))
+    expect(killed.sent).toEqual(
+      expect.arrayContaining([`insert ${outbox}`, `insert ${manifest}`, 'insert ledger_blocks']),
+    )
     expect(batches.at(-1)?.current.number).toBe(27)
     expect(store.state?.current?.number).toBe(20)
     expect(store.state?.rollbackChain.map((block) => block.number)).toEqual([20])
@@ -130,7 +141,9 @@ describe('Pub/Sub (class C) · S3 one fork · killed at each commit step (CT-2)'
 
     const { store, forks, killed } = await crashAt({ scenario, simulator, pubsub, model, point: POINTS.forkCommit })
 
-    expect(killed.sent).toEqual(expect.arrayContaining(['insert outbox', 'delete manifest', 'delete ledger_blocks']))
+    expect(killed.sent).toEqual(
+      expect.arrayContaining([`insert ${outbox}`, `delete ${manifest}`, 'delete ledger_blocks']),
+    )
     expect(forks).toHaveLength(1)
     expect(store.state?.current?.number).toBe(S3.latest)
     expect(store.outbox).toEqual([])

@@ -1,6 +1,6 @@
-import { describe, expect } from 'vitest'
+import { expect } from 'vitest'
 
-import { S1_PUBSUB, it, runToEnd } from './harness.js'
+import { S1_PUBSUB, describeEachState, it, runToEnd } from './harness.js'
 
 const scenario = S1_PUBSUB
 
@@ -10,7 +10,7 @@ const scenario = S1_PUBSUB
  * cursor at the range end and the last floor reported, the outbox is empty, and the store passes
  * every structural validator. Each test adds the claim in its title.
  */
-describe('Pub/Sub (class C) · S1 backfill · uninterrupted run and no-op restart (CT-1)', () => {
+describeEachState('Pub/Sub (class C) · S1 backfill · uninterrupted run and no-op restart (CT-1)', () => {
   it('a restart with nothing left to read sends no request and publishes nothing (INV-10)', async ({
     simulateS1,
     pubsub,

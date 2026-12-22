@@ -4,6 +4,8 @@ import { join } from 'node:path'
 
 import Database from 'better-sqlite3'
 
+import { decodeChunk, rawPayloadCodec } from '~/targets/pubsub/chunk-format.js'
+
 import type { Cursor, OracleRow, OracleState } from '../oracle/reference-model.js'
 import { type ChangelogOperation, type PubsubSnapshot, type WireOperation, isHeight } from '../oracle/validators.js'
 import type { BusMessage } from './bus.js'
@@ -14,6 +16,43 @@ const FINALIZED_ATTRIBUTE = '_finalized'
 type CursorRow = { latest: string | null; finalized: string | null }
 type LedgerRow = { number: number; hash: string | null; timestamp: number | null }
 type OutboxRow = { seq: number; topic: string; op: string; id: string; attributes: string; payload: Buffer }
+type OutboxChunk = { codec: string; payload: Buffer }
+
+/** An operation the outbox holds, before its payload is parsed. */
+export type StoredOperation = {
+  seq: number
+  topic: string
+  op: string
+  id: string
+  attributes: Record<string, string>
+  payload: Uint8Array
+}
+
+/** Reads the outbox of one state implementation's file, in publish order. */
+export type OutboxReader = (db: Database.Database) => StoredOperation[]
+
+/** The outbox of `SqlitePubsubState`: the `outbox` table of IB-28, one row for each operation. */
+export const readOutboxRows: OutboxReader = (db) =>
+  db
+    .prepare<[], OutboxRow>('SELECT seq, topic, op, id, attributes, payload FROM outbox ORDER BY row_id')
+    .all()
+    .map((row) => ({ ...row, attributes: JSON.parse(row.attributes) }))
+
+/**
+ * The outbox of `ChunkedSqlitePubsubState`: the `outbox_chunks` table, where one row holds the
+ * operations of a batch that are not confirmed yet.
+ */
+export const readOutboxChunks: OutboxReader = (db) =>
+  db
+    .prepare<[], OutboxChunk>('SELECT codec, payload FROM outbox_chunks ORDER BY first_row_id')
+    .all()
+    .flatMap((chunk) => {
+      if (chunk.codec !== rawPayloadCodec.name) {
+        throw new Error(`the probe cannot read an outbox chunk stored with the codec '${chunk.codec}'`)
+      }
+
+      return decodeChunk(chunk.payload)
+    })
 
 /** An operation code as IB-28 stores it in the outbox and as its CDC change type says it on the wire. */
 function opOf(value: unknown): ChangelogOperation['op'] {
@@ -82,14 +121,14 @@ function ledgerEntry({ number, hash, timestamp }: LedgerRow): Cursor {
 }
 
 /** An outbox row as the operation it records: its payload is the author's columns, as canonical JSON. */
-function outboxOperation(row: OutboxRow): ChangelogOperation {
+function outboxOperation(row: StoredOperation): ChangelogOperation {
   return {
     topic: row.topic,
     seq: row.seq,
     op: opOf(row.op),
     id: row.id,
-    attributes: JSON.parse(row.attributes),
-    row: JSON.parse(row.payload.toString('utf8')),
+    attributes: row.attributes,
+    row: JSON.parse(Buffer.from(row.payload).toString('utf8')),
   }
 }
 
@@ -153,11 +192,14 @@ export function readPubsubSnapshot({
   path,
   id,
   messages,
+  readOutbox = readOutboxRows,
 }: {
   path: string
   /** The cursor key of the producer's cursor row. */
   id: string
   messages: readonly BusMessage[]
+  /** The reader for the state implementation that wrote the file. */
+  readOutbox?: OutboxReader
 }): PubsubSnapshot {
   const wire = wireOperations(messages)
   const snapshot = (state: OracleState | undefined, sequence: number, outbox: ChangelogOperation[]) => ({
@@ -202,12 +244,7 @@ export function readPubsubSnapshot({
             rollbackChain: ledger.map(ledgerEntry),
           }
 
-    const outbox = db
-      .prepare<[], OutboxRow>('SELECT seq, topic, op, id, attributes, payload FROM outbox ORDER BY row_id')
-      .all()
-      .map(outboxOperation)
-
-    return snapshot(state, sequence, outbox)
+    return snapshot(state, sequence, readOutbox(db).map(outboxOperation))
   } finally {
     db.close()
     copy.remove()

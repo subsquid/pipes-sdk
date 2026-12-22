@@ -2,6 +2,7 @@ import type { BlockCursor, Logger } from '~/core/index.js'
 import { pubsubTarget } from '~/targets/pubsub/index.js'
 
 import { type Erc20Row, type Observation, TABLE_NAMES, type TableName, erc20Stream } from '../scenarios/erc20.js'
+import type { PubsubStateVariant } from './states.js'
 
 /** The project and topic the pipe publishes to. */
 export const PROJECT_ID = 'ct'
@@ -32,7 +33,7 @@ export function rowId({ table, blockNumber }: { table: string; blockNumber: numb
 
 /**
  * Streams `range` to the bus as a changelog of write-once rows (class C), with the producer's state
- * in the SQLite file at `statePath`. Every row is published, from the range start. `coldStart`
+ * in the SQLite file at `statePath`, kept by the implementation `state`. Every row is published, from the range start. `coldStart`
  * declares the bootstrap a first run needs (CN-46). `onFork` sees every fork's canonical chain
  * before the target compensates.
  */
@@ -41,6 +42,7 @@ export function streamPubsub({
   url,
   bus,
   statePath,
+  state,
   coldStart,
   logger,
   observe,
@@ -50,6 +52,7 @@ export function streamPubsub({
   url: string
   bus: BusAddress
   statePath: string
+  state: PubsubStateVariant
   coldStart: boolean
   logger: Logger
   observe: (observation: Observation) => void
@@ -57,7 +60,7 @@ export function streamPubsub({
 }): Promise<void> {
   const target = pubsubTarget<{ rows: ChangelogRow[] }>({
     pubsub: { projectId: bus.projectId, apiEndpoint: bus.endpoint },
-    state: { path: statePath },
+    state: state.option(statePath),
     allowColdStart: coldStart,
     publishFrom: range.from,
     topics: {

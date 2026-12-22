@@ -3,11 +3,25 @@ import { copyFileSync, readFileSync } from 'node:fs'
 import Database from 'better-sqlite3'
 import { describe, expect } from 'vitest'
 
+import { ChunkedSqlitePubsubState, type PendingOperation } from '~/targets/pubsub/index.js'
+import { testLogger } from '~/testing/index.js'
+
 import type { BusMessage } from './bus.js'
-import { it } from './harness.js'
-import { materialize, readPubsubSnapshot } from './probe.js'
+import { it as harness } from './harness.js'
+import { materialize, readOutboxChunks, readPubsubSnapshot } from './probe.js'
 
 const PIPE_ID = 'probe'
+
+const it = harness.extend<{ chunked: ChunkedSqlitePubsubState }>({
+  chunked: async ({ pubsub }, use) => {
+    const state = new ChunkedSqlitePubsubState({ path: pubsub.statePath })
+    await state.open({ cursorKey: PIPE_ID, logger: testLogger() })
+
+    await use(state)
+
+    await state.close()
+  },
+})
 
 type StateFile = {
   meta?: Record<string, string>
@@ -137,6 +151,55 @@ describe('readPubsubSnapshot', () => {
         row: { blockNumber: 4, value: 'x' },
       },
     ])
+  })
+
+  it('reads the outbox of a chunked state: the operations the producer has not confirmed', async ({
+    pubsub,
+    chunked,
+  }) => {
+    const operation = (block: number): PendingOperation => ({
+      route: 'rows',
+      topic: 'ct-erc20',
+      orderingKey: '',
+      mode: 'event',
+      op: 'upsert',
+      id: `transfers:${block}`,
+      idSource: 'row',
+      attributes: { table: 'transfers' },
+      payload: Buffer.from(JSON.stringify({ blockNumber: block })),
+      blockNumber: block,
+      rollbackable: false,
+    })
+    const batch = (block: number) => ({
+      operations: [operation(block), operation(block + 1)],
+      ledger: [],
+      cursor: cursor(block + 1),
+      finalized: null,
+      forkCapable: false,
+    })
+    await chunked.commit(batch(4))
+    await chunked.confirm([1])
+    await chunked.commit(batch(6))
+    await chunked.close()
+
+    const snapshot = readPubsubSnapshot({
+      path: pubsub.statePath,
+      id: PIPE_ID,
+      messages: [],
+      readOutbox: readOutboxChunks,
+    })
+
+    expect(snapshot.sequence).toBe(4)
+    expect(snapshot.outbox).toStrictEqual(
+      [5, 6, 7].map((block) => ({
+        topic: 'ct-erc20',
+        seq: block - 3,
+        op: 'upsert',
+        id: `transfers:${block}`,
+        attributes: { table: 'transfers' },
+        row: { blockNumber: block },
+      })),
+    )
   })
 
   it('reads every message on the bus, the finality reference apart from the filter attributes (RP-45)', ({

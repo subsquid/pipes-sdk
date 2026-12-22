@@ -1,10 +1,10 @@
-import { describe, expect } from 'vitest'
+import { expect } from 'vitest'
 
 import { testLogger } from '~/testing/index.js'
 
 import { S3, s3RowsUpTo } from '../scenarios/fork.js'
 import { s3FullStream } from '../scenarios/full-stream.js'
-import { crashAt, it, readPubsubStore, resumeToEnd, runToEnd } from './harness.js'
+import { crashAt, describeEachState, it, readPubsubStore, resumeToEnd, runToEnd } from './harness.js'
 import { streamPubsub } from './pipe.js'
 
 const POINTS = [
@@ -19,7 +19,7 @@ const POINTS = [
   },
 ] as const
 
-describe('pubsub · fork depth and partitioning (CT-2/CT-3)', () => {
+describeEachState('pubsub · fork depth and partitioning (CT-2/CT-3)', () => {
   for (const ancestor of [S3.latest - 1, S3.ancestor, S3.raisedTo]) {
     for (const blocksPerResponse of [1, S3.blocksPerResponse]) {
       // The original combination, including target-specific assertions, lives in fork.test.ts.
@@ -82,7 +82,7 @@ describe('pubsub · fork depth and partitioning (CT-2/CT-3)', () => {
   }
 })
 
-describe('pubsub · finality conflict (CT-3)', () => {
+describeEachState('pubsub · finality conflict (CT-3)', () => {
   it('compensates to the finalized baseline before halting on a finality conflict', async ({ simulateS3, pubsub }) => {
     const options = { ancestor: S3.raisedTo - 1 }
     const simulator = await simulateS3(options)
@@ -93,6 +93,7 @@ describe('pubsub · finality conflict (CT-3)', () => {
         url: simulator.chain.url,
         bus: pubsub.bus,
         statePath: pubsub.statePath,
+        state: pubsub.state,
         coldStart: true,
         logger: testLogger(),
         observe: () => {},
