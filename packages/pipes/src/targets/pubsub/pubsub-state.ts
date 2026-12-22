@@ -1099,6 +1099,7 @@ export class SqlitePubsubState implements PubsubState {
 
     const db = this.#db!
     // The row ids of one committed batch are consecutive, so a full confirmation is one statement.
+    // For such ids, a range DELETE is faster than `IN (SELECT value FROM json_each(?))`.
     const ranges = consecutiveRanges(rowIds)
 
     this.#transaction('BEGIN IMMEDIATE', ROLLED_BACK.confirm, () => {

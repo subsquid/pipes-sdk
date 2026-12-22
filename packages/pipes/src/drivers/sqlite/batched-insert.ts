@@ -50,6 +50,10 @@ export class BatchedInsert<Column extends string> {
   }
 
   flush(): void {
+    if (this.#params.length === 0) {
+      return
+    }
+
     const { columns, rowSql, batchSql } = this.#statements
     const params = this.#params
     this.#params = []
