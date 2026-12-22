@@ -1,17 +1,17 @@
-import {
-  BlockCursor,
-  CursorKey,
-  Logger,
-  RollbackRecord,
-  TargetState,
-  normalizeFinalized,
-  resolveForkCursor,
-} from '~/core/index.js'
+import { BlockCursor, CursorKey, Logger, TargetState } from '~/core/index.js'
 import { BatchedInsert, insertStatements } from '~/drivers/sqlite/batched-insert.js'
-import { SqliteOptions, SqliteSync, isStorageFailure, loadSqlite, rollbackQuietly } from '~/drivers/sqlite/sqlite.js'
+import { SqliteOptions, SqliteSync } from '~/drivers/sqlite/sqlite.js'
 
 import { PUBSUB_ERROR_CODES, PubsubTargetError } from './errors.js'
-import { MAX_SEQUENCE_VALUE, PubsubOp } from './protocol.js'
+import { PubsubOp } from './protocol.js'
+import {
+  META_FOLDED_THROUGH,
+  META_SCHEMA_VERSION,
+  ROLLED_BACK,
+  SqliteStateFile,
+  asBlob,
+  identityKey,
+} from './sqlite-state-file.js'
 
 export const STATE_SCHEMA_VERSION = '4'
 
@@ -111,8 +111,6 @@ export interface PubsubState {
   close(): Promise<void>
 }
 
-type MetaRow = { value: string }
-type CursorRow = { latest: string; finalized: string | null }
 type OutboxDbRow = {
   row_id: number
   route: string
@@ -137,16 +135,9 @@ type ManifestDbRow = {
   payload: Uint8Array | Buffer | null
 }
 
-const META_SEQUENCE = 'sequence'
-const META_CURSOR_KEY = 'cursor_key'
 const META_MATERIALIZED_ID_SOURCE = 'materialized_id_source:'
 /** The target owns this value; it is declared here so a schema migration can rewrite it. */
 export const META_WIRE_CONFIG = 'wire_config'
-/**
- * The highest finalized block whose manifest rows are already folded into baselines. Rows at or
- * below it are dead: every read skips them, and compaction deletes them in small chunks.
- */
-const META_FOLDED_THROUGH = 'folded_through'
 
 /**
  * Rows one compaction transaction deletes. A bigger chunk makes compaction finish sooner in
@@ -154,13 +145,6 @@ const META_FOLDED_THROUGH = 'folded_through'
  * one chunk then waits longer.
  */
 export const COMPACTION_CHUNK_ROWS = 1000
-
-/**
- * An unambiguous key for a composite identity. A separator-joined string is not one:
- * `("a", "b c")` and `("a b", "c")` collide, and for a fork that means two orphaned rows
- * folding into one group — one compensation published where two are owed.
- */
-const identityKey = (...parts: string[]) => JSON.stringify(parts)
 
 /**
  * Attributes are stored and compared in one canonical form, so an id whose route emits the
@@ -180,25 +164,6 @@ function asBytes(value: Uint8Array | Buffer | null): Uint8Array {
   if (!value) return new Uint8Array()
 
   return value instanceof Uint8Array ? value : new Uint8Array(value)
-}
-
-function asBlob(value: Uint8Array): Buffer {
-  return Buffer.from(value.buffer, value.byteOffset, value.byteLength)
-}
-
-function isLockError(e: unknown): boolean {
-  const message = e instanceof Error ? e.message : String(e)
-
-  return /database is locked|SQLITE_BUSY/i.test(message)
-}
-
-function lockedError(path: string, cause: unknown): PubsubTargetError {
-  return new PubsubTargetError(PUBSUB_ERROR_CODES.STATE_LOCKED, [
-    `Another process holds the PubSub state file "${path}".`,
-    'Exactly one producer may own a state file: it is the authoritative sequencer for every id it ' +
-      'publishes, and a second writer would hand consumers sequence numbers they have already seen.',
-    cause instanceof Error ? cause.message : String(cause),
-  ])
 }
 
 const OUTBOX_INSERT = insertStatements('outbox', [
@@ -259,21 +224,8 @@ export type SqlitePubsubStateOptions = {
   [INTERNAL_DRIVER]?: (options: SqliteOptions) => Promise<SqliteSync>
 }
 
-/**
- * What a rolled-back transaction means for whoever reads E2426. `confirm` runs after the
- * batch is on the wire, so the one message that fits every site would tell an operator the
- * opposite of what happened and invite a replay.
- */
-const ROLLED_BACK = {
-  schema: 'The state file is unchanged.',
-  commit: 'The batch was rolled back and nothing was published.',
-  confirm:
-    'The batch was already published — only its outbox acknowledgement was rolled back, so those ' +
-    'rows stay queued and will be delivered again.',
-  fork: 'The fork compensation was rolled back, so the state still describes the pre-fork chain.',
-  compact:
-    'Only the cleanup of already finalized rows was rolled back; it runs again when the finalized head next moves.',
-} as const
+const COMPACTION_ROLLED_BACK =
+  'Only the cleanup of already finalized rows was rolled back; it runs again when the finalized head next moves.'
 
 /**
  * Schema 3 stored `[namespace, uidAttribute, messageOrdering, encoders]`, keying each encoder by
@@ -298,15 +250,11 @@ function wireConfigV4(stored: string): string {
 export class SqlitePubsubState implements PubsubState {
   readonly #options: SqlitePubsubStateOptions
   readonly #key: CursorKey
-  #db?: SqliteSync
+  #file?: SqliteStateFile
   #logger?: Logger
-  /** False once a rollback could not run: the connection may still hold an open transaction. */
-  #unwound = true
   /** In-memory copy of META_FOLDED_THROUGH; -1 until the first fold. */
   #foldedThrough = -1
   #compaction?: NodeJS.Immediate
-  /** The last sequence number handed out in the open write transaction, not yet stored. */
-  #stagedSeq?: number
   /** While false, a fold skips its manifest scan. Never set back to false while the state is open. */
   #mayHoldMaterializedRows = false
 
@@ -317,6 +265,10 @@ export class SqlitePubsubState implements PubsubState {
 
   get cursorKey(): string {
     return this.#key.value
+  }
+
+  get #db(): SqliteSync | undefined {
+    return this.#file?.db
   }
 
   async open({
@@ -331,21 +283,9 @@ export class SqlitePubsubState implements PubsubState {
     this.#key.bind(cursorKey)
     this.#logger = logger
 
-    let db: SqliteSync
-    try {
-      db = await (this.#options[INTERNAL_DRIVER] ?? loadSqlite)({ path: this.#options.path })
-    } catch (e) {
-      // A live producer holds the file in exclusive locking mode, so the second one fails
-      // right here — on the driver's own WAL pragma, before any target code runs.
-      if (isLockError(e)) throw lockedError(this.#options.path, e)
-
-      throw new PubsubTargetError(PUBSUB_ERROR_CODES.STATE_UNAVAILABLE, [
-        `Cannot open the PubSub state file at "${this.#options.path}": ${e instanceof Error ? e.message : String(e)}`,
-        'The state is the producer’s sequencer — it must live on a persistent volume, not ephemeral container storage.',
-      ])
-    }
-
-    this.#db = db
+    const file = await SqliteStateFile.open({ path: this.#options.path, load: this.#options[INTERNAL_DRIVER] })
+    const db = file.db
+    this.#file = file
 
     // Every refusal below happens with the exclusive lock already held, so it releases the
     // file on the way out: otherwise a caller that retries in the same process meets its own
@@ -361,10 +301,9 @@ export class SqlitePubsubState implements PubsubState {
       // state has no record of, so the target pays for FULL.
       db.exec('PRAGMA synchronous = FULL;')
 
-      this.#lock()
-      this.#initializeSchema()
+      file.lock()
 
-      let version = this.getMetaSync('schema_version')
+      let version = file.schemaVersion()
       if (version === '3') {
         this.#migrateV3ToV4()
         version = STATE_SCHEMA_VERSION
@@ -377,6 +316,8 @@ export class SqlitePubsubState implements PubsubState {
         ])
       }
 
+      this.#initializeSchema()
+
       const coldStart = !version
 
       // Stamping is the bootstrap. A caller that will not permit one gets the report and an
@@ -386,11 +327,9 @@ export class SqlitePubsubState implements PubsubState {
       }
 
       if (coldStart) {
-        this.setMetaSync('schema_version', STATE_SCHEMA_VERSION)
-        this.setMetaSync(META_SEQUENCE, '0')
-        this.setMetaSync(META_CURSOR_KEY, this.#key.value)
+        file.stamp(STATE_SCHEMA_VERSION, this.#key.value)
       } else {
-        this.#assertSameProducer()
+        file.assertSameProducer(this.#key.value)
 
         // A previous run may have stopped before compaction caught up.
         this.#foldedThrough = Number(this.getMetaSync(META_FOLDED_THROUGH) ?? '-1')
@@ -410,101 +349,12 @@ export class SqlitePubsubState implements PubsubState {
     }
   }
 
-  /**
-   * A state file is one producer's sequencer, not a shared cache. The outbox, the manifest
-   * and the counter are producer-wide — only the cursor row is keyed — so opening another
-   * pipe's file would report a clean warm start while inheriting its unpublished operations.
-   */
-  #assertSameProducer(): void {
-    const storedKey = this.getMetaSync(META_CURSOR_KEY)
-    if (storedKey !== undefined && storedKey !== this.#key.value) {
-      throw new PubsubTargetError(PUBSUB_ERROR_CODES.STATE_IDENTITY_MISMATCH, [
-        `The PubSub state at "${this.#options.path}" belongs to producer "${storedKey}", but this pipe ` +
-          `binds "${this.#key.value}".`,
-        'One state file per producer: its outbox, manifest and sequence counters are producer-wide, so ' +
-          'adopting this one would publish another producer’s pending operations under this pipe’s identity.',
-      ])
-    }
-
-    // Written on first open of a file that predates these keys, so the checks bind from now on.
-    if (storedKey === undefined) this.setMetaSync(META_CURSOR_KEY, this.#key.value)
-  }
-
-  /**
-   * Exclusive locking mode makes the invariant an OS-level fact rather than a convention:
-   * a second producer on the same file fails here, instead of silently double-assigning
-   * sequence numbers that a conforming consumer would discard as duplicates.
-   */
-  #lock(): void {
-    const db = this.#db!
-    try {
-      db.exec('PRAGMA locking_mode = EXCLUSIVE;')
-      db.exec('BEGIN IMMEDIATE')
-      db.exec('COMMIT')
-    } catch (e) {
-      throw lockedError(this.#options.path, e)
-    }
-  }
-
-  /**
-   * The single write path. On failure the transaction is unwound and the caller sees the
-   * failure that caused it: SQLite has already aborted the transaction itself for a full or
-   * failing volume, and a bare `ROLLBACK` would throw over the top of the real error.
-   */
-  #transaction<T>(begin: 'BEGIN' | 'BEGIN IMMEDIATE', rolledBack: string, body: () => T): T {
-    const db = this.#db!
-
-    // A rollback that could not run at all left the transaction open. Clearing it here keeps
-    // the next BEGIN from failing over the top of that error, one call late.
-    if (!this.#unwound) {
-      this.#unwound = rollbackQuietly(db)
-    }
-
-    try {
-      db.exec(begin)
-      const result = body()
-      if (this.#stagedSeq !== undefined) {
-        this.setMetaSync(META_SEQUENCE, String(this.#stagedSeq))
-      }
-      db.exec('COMMIT')
-
-      return result
-    } catch (e) {
-      this.#unwound = rollbackQuietly(db)
-
-      throw this.#storageError(e, rolledBack)
-    } finally {
-      this.#stagedSeq = undefined
-    }
-  }
-
-  /** A full or unreadable volume is the store failing, not the batch — say so by that name. */
-  #storageError(e: unknown, rolledBack: string): unknown {
-    if (!isStorageFailure(e)) return e
-
-    const error = new PubsubTargetError(PUBSUB_ERROR_CODES.STATE_WRITE_FAILED, [
-      `The PubSub state at "${this.#options.path}" could not be written: ` +
-        (e instanceof Error ? e.message : String(e)),
-      `${rolledBack} The state is the producer’s sequencer — check the free space and the ` +
-        'health of the volume that holds it.',
-    ])
-    error.cause = e
-
-    return error
-  }
-
   #initializeSchema(): void {
-    const db = this.#db!
+    const file = this.#file!
+    const db = file.db
 
-    this.#transaction('BEGIN', ROLLED_BACK.schema, () => {
-      db.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)`)
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS cursor (
-          id          TEXT PRIMARY KEY,
-          latest      TEXT,
-          finalized   TEXT,
-          updated_at  INTEGER
-        )`)
+    file.transaction('BEGIN', ROLLED_BACK.schema, () => {
+      file.createSharedTables()
       db.exec(`
         CREATE TABLE IF NOT EXISTS outbox (
           row_id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -517,12 +367,6 @@ export class SqlitePubsubState implements PubsubState {
           attributes    TEXT,
           payload       BLOB,
           block_number  INTEGER
-        )`)
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS ledger_blocks (
-          number     INTEGER PRIMARY KEY,
-          hash       TEXT,
-          timestamp  INTEGER
         )`)
       db.exec(`
         CREATE TABLE IF NOT EXISTS manifest (
@@ -582,9 +426,10 @@ export class SqlitePubsubState implements PubsubState {
    * namespace consumers already read.
    */
   #migrateV3ToV4(): void {
-    const db = this.#db!
+    const file = this.#file!
+    const db = file.db
 
-    this.#transaction('BEGIN IMMEDIATE', ROLLED_BACK.schema, () => {
+    file.transaction('BEGIN IMMEDIATE', ROLLED_BACK.schema, () => {
       const signals = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM outbox WHERE kind = 'signal'")?.n ?? 0
       if (signals > 0) {
         throw new PubsubTargetError(PUBSUB_ERROR_CODES.STATE_SCHEMA_VERSION, [
@@ -602,21 +447,18 @@ export class SqlitePubsubState implements PubsubState {
         this.setMetaSync(META_WIRE_CONFIG, wireConfigV4(wireConfig))
       }
 
-      this.setMetaSync('schema_version', STATE_SCHEMA_VERSION)
+      this.setMetaSync(META_SCHEMA_VERSION, STATE_SCHEMA_VERSION)
     })
   }
 
   // ─── meta ───────────────────────────────────────────────────────────────────
 
   getMetaSync(key: string): string | undefined {
-    return this.#db!.get<MetaRow>('SELECT value FROM meta WHERE key = ?', [key])?.value
+    return this.#file!.getMeta(key)
   }
 
   setMetaSync(key: string, value: string): void {
-    this.#db!.exec(
-      'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value',
-      [key, value],
-    )
+    this.#file!.setMeta(key, value)
   }
 
   async getMeta(key: string): Promise<string | undefined> {
@@ -630,56 +472,19 @@ export class SqlitePubsubState implements PubsubState {
   // ─── cursor ─────────────────────────────────────────────────────────────────
 
   async getCursor(): Promise<TargetState | undefined> {
-    const row = this.#db!.get<CursorRow>('SELECT latest, finalized FROM cursor WHERE id = ?', [this.#key.value])
-    if (!row?.latest) return
-
-    // The finalized floor is handed back explicitly — the source seeds its monotonic
-    // watermark from it, and `null` has to state the absence rather than omit it (RP-3).
-    return {
-      latest: JSON.parse(row.latest) as BlockCursor,
-      finalized: normalizeFinalized(row.finalized ? (JSON.parse(row.finalized) as BlockCursor) : undefined) ?? null,
-    }
-  }
-
-  #saveCursor(cursor: BlockCursor, finalized: BlockCursor | null): void {
-    this.#db!.exec(
-      `INSERT INTO cursor (id, latest, finalized, updated_at) VALUES (?, ?, ?, ?)
-       ON CONFLICT (id) DO UPDATE SET latest = excluded.latest, finalized = excluded.finalized, updated_at = excluded.updated_at`,
-      [this.#key.value, JSON.stringify(cursor), finalized ? JSON.stringify(finalized) : null, Date.now()],
-    )
-  }
-
-  // ─── sequencing ─────────────────────────────────────────────────────────────
-
-  /**
-   * One producer-wide version counter, independent of topics and ordering keys. Counted in
-   * memory and stored once, just before the transaction commits, so a rollback discards it.
-   * Call only inside a #transaction body: only #transaction stores the counter.
-   */
-  #nextSeq(context: { route: string; topic: string }): number {
-    const current = this.#stagedSeq ?? Number(this.getMetaSync(META_SEQUENCE) ?? '0')
-    if (!Number.isSafeInteger(current) || current < 0 || current >= MAX_SEQUENCE_VALUE) {
-      throw new PubsubTargetError(PUBSUB_ERROR_CODES.SEQUENCE_EXHAUSTED, [
-        `The PubSub change sequence cannot advance past ${String(current)} for route "${context.route}" ` +
-          `(topic "${context.topic}").`,
-        'Start a new feed with a fresh namespace and state before publishing more operations.',
-      ])
-    }
-
-    this.#stagedSeq = current + 1
-
-    return this.#stagedSeq
+    return this.#file!.getCursor(this.#key.value)
   }
 
   // ─── per-batch transaction (CN-17) ──────────────────────────────────────────
 
   async commit({ operations, ledger, cursor, finalized, forkCapable }: CommitInput): Promise<void> {
-    const db = this.#db!
+    const file = this.#file!
+    const db = file.db
 
     // Only a finalized head that moved forward has anything new to fold.
     const foldTo = finalized && finalized.number > this.#foldedThrough ? finalized.number : undefined
 
-    this.#transaction('BEGIN IMMEDIATE', ROLLED_BACK.commit, () => {
+    file.transaction('BEGIN IMMEDIATE', ROLLED_BACK.commit, () => {
       const outbox = new BatchedInsert(db, OUTBOX_INSERT)
       const manifest = new BatchedInsert(db, MANIFEST_INSERT)
       // A route that passes one attributes object for all its rows has it serialized once.
@@ -687,7 +492,7 @@ export class SqlitePubsubState implements PubsubState {
       let attributes = ''
 
       for (const operation of operations) {
-        const seq = this.#nextSeq(operation)
+        const seq = file.nextSeq(operation)
         const payload = asBlob(operation.payload)
         if (operation.attributes !== serializedFrom) {
           serializedFrom = operation.attributes
@@ -759,15 +564,8 @@ export class SqlitePubsubState implements PubsubState {
       outbox.flush()
       manifest.flush()
 
-      for (const block of ledger) {
-        db.exec(
-          `INSERT INTO ledger_blocks (number, hash, timestamp) VALUES (?, ?, ?)
-           ON CONFLICT (number) DO UPDATE SET hash = excluded.hash, timestamp = excluded.timestamp`,
-          [block.number, block.hash ?? null, block.timestamp ?? null],
-        )
-      }
-
-      this.#saveCursor(cursor, finalized)
+      file.saveLedger(ledger)
+      file.saveCursor(this.#key.value, cursor, finalized)
 
       if (foldTo !== undefined) {
         this.#foldFinalized(foldTo)
@@ -974,11 +772,12 @@ export class SqlitePubsubState implements PubsubState {
 
   /** Deletes up to one chunk of dead rows. Returns true when more may remain. */
   #compactChunk(): boolean {
-    const db = this.#db!
+    const file = this.#file!
+    const db = file.db
     const through = this.#foldedThrough
     let deleted = 0
 
-    this.#transaction('BEGIN IMMEDIATE', ROLLED_BACK.compact, () => {
+    file.transaction('BEGIN IMMEDIATE', COMPACTION_ROLLED_BACK, () => {
       const rows = db.all<{ row_id: number; topic: string; ordering_key: string; id: string }>(
         'SELECT rowid AS row_id, topic, ordering_key, id FROM manifest WHERE block_number <= ? LIMIT ?',
         [through, COMPACTION_CHUNK_ROWS],
@@ -1097,12 +896,13 @@ export class SqlitePubsubState implements PubsubState {
   async confirm(rowIds: number[]): Promise<void> {
     if (!rowIds.length) return
 
-    const db = this.#db!
+    const file = this.#file!
+    const db = file.db
     // The row ids of one committed batch are consecutive, so a full confirmation is one statement.
     // For such ids, a range DELETE is faster than `IN (SELECT value FROM json_each(?))`.
     const ranges = consecutiveRanges(rowIds)
 
-    this.#transaction('BEGIN IMMEDIATE', ROLLED_BACK.confirm, () => {
+    file.transaction('BEGIN IMMEDIATE', ROLLED_BACK.confirm, () => {
       for (const range of ranges) {
         db.exec('DELETE FROM outbox WHERE row_id BETWEEN ? AND ?', range)
       }
@@ -1125,19 +925,18 @@ export class SqlitePubsubState implements PubsubState {
   // ─── fork (CN-35) ───────────────────────────────────────────────────────────
 
   async fork(canonicalBlocks: BlockCursor[]): Promise<BlockCursor | null> {
-    const db = this.#db!
+    const file = this.#file!
+    const db = file.db
 
-    const persisted = await this.getCursor()
-    const finalized = persisted?.finalized ?? undefined
-    const safe = await resolveForkCursor(this.#records(finalized), canonicalBlocks)
+    // On a dead end `rollbackTo` is the finalized block, so the entire rollbackable manifest
+    // folds back to the finalized baselines.
+    const { safe, finalized, rollbackTo, floor } = await file.resolveFork({
+      cursorKey: this.#key.value,
+      foldedThrough: this.#foldedThrough,
+      canonicalBlocks,
+    })
 
-    // Dead end: nothing local proves which published operations are canonical, so fold the
-    // ENTIRE rollbackable manifest back to the finalized baselines and stop. Fail-closed —
-    // if the fork invalidated the finalized floor itself, the consumer needs a rebuild.
-    const rollbackTo = safe ?? finalized ?? null
-    const floor = rollbackTo?.number ?? -1
-
-    this.#transaction('BEGIN IMMEDIATE', ROLLED_BACK.fork, () => {
+    file.transaction('BEGIN IMMEDIATE', ROLLED_BACK.fork, () => {
       const compensations = this.#compensate(floor)
       this.#logger?.debug(
         `fork at block ${floor}: ${compensations} compensating operation(s) enqueued${safe ? '' : ' (dead-end fork)'}`,
@@ -1158,7 +957,7 @@ export class SqlitePubsubState implements PubsubState {
       )
 
       if (rollbackTo) {
-        this.#saveCursor(rollbackTo, finalized ?? null)
+        file.saveCursor(this.#key.value, rollbackTo, finalized ?? null)
       }
     })
 
@@ -1284,9 +1083,10 @@ export class SqlitePubsubState implements PubsubState {
   }): void {
     // Compensations take the producer's next number: never a reused or rewound one, so a
     // repair always dominates the operation it repairs.
-    const seq = this.#nextSeq(compensation)
+    const file = this.#file!
+    const seq = file.nextSeq(compensation)
 
-    this.#db!.exec(
+    file.db.exec(
       `INSERT INTO outbox (route, topic, op, id, ordering_key, seq, attributes, payload, block_number)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
@@ -1303,33 +1103,12 @@ export class SqlitePubsubState implements PubsubState {
     )
   }
 
-  /**
-   * The block ledger IS the rollback chain — one record, newest blocks last, plus the
-   * persisted finalized floor `resolveForkCursor` refuses to walk past.
-   */
-  async *#records(finalized?: BlockCursor): AsyncIterable<RollbackRecord> {
-    const blocks = this.#db!.all<{ number: number; hash: string | null; timestamp: number | null }>(
-      'SELECT number, hash, timestamp FROM ledger_blocks WHERE number > ? ORDER BY number DESC',
-      [this.#foldedThrough],
-    )
-
-    yield {
-      rollbackChain: blocks.map((b) => ({
-        number: b.number,
-        hash: b.hash ?? undefined,
-        timestamp: b.timestamp ?? undefined,
-      })) as BlockCursor[],
-      finalized,
-    }
-  }
-
   async close(): Promise<void> {
     clearImmediate(this.#compaction)
     this.#compaction = undefined
 
-    // Releases the exclusive lock — a restart in the same process must be able to reopen it.
-    this.#db?.close()
-    this.#db = undefined
+    this.#file?.close()
+    this.#file = undefined
     this.#logger = undefined
   }
 }

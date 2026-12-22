@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'vitest'
 
 import type { BatchContext, BlockCursor } from '~/core/index.js'
-import { loadSqlite } from '~/drivers/sqlite/sqlite.js'
+import { type SqliteSync, loadSqlite } from '~/drivers/sqlite/sqlite.js'
 import { evmQuery } from '~/evm/evm-query-builder.js'
 import { mockMetricsServer, testLogger } from '~/testing/index.js'
 
@@ -81,6 +81,48 @@ export class FakePublisher implements Publisher {
           seq: Number.parseInt(payload._CHANGE_SEQUENCE_NUMBER, 16),
         }
       })
+  }
+}
+
+export type SqliteDriver = typeof loadSqlite
+
+export type Fault = { error: Error; selfRollback: boolean }
+
+/**
+ * A real driver with one statement rigged to fail. `selfRollback` models the SQLITE_FULL /
+ * SQLITE_IOERR class, where SQLite unwinds the transaction before handing the error back.
+ */
+export class FaultyDriver {
+  #inner?: SqliteSync
+  faultOn?: (sql: string) => Fault | undefined
+
+  readonly load: SqliteDriver = async (options) => {
+    const inner = await loadSqlite(options)
+    this.#inner = inner
+
+    return {
+      get: (sql, params) => inner.get(sql, params),
+      all: (sql, params) => inner.all(sql, params),
+      stream: (sql, params) => inner.stream(sql, params),
+      close: () => inner.close(),
+      exec: (sql, params) => {
+        const fault = this.faultOn?.(sql)
+        if (!fault) {
+          return inner.exec(sql, params)
+        }
+
+        if (fault.selfRollback) {
+          inner.exec('ROLLBACK')
+        }
+
+        throw fault.error
+      },
+    }
+  }
+
+  /** Reads bypass the fault, so a test can assert what the failed transaction left behind. */
+  count(table: string): number {
+    return this.#inner!.get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`)!.n
   }
 }
 
