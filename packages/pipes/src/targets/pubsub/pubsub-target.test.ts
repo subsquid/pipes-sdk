@@ -1679,6 +1679,25 @@ describe('pubsubTarget', () => {
       expect(restarted.published).toHaveLength(0)
     })
 
+    withStatePath('refuses a custom encoder output that is not text or bytes at publish', async ({ statePath }) => {
+      const publisher = new FakePublisher()
+      let calls = 0
+
+      await expect(
+        driveBatches({
+          statePath,
+          publisher,
+          blocks: [1],
+          finalized: 0,
+          targetOptions: {
+            topics: { blocks: { ...blocksRoute(), encode: () => (calls++ === 0 ? '{}' : (5 as never)) } },
+          },
+        }),
+      ).rejects.toMatchObject({ code: PUBSUB_ERROR_CODES.MESSAGE_TOO_LARGE })
+
+      expect(publisher.published).toHaveLength(0)
+    })
+
     it('refuses a uidAttribute change before recovery can mutate the envelope', async () => {
       const statePath = tempStatePath()
 

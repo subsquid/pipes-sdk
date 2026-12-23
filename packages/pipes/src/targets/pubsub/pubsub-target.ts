@@ -1019,7 +1019,8 @@ class WriteContext {
     const attributes = buildAttributes(row, this.#attributeOptions())
     const wire = { rowId: row.rowId, topic: row.topic, orderingKey: row.orderingKey, attributes, payload }
 
-    if (payload.byteLength > this.#payloadBytesThatAlwaysFit(row.topic)) {
+    // Written as "not known to fit" so that a route encoder output with no byte length is checked.
+    if (!(payload.byteLength <= this.#payloadBytesThatAlwaysFit(row.topic))) {
       assertPublishRequestSize({ ...wire, payloadBytes: payload.byteLength }, { route: row.route })
     }
 
