@@ -288,7 +288,94 @@ function encodeValue(value: unknown, path: string, seen: Set<object>, omitKey?: 
  * raises a coded error naming its path.
  */
 export function canonicalJson(value: unknown): string {
-  return encodeValue(value, '$', new Set())
+  return encodeCanonical(value)
+}
+
+function encodeCanonical(value: unknown, omitKey?: string): string {
+  return encodeValueFast(value, 0, omitKey) ?? encodeValue(value, '$', new Set(), omitKey)
+}
+
+/** Deeper values, which include every cycle, are left to `encodeValue`. */
+const FAST_ENCODE_MAX_DEPTH = 32
+
+/**
+ * `encodeValue` without the error path and the cycle set, which cost an allocation per field.
+ * Returns `undefined` for anything `encodeValue` rejects or that is nested too deep, so that
+ * `encodeValue` then reports the error with its path.
+ */
+function encodeValueFast(value: unknown, depth: number, omitKey?: string): string | undefined {
+  switch (typeof value) {
+    case 'string':
+      return JSON.stringify(value)
+
+    case 'number':
+      if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) return undefined
+
+      return String(value === 0 ? 0 : value)
+
+    case 'boolean':
+      return value ? 'true' : 'false'
+
+    case 'bigint':
+      return `"${value.toString(10)}"`
+
+    case 'object':
+      break
+
+    default:
+      return undefined
+  }
+
+  if (value === null) return 'null'
+  if (depth >= FAST_ENCODE_MAX_DEPTH) return undefined
+
+  if (Array.isArray(value)) {
+    let out = '['
+    for (let i = 0; i < value.length; i++) {
+      const item = encodeValueFast(value[i], depth + 1)
+      if (item === undefined) return undefined
+
+      if (i > 0) out += ','
+      out += item
+    }
+
+    return `${out}]`
+  }
+
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? JSON.stringify(value.toISOString()) : undefined
+  }
+
+  if (value instanceof ArrayBuffer) {
+    return `"${hex(new Uint8Array(value))}"`
+  }
+
+  if (ArrayBuffer.isView(value)) {
+    return `"${hex(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))}"`
+  }
+
+  if (!isPlainObject(value)) return undefined
+
+  const { sorted, quoted } = resolveSortedKeys(Object.keys(value))
+  let out = '{'
+  let written = 0
+  for (let i = 0; i < sorted.length; i++) {
+    const key = sorted[i]!
+    if (key === omitKey) continue
+
+    const raw = value[key]
+    if (raw === undefined) continue
+
+    const item = encodeValueFast(raw, depth + 1)
+    if (item === undefined) return undefined
+
+    if (written > 0) out += ','
+    out += quoted[i]!
+    out += item
+    written++
+  }
+
+  return `${out}}`
 }
 
 const encoder = new TextEncoder()
@@ -321,7 +408,7 @@ export function encodeRow(data: unknown): Uint8Array {
     }
   }
 
-  return toBytes(encodeValue(data, '$', new Set(), CDC_FIELDS.id))
+  return toBytes(encodeCanonical(data, CDC_FIELDS.id))
 }
 
 const decoder = new TextDecoder()
@@ -331,6 +418,10 @@ function decodeRow(data: Uint8Array): Record<string, unknown> {
 }
 
 export function changeSequenceNumber(seq: number | string, context: { route?: string; topic?: string } = {}): string {
+  if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0) {
+    return seq.toString(16).toUpperCase()
+  }
+
   const value = BigInt(seq)
   if (value < 0n || value > BigInt(MAX_SEQUENCE_VALUE)) {
     const where = context.route && context.topic ? ` for route "${context.route}" (topic "${context.topic}")` : ''
@@ -377,6 +468,21 @@ export function canonicalCdcMessageBytes(operation: CdcOperation): number {
   return operation.payload.byteLength + metadataBytes - 2 + separatorBytes
 }
 
+const MAX_SEQUENCE_HEX_LENGTH = MAX_SEQUENCE_VALUE.toString(16).length
+
+/** At most six bytes per UTF-16 code unit (a `\uXXXX` escape), plus the two quotes. */
+const maxJsonStringBytes = (value: string) => 6 * value.length + 2
+
+/**
+ * An upper bound of `canonicalCdcMessageBytes` for every sequence number, from lengths alone.
+ * Cheaper than the exact size, and enough to prove that a small row fits.
+ */
+export function maxCanonicalCdcMessageBytes(operation: { id: string; payload: Uint8Array }): number {
+  const metadataBytes = BASE_CDC_METADATA_BYTES + MAX_SEQUENCE_HEX_LENGTH + maxJsonStringBytes(operation.id)
+
+  return operation.payload.byteLength + metadataBytes - 1
+}
+
 const OPEN_BRACE = 0x7b // '{'
 const CLOSE_BRACE = 0x7d // '}'
 const DOUBLE_QUOTE = 0x22 // '"'
@@ -397,17 +503,29 @@ function spliceCanonicalCdcMessage(operation: CdcOperation): Uint8Array | undefi
     return undefined
   }
 
-  const metadata = toBytes(canonicalJson(buildCdcMetadata(operation)))
+  const head = cdcMetadataHead(operation)
   if (isEmptyRow) {
-    return metadata
+    return toBytes(`${head}}`)
   }
 
-  const message = new Uint8Array(metadata.byteLength + payload.byteLength - 1)
-  message.set(metadata)
-  message[metadata.byteLength - 1] = COMMA
-  message.set(payload.subarray(1), metadata.byteLength)
+  const headBytes = utf8Length(head)
+  const message = new Uint8Array(headBytes + payload.byteLength)
+  encoder.encodeInto(head, message)
+  message[headBytes] = COMMA
+  message.set(payload.subarray(1), headBytes + 1)
 
   return message
+}
+
+/** The canonical JSON of the CDC fields, which sort in this order, without the closing brace. */
+function cdcMetadataHead(operation: CdcOperation): string {
+  const sequence = changeSequenceNumber(operation.seq, operation)
+  const changeType = operation.op === 'upsert' ? 'UPSERT' : 'DELETE'
+
+  return (
+    `{"${CDC_FIELDS.changeSequenceNumber}":"${sequence}","${CDC_FIELDS.changeType}":"${changeType}",` +
+    `"${CDC_FIELDS.id}":${JSON.stringify(operation.id)}`
+  )
 }
 
 export function encodeCdcMessage(operation: CdcOperation, encode?: CdcEncoder): Uint8Array {
@@ -473,12 +591,32 @@ export function buildAttributes(
 const utf8Length = (value: string) =>
   typeof Buffer === 'function' ? Buffer.byteLength(value, 'utf8') : encoder.encode(value).length
 
+// The last `_uid` tuple without its sequence. Consecutive operations usually share all three values.
+let uidPrefixNamespace: string | undefined
+let uidPrefixTopic: string | undefined
+let uidPrefixOrderingKey: string | undefined
+let uidPrefix = ''
+
 /** The `_uid` value for an operation: a canonical tuple that cannot collide at field boundaries. */
 export function uidValue(
   operation: { topic: string; orderingKey: string; seq: number | string },
   namespace: string,
 ): string {
-  return JSON.stringify([namespace, operation.topic, operation.orderingKey, String(operation.seq)])
+  if (
+    namespace !== uidPrefixNamespace ||
+    operation.topic !== uidPrefixTopic ||
+    operation.orderingKey !== uidPrefixOrderingKey
+  ) {
+    uidPrefix = JSON.stringify([namespace, operation.topic, operation.orderingKey]).slice(0, -1)
+    uidPrefixNamespace = namespace
+    uidPrefixTopic = operation.topic
+    uidPrefixOrderingKey = operation.orderingKey
+  }
+
+  // The decimal form of a number needs no JSON escaping.
+  const sequence = typeof operation.seq === 'number' ? `"${operation.seq}"` : JSON.stringify(operation.seq)
+
+  return `${uidPrefix},${sequence}]`
 }
 
 /**
@@ -645,4 +783,32 @@ export function assertPublishRequestSize(
       `"${message.topic}"; PubSub allows ${PUBSUB_LIMITS.maxPublishRequestBytes} bytes in the complete request.`,
     'Split the row, shorten its attributes, or compress it with a custom `encode`.',
   ])
+}
+
+const MAX_ATTRIBUTE_ENTRY_BYTES = lengthDelimitedFieldBytes(
+  lengthDelimitedFieldBytes(PUBSUB_LIMITS.maxAttributeKeyBytes) +
+    lengthDelimitedFieldBytes(PUBSUB_LIMITS.maxAttributeValueBytes),
+)
+
+const MAX_ATTRIBUTES_AND_ORDERING_KEY_BYTES =
+  PUBSUB_LIMITS.maxAttributes * MAX_ATTRIBUTE_ENTRY_BYTES + lengthDelimitedFieldBytes(PUBSUB_LIMITS.maxOrderingKeyBytes)
+
+/** The tag and length prefix of a field whose value is shorter than 2^28 bytes. */
+const MAX_FIELD_PREFIX_BYTES = 5
+
+/**
+ * The largest payload, in bytes, that `assertPublishRequestSize` accepts on `topic` with any
+ * attributes and ordering key that pass `validateUserAttributes` and `assertWireLimits`. A caller
+ * can skip the full check, and the attributes it needs, for a payload of at most this size.
+ */
+export function payloadBytesThatAlwaysFit(topic: string): number {
+  const topicFieldBytes = lengthDelimitedFieldBytes(Math.max(utf8Length(topic), MAX_TOPIC_RESOURCE_BYTES))
+  const messageAndDataPrefixBytes = 2 * MAX_FIELD_PREFIX_BYTES
+
+  return (
+    PUBSUB_LIMITS.maxPublishRequestBytes -
+    topicFieldBytes -
+    messageAndDataPrefixBytes -
+    MAX_ATTRIBUTES_AND_ORDERING_KEY_BYTES
+  )
 }

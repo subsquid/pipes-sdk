@@ -7,7 +7,7 @@ import { MockPortal, mockMetricsServer, mockPortal, testLogger } from '~/testing
 
 import { ChunkedSqlitePubsubState } from './chunked-sqlite-pubsub-state.js'
 import { PUBSUB_ERROR_CODES } from './errors.js'
-import { PUBSUB_LIMITS } from './protocol.js'
+import { PUBSUB_LIMITS, payloadBytesThatAlwaysFit } from './protocol.js'
 import { SqlitePubsubState } from './pubsub-state.js'
 import { pubsubTarget } from './pubsub-target.js'
 import {
@@ -513,6 +513,38 @@ describe('pubsubTarget', () => {
       })
     })
 
+    withStatePath('counts every operation when upserts and deletes alternate in a batch', async ({ statePath }) => {
+      const metrics = mockMetricsServer()
+      const ops = ['upsert', 'upsert', 'delete', 'upsert', 'delete', 'delete'] as const
+
+      await driveBatches({
+        publisher: new FakePublisher(),
+        statePath,
+        blocks: [1, 2],
+        finalized: 2,
+        metrics,
+        targetOptions: {
+          topics: {
+            blocks: {
+              topic: 'blocks',
+              map: ({ data }) =>
+                data.flatMap((header) =>
+                  ops.map((op, i) => ({ op, data: { number: header.number, i }, block: header })),
+                ),
+            },
+          },
+        },
+      })
+
+      const { calls } = metrics.counter('sqd_pubsub_operations_total')
+      const countOf = (operation: string) =>
+        calls.filter((call) => call.labels?.['operation'] === operation).reduce((sum, call) => sum + call.value, 0)
+
+      expect(countOf('upsert')).toBe(6)
+      expect(countOf('delete')).toBe(6)
+      expect(calls.every((call) => call.labels?.['topic'] === 'blocks' && call.labels['id'] === 'test-pipe')).toBe(true)
+    })
+
     describe('commit-lag histograms', () => {
       /** Block 5 on the fixture chain, published 90s of wall clock later. */
       const BLOCK = 5
@@ -932,6 +964,126 @@ describe('pubsubTarget', () => {
       ).rejects.toMatchObject({ code: PUBSUB_ERROR_CODES.MESSAGE_TOO_LARGE })
 
       expect(publisher.published).toHaveLength(0)
+    })
+
+    describe('a payload too large to skip the publish-request size check', () => {
+      const payloadBytes = PUBSUB_LIMITS.maxPublishRequestBytes - 4096
+      const routeWithAttributes = (attributes: Record<string, string>) => ({
+        topic: 'blocks',
+        map: ({ data }: { data: Blocks['blocks'] }) =>
+          data.map((header) => ({ data: { value: 'x'.repeat(payloadBytes) }, block: header, id: 'row', attributes })),
+      })
+
+      withStatePath('is published when the request still fits', async ({ statePath }) => {
+        const publisher = new FakePublisher()
+
+        expect(payloadBytes).toBeGreaterThan(payloadBytesThatAlwaysFit('blocks'))
+
+        await driveBatches({
+          publisher,
+          statePath,
+          blocks: [1],
+          finalized: 1,
+          targetOptions: { topics: { blocks: routeWithAttributes({ chain: 'mock' }) } },
+        })
+
+        expect(publisher.published).toHaveLength(1)
+      })
+
+      withStatePath('is refused when its attributes push the request over the limit', async ({ statePath }) => {
+        const publisher = new FakePublisher()
+        const attributes = { a: 'v'.repeat(1024), b: 'v'.repeat(1024), c: 'v'.repeat(1024), d: 'v'.repeat(1024) }
+
+        await expect(
+          driveBatches({
+            publisher,
+            statePath,
+            blocks: [1],
+            finalized: 1,
+            targetOptions: { topics: { blocks: routeWithAttributes(attributes) } },
+          }),
+        ).rejects.toMatchObject({ code: PUBSUB_ERROR_CODES.MESSAGE_TOO_LARGE })
+
+        expect(publisher.published).toHaveLength(0)
+      })
+    })
+
+    describe('with message ordering', () => {
+      const routeWithOrderingKeys = (orderingKeys: string[]) => ({
+        topic: 'blocks',
+        map: ({ data }: { data: Blocks['blocks'] }) =>
+          data.flatMap((header) => orderingKeys.map((orderingKey) => ({ data: header, block: header, orderingKey }))),
+      })
+
+      withStatePath(
+        'checks the ordering key of every operation, not only the first on a route',
+        async ({ statePath }) => {
+          const publisher = new FakePublisher()
+
+          await expect(
+            driveBatches({
+              publisher,
+              statePath,
+              blocks: [1],
+              finalized: 1,
+              targetOptions: {
+                publish: { messageOrdering: true },
+                topics: { blocks: routeWithOrderingKeys(['a', 'a', 'b', 'k'.repeat(1025)]) },
+              },
+            }),
+          ).rejects.toMatchObject({ code: PUBSUB_ERROR_CODES.ATTRIBUTE_BUDGET })
+
+          expect(publisher.published).toHaveLength(0)
+        },
+      )
+
+      withStatePath('accepts one id under two ordering keys', async ({ statePath }) => {
+        const publisher = new FakePublisher()
+
+        await driveBatches({
+          publisher,
+          statePath,
+          blocks: [1],
+          finalized: 1,
+          targetOptions: {
+            publish: { messageOrdering: true },
+            topics: {
+              blocks: {
+                topic: 'blocks',
+                map: ({ data }) =>
+                  data.flatMap((header) =>
+                    ['a', 'b'].map((orderingKey) => ({ data: header, block: header, orderingKey, id: 'same' })),
+                  ),
+              },
+            },
+          },
+        })
+
+        expect(publisher.published.map((message) => message.orderingKey)).toEqual(['a', 'b'])
+      })
+
+      withStatePath('refuses one id twice under the same ordering key', async ({ statePath }) => {
+        await expect(
+          driveBatches({
+            publisher: new FakePublisher(),
+            statePath,
+            blocks: [1],
+            finalized: 1,
+            targetOptions: {
+              publish: { messageOrdering: true },
+              topics: {
+                blocks: {
+                  topic: 'blocks',
+                  map: ({ data }) =>
+                    data.flatMap((header) =>
+                      ['a', 'a'].map((orderingKey) => ({ data: header, block: header, orderingKey, id: 'same' })),
+                    ),
+                },
+              },
+            },
+          }),
+        ).rejects.toMatchObject({ code: PUBSUB_ERROR_CODES.DUPLICATE_DRAFT_ID })
+      })
     })
 
     it('refuses a delete-free window route declared without its empty value', () => {

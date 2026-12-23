@@ -26,6 +26,8 @@ import {
   canonicalCdcMessageBytes,
   encodeCdcMessage,
   encodeRow,
+  maxCanonicalCdcMessageBytes,
+  payloadBytesThatAlwaysFit,
   readRowId,
   validateUserAttributes,
 } from './protocol.js'
@@ -451,6 +453,10 @@ class WriteContext {
   #skippedLogged = false
   #lagWarned = false
   #deferredDrains: DrainSample[] = []
+  /** By route: the ordering key of the last operation that passed `assertWireLimits`. */
+  #lastCheckedOrderingKey = new Map<string, string>()
+  /** `payloadBytesThatAlwaysFit` by topic. */
+  #alwaysFittingPayloadBytes = new Map<string, number>()
   /** Highest block sequenced so far, for the forward block-order check. Reset by a fork. */
   #lastBlock = -1
   /**
@@ -512,9 +518,7 @@ class WriteContext {
         }),
       )
 
-      for (const operation of operations) {
-        this.#metrics.ops.inc({ id: ctx.id, topic: operation.topic, operation: operation.op }, 1)
-      }
+      this.#countOperations(ctx.id, operations)
 
       let publishAckAt: number | undefined
       try {
@@ -534,6 +538,20 @@ class WriteContext {
       }
     } finally {
       span.end()
+    }
+  }
+
+  /** Adds to the operations counter once per run of operations with the same topic and change type. */
+  #countOperations(id: string, operations: PendingOperation[]): void {
+    let runStart = 0
+
+    for (let i = 1; i <= operations.length; i++) {
+      const first = operations[runStart]!
+      const next = operations[i]
+      if (next && next.topic === first.topic && next.op === first.op) continue
+
+      this.#metrics?.ops.inc({ id, topic: first.topic, operation: first.op }, i - runStart)
+      runStart = i
     }
   }
 
@@ -753,8 +771,12 @@ class WriteContext {
 
         // Only on event routes: a materialized id may legitimately be revised several times in
         // one batch (a window preview followed by its close).
-        const identity = JSON.stringify([operation.orderingKey, operation.id])
         if (resolved.mode === 'event') {
+          // Without message ordering every ordering key is empty, so the id alone is the identity.
+          const identity = this.#options.messageOrdering
+            ? JSON.stringify([operation.orderingKey, operation.id])
+            : operation.id
+
           if (seenIds.has(identity)) {
             throw new PubsubTargetError(PUBSUB_ERROR_CODES.DUPLICATE_DRAFT_ID, [
               `Route "${resolved.stream}" produced two operations with id "${operation.id}" in one batch.`,
@@ -852,13 +874,18 @@ class WriteContext {
     // Every limit the service enforces is checked HERE, before the operation becomes durable.
     // A message PubSub will reject is not a lost message but a stuck one: it sits at the head
     // of its partition's outbox and fails identically on every restart.
-    assertWireLimits(
-      {
-        orderingKey,
-        uidNamespace: uidAttribute ? namespace : undefined,
-      },
-      { topic: resolved.topic, route: resolved.stream },
-    )
+    // The ordering key is the only checked value that can differ between operations of a route.
+    if (this.#lastCheckedOrderingKey.get(resolved.stream) !== orderingKey) {
+      assertWireLimits(
+        {
+          orderingKey,
+          uidNamespace: uidAttribute ? namespace : undefined,
+        },
+        { topic: resolved.topic, route: resolved.stream },
+      )
+
+      this.#lastCheckedOrderingKey.set(resolved.stream, orderingKey)
+    }
 
     const payload = encodeRow(draft.data)
 
@@ -992,9 +1019,21 @@ class WriteContext {
     const attributes = buildAttributes(row, this.#attributeOptions())
     const wire = { rowId: row.rowId, topic: row.topic, orderingKey: row.orderingKey, attributes, payload }
 
-    assertPublishRequestSize({ ...wire, payloadBytes: payload.byteLength }, { route: row.route })
+    if (payload.byteLength > this.#payloadBytesThatAlwaysFit(row.topic)) {
+      assertPublishRequestSize({ ...wire, payloadBytes: payload.byteLength }, { route: row.route })
+    }
 
     return wire
+  }
+
+  #payloadBytesThatAlwaysFit(topic: string): number {
+    let bytes = this.#alwaysFittingPayloadBytes.get(topic)
+    if (bytes === undefined) {
+      bytes = payloadBytesThatAlwaysFit(topic)
+      this.#alwaysFittingPayloadBytes.set(topic, bytes)
+    }
+
+    return bytes
   }
 
   #attributeOptions(finalized = this.#finalized): {
@@ -1012,13 +1051,18 @@ class WriteContext {
   }
 
   #assertOperationSize(operation: PendingOperation, encode: CdcEncoder | undefined, route: string): void {
+    const alwaysFits = this.#payloadBytesThatAlwaysFit(operation.topic)
+    if (!encode && maxCanonicalCdcMessageBytes(operation) <= alwaysFits) return
+
     const preview = { ...operation, rowId: 0, seq: MAX_SEQUENCE_VALUE }
-    // Both `_finalized` and `_uid` grow with the numbers they carry, so the bound is taken at
-    // their widest decimal form — the check has to hold for every later head too.
-    const attributes = buildAttributes(preview, this.#attributeOptions(MAX_SEQUENCE_VALUE))
     // A custom encoder can change the document arbitrarily, so it must run before commit.
     // The canonical path can derive the exact size from the already encoded row instead.
     const payloadBytes = encode ? encodeCdcMessage(preview, encode).byteLength : canonicalCdcMessageBytes(preview)
+    if (payloadBytes <= alwaysFits) return
+
+    // Both `_finalized` and `_uid` grow with the numbers they carry, so the bound is taken at
+    // their widest decimal form — the check has to hold for every later head too.
+    const attributes = buildAttributes(preview, this.#attributeOptions(MAX_SEQUENCE_VALUE))
 
     assertPublishRequestSize(
       { topic: preview.topic, orderingKey: preview.orderingKey, attributes, payloadBytes },
