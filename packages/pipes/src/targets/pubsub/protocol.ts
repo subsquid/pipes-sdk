@@ -511,8 +511,8 @@ export type WireOperation = {
 export function buildAttributes(
   operation: Omit<WireOperation, 'seq'> & { seq: number | string },
   options: {
-    namespace: string
-    uidAttribute?: boolean
+    /** Set to add the `_uid` attribute. */
+    uid?: UidValues
     constant?: Record<string, string>
     /** The source's finalized head, or `undefined` on a dataset that reports none. */
     finalized?: number
@@ -527,10 +527,10 @@ export function buildAttributes(
     attributes['_finalized'] = String(options.finalized)
   }
 
-  if (options.uidAttribute) {
+  if (options.uid) {
     // Fully qualified so independently configured producers cannot collide even if they reuse
     // a sequence number under different topics or keys.
-    attributes['_uid'] = uidValue(operation, options.namespace)
+    attributes['_uid'] = options.uid.of(operation)
   }
 
   return attributes
@@ -539,32 +539,42 @@ export function buildAttributes(
 const utf8Length = (value: string) =>
   typeof Buffer === 'function' ? Buffer.byteLength(value, 'utf8') : encoder.encode(value).length
 
-// The last `_uid` tuple without its sequence. Consecutive operations usually share all three values.
-let uidPrefixNamespace: string | undefined
-let uidPrefixTopic: string | undefined
-let uidPrefixOrderingKey: string | undefined
-let uidPrefix = ''
+type UidOperation = { topic: string; orderingKey: string; seq: number | string }
 
-/** The `_uid` value for an operation: a canonical tuple that cannot collide at field boundaries. */
-export function uidValue(
-  operation: { topic: string; orderingKey: string; seq: number | string },
-  namespace: string,
-): string {
-  if (
-    namespace !== uidPrefixNamespace ||
-    operation.topic !== uidPrefixTopic ||
-    operation.orderingKey !== uidPrefixOrderingKey
-  ) {
-    uidPrefix = JSON.stringify([namespace, operation.topic, operation.orderingKey]).slice(0, -1)
-    uidPrefixNamespace = namespace
-    uidPrefixTopic = operation.topic
-    uidPrefixOrderingKey = operation.orderingKey
+/**
+ * Builds the `_uid` values of one namespace. A value is the JSON tuple
+ * `[namespace, topic, orderingKey, sequence]`, which cannot collide at field boundaries.
+ *
+ * The tuple's first three values are kept from the last call, because consecutive operations
+ * usually share the topic and the ordering key.
+ */
+export class UidValues {
+  readonly #namespace: string
+  #topic: string | undefined
+  #orderingKey: string | undefined
+  #prefix = ''
+
+  constructor(namespace: string) {
+    this.#namespace = namespace
   }
 
-  // The decimal form of a number needs no JSON escaping.
-  const sequence = typeof operation.seq === 'number' ? `"${operation.seq}"` : JSON.stringify(operation.seq)
+  of(operation: UidOperation): string {
+    if (operation.topic !== this.#topic || operation.orderingKey !== this.#orderingKey) {
+      this.#prefix = JSON.stringify([this.#namespace, operation.topic, operation.orderingKey]).slice(0, -1)
+      this.#topic = operation.topic
+      this.#orderingKey = operation.orderingKey
+    }
 
-  return `${uidPrefix},${sequence}]`
+    // Only a sequence given as text can need JSON escaping.
+    const sequence = typeof operation.seq === 'string' ? JSON.stringify(operation.seq) : `"${operation.seq}"`
+
+    return `${this.#prefix},${sequence}]`
+  }
+}
+
+/** The `_uid` value of one operation. */
+export function uidValue(operation: UidOperation, namespace: string): string {
+  return new UidValues(namespace).of(operation)
 }
 
 /**

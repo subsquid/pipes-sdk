@@ -20,6 +20,7 @@ import {
   MAX_SEQUENCE_VALUE,
   PROTOCOL_ATTRIBUTES,
   PubsubOp,
+  UidValues,
   assertPublishRequestSize,
   assertWireLimits,
   buildAttributes,
@@ -457,6 +458,8 @@ class WriteContext {
   #lastCheckedOrderingKey = new Map<string, string>()
   /** `payloadBytesThatAlwaysFit` by topic. */
   #alwaysFittingPayloadBytes = new Map<string, number>()
+  /** Set when messages carry the `_uid` attribute. */
+  readonly #uidValues?: UidValues
   /** Highest block sequenced so far, for the forward block-order check. Reset by a fork. */
   #lastBlock = -1
   /**
@@ -470,6 +473,7 @@ class WriteContext {
     this.#options = options
     this.#routesByStream = new Map(options.routes.map((route) => [route.stream, route]))
     this.#finalized = options.finalized
+    this.#uidValues = options.uidAttribute ? new UidValues(options.namespace) : undefined
   }
 
   /** A fork rewinds the cursor, so the next forward batch legitimately steps back in blocks. */
@@ -1038,17 +1042,11 @@ class WriteContext {
   }
 
   #attributeOptions(finalized = this.#finalized): {
-    namespace: string
-    uidAttribute: boolean
+    uid?: UidValues
     constant: Record<string, string>
     finalized?: number
   } {
-    return {
-      namespace: this.#options.namespace,
-      uidAttribute: this.#options.uidAttribute,
-      constant: this.#options.constantAttributes,
-      finalized,
-    }
+    return { uid: this.#uidValues, constant: this.#options.constantAttributes, finalized }
   }
 
   #assertOperationSize(operation: PendingOperation, encode: CdcEncoder | undefined, route: string): void {
