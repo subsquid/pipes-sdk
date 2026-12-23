@@ -73,8 +73,30 @@ function hex(bytes: Uint8Array): string {
   return out
 }
 
-function reject(code: string, path: string, message: string): never {
-  throw new PubsubTargetError(code, [
+/** The state of one `canonicalJson` call. */
+type Encoding = {
+  /** The objects and arrays around the value being encoded. A value found among them is a cycle. */
+  ancestors: object[]
+  failure?: {
+    code: string
+    lines: (path: string) => string[]
+    /** From the failed value up to the root: each caller adds its own segment as it returns. */
+    pathSegments: string[]
+  }
+}
+
+/**
+ * Records why a value cannot be encoded. The encoders return `undefined` for such a value instead
+ * of throwing, so that its path is built only on failure and not for every encoded field.
+ */
+function fail(encoding: Encoding, code: string, lines: (path: string) => string[]): undefined {
+  encoding.failure = { code, lines, pathSegments: [] }
+
+  return undefined
+}
+
+function reject(encoding: Encoding, message: string): undefined {
+  return fail(encoding, PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE, (path) => [
     `Canonical codec cannot encode the value at ${path}: ${message}`,
     'Convert it to a supported value before returning the draft.',
   ])
@@ -148,7 +170,7 @@ function resolveSortedKeys(rawKeys: string[]): { sorted: string[]; quoted: strin
   return { sorted, quoted }
 }
 
-function encodeObject(object: Record<string, unknown>, path: string, seen: Set<object>, omitKey?: string): string {
+function encodeObject(object: Record<string, unknown>, encoding: Encoding, omitKey?: string): string | undefined {
   const { sorted, quoted } = resolveSortedKeys(Object.keys(object))
   let out = '{'
   let written = 0
@@ -158,36 +180,45 @@ function encodeObject(object: Record<string, unknown>, path: string, seen: Set<o
     const item = object[key]
     if (item === undefined) continue
 
+    const encoded = encodeValue(item, encoding)
+    if (encoded === undefined) {
+      encoding.failure?.pathSegments.push(`.${key}`)
+
+      return undefined
+    }
+
     if (written > 0) out += ','
     out += quoted[i]!
-    out += encodeValue(item, `${path}.${key}`, seen)
+    out += encoded
     written++
   }
   return `${out}}`
 }
 
-function encodeArray(items: unknown[], path: string, seen: Set<object>): string {
+function encodeArray(items: unknown[], encoding: Encoding): string | undefined {
   let out = '['
   for (let i = 0; i < items.length; i++) {
-    if (i > 0) out += ','
-
     const item = items[i]
     // JSON.stringify turns these into `null` inside arrays, which is indistinguishable
     // from a real null — and an ambiguous payload breaks "same operation ⇒ same meaning".
-    if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
-      reject(
-        PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE,
-        `${path}[${i}]`,
-        `${item === undefined ? 'undefined' : typeof item} in an array would silently become null`,
-      )
+    const encoded =
+      item === undefined || typeof item === 'function' || typeof item === 'symbol'
+        ? reject(encoding, `${item === undefined ? 'undefined' : typeof item} in an array would silently become null`)
+        : encodeValue(item, encoding)
+    if (encoded === undefined) {
+      encoding.failure?.pathSegments.push(`[${i}]`)
+
+      return undefined
     }
 
-    out += encodeValue(item, `${path}[${i}]`, seen)
+    if (i > 0) out += ','
+    out += encoded
   }
   return `${out}]`
 }
 
-function encodeValue(value: unknown, path: string, seen: Set<object>, omitKey?: string): string {
+/** Returns `undefined`, with `encoding.failure` set, for a value that has no canonical form. */
+function encodeValue(value: unknown, encoding: Encoding, omitKey?: string): string | undefined {
   switch (typeof value) {
     case 'bigint':
       // Decimal string: no precision loss, no float rounding, and JSON-portable.
@@ -195,21 +226,19 @@ function encodeValue(value: unknown, path: string, seen: Set<object>, omitKey?: 
 
     case 'number':
       if (!Number.isFinite(value)) {
-        reject(
-          PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE,
-          path,
+        return reject(
+          encoding,
           `${String(value)} has no JSON spelling; encoding it as null would be indistinguishable from a real null`,
         )
       }
       if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
-        reject(
-          PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE,
-          path,
+        return reject(
+          encoding,
           `${String(value)} is an integer beyond Number.MAX_SAFE_INTEGER and is already imprecise — pass a bigint or a string`,
         )
       }
       // `String` gives the shortest round-trip decimal, and turns -0 into "0".
-      return String(value === 0 ? 0 : value)
+      return String(value)
 
     case 'string':
       return JSON.stringify(value)
@@ -218,13 +247,13 @@ function encodeValue(value: unknown, path: string, seen: Set<object>, omitKey?: 
       return value ? 'true' : 'false'
 
     case 'undefined':
-      reject(PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE, path, 'undefined is not a JSON value')
+      return reject(encoding, 'undefined is not a JSON value')
 
     case 'function':
-      reject(PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE, path, 'functions are not part of the protocol')
+      return reject(encoding, 'functions are not part of the protocol')
 
     case 'symbol':
-      reject(PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE, path, 'symbols are not part of the protocol')
+      return reject(encoding, 'symbols are not part of the protocol')
   }
 
   if (value === null) {
@@ -233,16 +262,9 @@ function encodeValue(value: unknown, path: string, seen: Set<object>, omitKey?: 
 
   const object = value as object
 
-  if (seen.has(object)) {
-    throw new PubsubTargetError(PUBSUB_ERROR_CODES.CODEC_CYCLE, [
-      `Canonical codec met a cycle at ${path}.`,
-      'Cyclic values cannot be encoded — break the cycle before returning the draft.',
-    ])
-  }
-
   if (object instanceof Date) {
     if (!Number.isFinite(object.getTime())) {
-      reject(PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE, path, 'Invalid Date has no representation')
+      return reject(encoding, 'Invalid Date has no representation')
     }
     // RFC 3339, not unix seconds: BigQuery reads a JSON number in a TIMESTAMP column as
     // microseconds, so the former seconds encoding silently landed timestamps near 1970.
@@ -258,24 +280,27 @@ function encodeValue(value: unknown, path: string, seen: Set<object>, omitKey?: 
     return `"${hex(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))}"`
   }
 
-  seen.add(object)
-  try {
-    if (Array.isArray(object)) {
-      return encodeArray(object, path, seen)
-    }
-
-    if (!isPlainObject(object)) {
-      reject(
-        PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE,
-        path,
-        `${object.constructor?.name ?? 'this value'} is not a plain object; only plain objects, arrays, byte views and Date are part of the protocol`,
-      )
-    }
-
-    return encodeObject(object as Record<string, unknown>, path, seen, omitKey)
-  } finally {
-    seen.delete(object)
+  if (encoding.ancestors.includes(object)) {
+    return fail(encoding, PUBSUB_ERROR_CODES.CODEC_CYCLE, (path) => [
+      `Canonical codec met a cycle at ${path}.`,
+      'Cyclic values cannot be encoded — break the cycle before returning the draft.',
+    ])
   }
+
+  if (!Array.isArray(object) && !isPlainObject(object)) {
+    return reject(
+      encoding,
+      `${object.constructor?.name ?? 'this value'} is not a plain object; only plain objects, arrays, byte views and Date are part of the protocol`,
+    )
+  }
+
+  encoding.ancestors.push(object)
+  const encoded = Array.isArray(object)
+    ? encodeArray(object, encoding)
+    : encodeObject(object as Record<string, unknown>, encoding, omitKey)
+  encoding.ancestors.pop()
+
+  return encoded
 }
 
 /**
@@ -292,90 +317,13 @@ export function canonicalJson(value: unknown): string {
 }
 
 function encodeCanonical(value: unknown, omitKey?: string): string {
-  return encodeValueFast(value, 0, omitKey) ?? encodeValue(value, '$', new Set(), omitKey)
-}
+  const encoding: Encoding = { ancestors: [] }
+  const encoded = encodeValue(value, encoding, omitKey)
+  if (encoded !== undefined) return encoded
 
-/** Deeper values, which include every cycle, are left to `encodeValue`. */
-const FAST_ENCODE_MAX_DEPTH = 32
+  const { code, lines, pathSegments } = encoding.failure!
 
-/**
- * `encodeValue` without the error path and the cycle set, which cost an allocation per field.
- * Returns `undefined` for anything `encodeValue` rejects or that is nested too deep, so that
- * `encodeValue` then reports the error with its path.
- */
-function encodeValueFast(value: unknown, depth: number, omitKey?: string): string | undefined {
-  switch (typeof value) {
-    case 'string':
-      return JSON.stringify(value)
-
-    case 'number':
-      if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) return undefined
-
-      return String(value === 0 ? 0 : value)
-
-    case 'boolean':
-      return value ? 'true' : 'false'
-
-    case 'bigint':
-      return `"${value.toString(10)}"`
-
-    case 'object':
-      break
-
-    default:
-      return undefined
-  }
-
-  if (value === null) return 'null'
-  if (depth >= FAST_ENCODE_MAX_DEPTH) return undefined
-
-  if (Array.isArray(value)) {
-    let out = '['
-    for (let i = 0; i < value.length; i++) {
-      const item = encodeValueFast(value[i], depth + 1)
-      if (item === undefined) return undefined
-
-      if (i > 0) out += ','
-      out += item
-    }
-
-    return `${out}]`
-  }
-
-  if (value instanceof Date) {
-    return Number.isFinite(value.getTime()) ? JSON.stringify(value.toISOString()) : undefined
-  }
-
-  if (value instanceof ArrayBuffer) {
-    return `"${hex(new Uint8Array(value))}"`
-  }
-
-  if (ArrayBuffer.isView(value)) {
-    return `"${hex(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))}"`
-  }
-
-  if (!isPlainObject(value)) return undefined
-
-  const { sorted, quoted } = resolveSortedKeys(Object.keys(value))
-  let out = '{'
-  let written = 0
-  for (let i = 0; i < sorted.length; i++) {
-    const key = sorted[i]!
-    if (key === omitKey) continue
-
-    const raw = value[key]
-    if (raw === undefined) continue
-
-    const item = encodeValueFast(raw, depth + 1)
-    if (item === undefined) return undefined
-
-    if (written > 0) out += ','
-    out += quoted[i]!
-    out += item
-    written++
-  }
-
-  return `${out}}`
+  throw new PubsubTargetError(code, lines(`$${pathSegments.reverse().join('')}`))
 }
 
 const encoder = new TextEncoder()
@@ -418,7 +366,7 @@ function decodeRow(data: Uint8Array): Record<string, unknown> {
 }
 
 export function changeSequenceNumber(seq: number | string, context: { route?: string; topic?: string } = {}): string {
-  if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0) {
+  if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 && seq <= MAX_SEQUENCE_VALUE) {
     return seq.toString(16).toUpperCase()
   }
 
