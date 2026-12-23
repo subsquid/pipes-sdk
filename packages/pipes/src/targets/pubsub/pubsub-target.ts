@@ -20,7 +20,6 @@ import {
   MAX_SEQUENCE_VALUE,
   PROTOCOL_ATTRIBUTES,
   PubsubOp,
-  UidValues,
   assertPublishRequestSize,
   assertWireLimits,
   buildAttributes,
@@ -267,7 +266,8 @@ export function pubsubTarget<T>(options: PubsubTargetOptions<T>) {
     ])
   }
 
-  validateUserAttributes(options.attributes, {
+  const constantAttributes = { ...options.attributes }
+  validateUserAttributes(constantAttributes, {
     topic: topics[0],
     route: 'attributes',
     protocolAttributes: PROTOCOL_ATTRIBUTES.length,
@@ -326,7 +326,7 @@ export function pubsubTarget<T>(options: PubsubTargetOptions<T>) {
           namespace,
           uidAttribute,
           messageOrdering,
-          attributes: options.attributes ?? {},
+          attributes: constantAttributes,
           encoders: routes.map(({ stream, encoderKind }) => [stream, encoderKind] as [string, EncoderKind]),
         })
         await run()
@@ -383,7 +383,7 @@ export function pubsubTarget<T>(options: PubsubTargetOptions<T>) {
           messageOrdering,
           logger,
           uidAttribute,
-          constantAttributes: options.attributes ?? {},
+          constantAttributes,
           sequenceBarrier,
           assumeNoForks: options.assumeNoForks ?? false,
           finalizedStream: finalizedStream ?? false,
@@ -454,12 +454,7 @@ class WriteContext {
   #skippedLogged = false
   #lagWarned = false
   #deferredDrains: DrainSample[] = []
-  /** By route: the ordering key of the last operation that passed `assertWireLimits`. */
-  #lastCheckedOrderingKey = new Map<string, string>()
-  /** `payloadBytesThatAlwaysFit` by topic. */
   #alwaysFittingPayloadBytes = new Map<string, number>()
-  /** Set when messages carry the `_uid` attribute. */
-  readonly #uidValues?: UidValues
   /** Highest block sequenced so far, for the forward block-order check. Reset by a fork. */
   #lastBlock = -1
   /**
@@ -473,7 +468,6 @@ class WriteContext {
     this.#options = options
     this.#routesByStream = new Map(options.routes.map((route) => [route.stream, route]))
     this.#finalized = options.finalized
-    this.#uidValues = options.uidAttribute ? new UidValues(options.namespace) : undefined
   }
 
   /** A fork rewinds the cursor, so the next forward batch legitimately steps back in blocks. */
@@ -545,7 +539,6 @@ class WriteContext {
     }
   }
 
-  /** Adds to the operations counter once per run of operations with the same topic and change type. */
   #countOperations(id: string, operations: PendingOperation[]): void {
     let runStart = 0
 
@@ -775,12 +768,8 @@ class WriteContext {
 
         // Only on event routes: a materialized id may legitimately be revised several times in
         // one batch (a window preview followed by its close).
+        const identity = JSON.stringify([operation.orderingKey, operation.id])
         if (resolved.mode === 'event') {
-          // Without message ordering every ordering key is empty, so the id alone is the identity.
-          const identity = this.#options.messageOrdering
-            ? JSON.stringify([operation.orderingKey, operation.id])
-            : operation.id
-
           if (seenIds.has(identity)) {
             throw new PubsubTargetError(PUBSUB_ERROR_CODES.DUPLICATE_DRAFT_ID, [
               `Route "${resolved.stream}" produced two operations with id "${operation.id}" in one batch.`,
@@ -866,7 +855,9 @@ class WriteContext {
     const orderingKey = messageOrdering ? (draft.orderingKey ?? resolved.topic) : ''
 
     const { id, idSource } = this.#resolveId({ draft, resolved, index, namespace })
-    const attributes = draft.attributes ?? {}
+    // `rollbackWhenMissing` runs after the validation and can change the draft's own object. Other
+    // routes keep that object: the state serializes one shared by many rows only once.
+    const attributes = resolved.route.rollbackWhenMissing ? { ...draft.attributes } : (draft.attributes ?? {})
 
     validateUserAttributes(attributes, {
       topic: resolved.topic,
@@ -878,18 +869,13 @@ class WriteContext {
     // Every limit the service enforces is checked HERE, before the operation becomes durable.
     // A message PubSub will reject is not a lost message but a stuck one: it sits at the head
     // of its partition's outbox and fails identically on every restart.
-    // The ordering key is the only checked value that can differ between operations of a route.
-    if (this.#lastCheckedOrderingKey.get(resolved.stream) !== orderingKey) {
-      assertWireLimits(
-        {
-          orderingKey,
-          uidNamespace: uidAttribute ? namespace : undefined,
-        },
-        { topic: resolved.topic, route: resolved.stream },
-      )
-
-      this.#lastCheckedOrderingKey.set(resolved.stream, orderingKey)
-    }
+    assertWireLimits(
+      {
+        orderingKey,
+        uidNamespace: uidAttribute ? namespace : undefined,
+      },
+      { topic: resolved.topic, route: resolved.stream },
+    )
 
     const payload = encodeRow(draft.data)
 
@@ -1042,11 +1028,17 @@ class WriteContext {
   }
 
   #attributeOptions(finalized = this.#finalized): {
-    uid?: UidValues
+    namespace: string
+    uidAttribute: boolean
     constant: Record<string, string>
     finalized?: number
   } {
-    return { uid: this.#uidValues, constant: this.#options.constantAttributes, finalized }
+    return {
+      namespace: this.#options.namespace,
+      uidAttribute: this.#options.uidAttribute,
+      constant: this.#options.constantAttributes,
+      finalized,
+    }
   }
 
   #assertOperationSize(operation: PendingOperation, encode: CdcEncoder | undefined, route: string): void {

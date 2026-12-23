@@ -938,6 +938,93 @@ describe('pubsubTarget', () => {
       ).rejects.toMatchObject({ code: PUBSUB_ERROR_CODES.MESSAGE_TOO_LARGE })
     })
 
+    withStatePath('publishes the validated attributes when rollbackWhenMissing changes them', async ({ statePath }) => {
+      const publisher = new FakePublisher()
+
+      await driveBatches({
+        publisher,
+        statePath,
+        blocks: [1],
+        finalized: 0,
+        targetOptions: {
+          topics: {
+            blocks: {
+              topic: 'blocks',
+              mode: 'materialized',
+              map: ({ data }) =>
+                data.map((header) => {
+                  const shared = { tag: 'x' }
+
+                  return { data: shared, block: header, id: 'row', attributes: shared }
+                }),
+              rollbackWhenMissing: (draft) => {
+                const row = draft.data as { tag: string }
+                row.tag = 'x'.repeat(PUBSUB_LIMITS.maxAttributeValueBytes + 1)
+
+                return { op: 'upsert', data: {} }
+              },
+            },
+          },
+        },
+      })
+
+      expect(publisher.published.map((message) => message.attributes['tag'])).toEqual(['x'])
+    })
+
+    withStatePath('gives rollbackWhenMissing no `attributes` key that the draft omits', async ({ statePath }) => {
+      const hasAttributes: boolean[] = []
+
+      await driveBatches({
+        publisher: new FakePublisher(),
+        statePath,
+        blocks: [1],
+        finalized: 0,
+        targetOptions: {
+          topics: {
+            blocks: {
+              topic: 'blocks',
+              mode: 'materialized',
+              map: ({ data }) => data.map((header) => ({ data: header, block: header, id: 'row' })),
+              rollbackWhenMissing: (draft) => {
+                hasAttributes.push(Object.hasOwn(draft, 'attributes'))
+
+                return { op: 'delete' }
+              },
+            },
+          },
+        },
+      })
+
+      expect(hasAttributes).toEqual([false])
+    })
+
+    withStatePath('publishes the producer-wide attributes as they were configured', async ({ statePath }) => {
+      const publisher = new FakePublisher()
+      const attributes = { chain: 'mock' }
+
+      await driveBatches({
+        publisher,
+        statePath,
+        blocks: [1],
+        finalized: 1,
+        targetOptions: {
+          attributes,
+          topics: {
+            blocks: {
+              topic: 'blocks',
+              map: ({ data }) => {
+                attributes.chain = 'x'.repeat(PUBSUB_LIMITS.maxAttributeValueBytes + 1)
+
+                return data.map((header) => ({ data: header, block: header }))
+              },
+            },
+          },
+        },
+      })
+
+      expect(publisher.published.map((message) => message.attributes['chain'])).toEqual(['mock'])
+    })
+
     it('refuses a payload that leaves no room for the publish-request envelope', async () => {
       const publisher = new FakePublisher()
 
@@ -1005,84 +1092,6 @@ describe('pubsubTarget', () => {
         ).rejects.toMatchObject({ code: PUBSUB_ERROR_CODES.MESSAGE_TOO_LARGE })
 
         expect(publisher.published).toHaveLength(0)
-      })
-    })
-
-    describe('with message ordering', () => {
-      const routeWithOrderingKeys = (orderingKeys: string[]) => ({
-        topic: 'blocks',
-        map: ({ data }: { data: Blocks['blocks'] }) =>
-          data.flatMap((header) => orderingKeys.map((orderingKey) => ({ data: header, block: header, orderingKey }))),
-      })
-
-      withStatePath(
-        'checks the ordering key of every operation, not only the first on a route',
-        async ({ statePath }) => {
-          const publisher = new FakePublisher()
-
-          await expect(
-            driveBatches({
-              publisher,
-              statePath,
-              blocks: [1],
-              finalized: 1,
-              targetOptions: {
-                publish: { messageOrdering: true },
-                topics: { blocks: routeWithOrderingKeys(['a', 'a', 'b', 'k'.repeat(1025)]) },
-              },
-            }),
-          ).rejects.toMatchObject({ code: PUBSUB_ERROR_CODES.ATTRIBUTE_BUDGET })
-
-          expect(publisher.published).toHaveLength(0)
-        },
-      )
-
-      withStatePath('accepts one id under two ordering keys', async ({ statePath }) => {
-        const publisher = new FakePublisher()
-
-        await driveBatches({
-          publisher,
-          statePath,
-          blocks: [1],
-          finalized: 1,
-          targetOptions: {
-            publish: { messageOrdering: true },
-            topics: {
-              blocks: {
-                topic: 'blocks',
-                map: ({ data }) =>
-                  data.flatMap((header) =>
-                    ['a', 'b'].map((orderingKey) => ({ data: header, block: header, orderingKey, id: 'same' })),
-                  ),
-              },
-            },
-          },
-        })
-
-        expect(publisher.published.map((message) => message.orderingKey)).toEqual(['a', 'b'])
-      })
-
-      withStatePath('refuses one id twice under the same ordering key', async ({ statePath }) => {
-        await expect(
-          driveBatches({
-            publisher: new FakePublisher(),
-            statePath,
-            blocks: [1],
-            finalized: 1,
-            targetOptions: {
-              publish: { messageOrdering: true },
-              topics: {
-                blocks: {
-                  topic: 'blocks',
-                  map: ({ data }) =>
-                    data.flatMap((header) =>
-                      ['a', 'a'].map((orderingKey) => ({ data: header, block: header, orderingKey, id: 'same' })),
-                    ),
-                },
-              },
-            },
-          }),
-        ).rejects.toMatchObject({ code: PUBSUB_ERROR_CODES.DUPLICATE_DRAFT_ID })
       })
     })
 

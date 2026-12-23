@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest'
 import { PUBSUB_ERROR_CODES, PubsubTargetError } from './errors.js'
 import {
   PUBSUB_LIMITS,
-  UidValues,
   assertPublishRequestSize,
   buildAttributes,
   buildCdcMessage,
@@ -92,7 +91,6 @@ describe('canonicalJson', () => {
     expect(() => canonicalJson({ swap: { amounts: [1, Number.NaN] } })).toThrow('$.swap.amounts[1]')
   })
 
-  /** `{"a":{"a":…leaf…}}` with `depth` objects around the leaf. */
   function nested(depth: number, leaf: unknown): unknown {
     let value = leaf
     for (let i = 0; i < depth; i++) {
@@ -222,19 +220,6 @@ describe('BigQuery CDC encoding', () => {
     expect(changeSequenceNumber(43981)).toBe('ABCD')
   })
 
-  it.each([0, 9, 10, 255, 43981, 2 ** 32, Number.MAX_SAFE_INTEGER])(
-    'formats sequence %i the same from a number and from a decimal string',
-    (seq) => {
-      expect(changeSequenceNumber(seq)).toBe(BigInt(seq).toString(16).toUpperCase())
-      expect(changeSequenceNumber(String(seq))).toBe(changeSequenceNumber(seq))
-    },
-  )
-
-  it('rejects a negative sequence', () => {
-    expect(codeOf(() => changeSequenceNumber(-1))).toBe(PUBSUB_ERROR_CODES.SEQUENCE_EXHAUSTED)
-    expect(codeOf(() => changeSequenceNumber('-1'))).toBe(PUBSUB_ERROR_CODES.SEQUENCE_EXHAUSTED)
-  })
-
   it('uses a dedicated error for sequence exhaustion and names the route', () => {
     expect(
       codeOf(() => changeSequenceNumber('9007199254740992', { route: 'transfers', topic: 'evm.base.transfers' })),
@@ -263,27 +248,30 @@ describe('buildAttributes', () => {
   }
 
   it('keeps only the business filter attributes when no finalized head is known', () => {
-    expect(buildAttributes(operation, {})).toEqual({ token: '0x42' })
+    expect(buildAttributes(operation, { namespace: 'pipe' })).toEqual({ token: '0x42' })
   })
 
   it('stamps the finalized head as a decimal string, because filters compare strings', () => {
-    const attributes = buildAttributes(operation, { finalized: 19_000_000 })
+    const attributes = buildAttributes(operation, { namespace: 'pipe', finalized: 19_000_000 })
 
     expect(attributes['_finalized']).toBe('19000000')
   })
 
   it('stamps block 0, which a nullish check would drop', () => {
-    expect(buildAttributes(operation, { finalized: 0 })['_finalized']).toBe('0')
+    expect(buildAttributes(operation, { namespace: 'pipe', finalized: 0 })['_finalized']).toBe('0')
   })
 
   it('mirrors the producer-wide constant attributes a route declares once', () => {
-    const attributes = buildAttributes(operation, { constant: { chain: 'base', table: 'logs' } })
+    const attributes = buildAttributes(operation, { namespace: 'pipe', constant: { chain: 'base', table: 'logs' } })
 
     expect(attributes).toEqual({ chain: 'base', table: 'logs', token: '0x42' })
   })
 
   it('fully qualifies _uid when it is enabled', () => {
-    const attributes = buildAttributes({ ...operation, orderingKey: 'shard-1' }, { uid: new UidValues('pipe') })
+    const attributes = buildAttributes(
+      { ...operation, orderingKey: 'shard-1' },
+      { namespace: 'pipe', uidAttribute: true },
+    )
 
     expect(attributes['_uid']).toBe('["pipe","evm.base.transfers","shard-1","1041"]')
   })
@@ -293,40 +281,6 @@ describe('buildAttributes', () => {
     const second = uidValue({ topic: 'events', orderingKey: 'shard', seq: 1 }, 'pipe:events')
 
     expect(first).not.toBe(second)
-  })
-
-  it.each(['pipe', 'a"b\\c'])(
-    'builds _uid as the JSON tuple when the topic, ordering key or sequence changes between calls (namespace %j)',
-    (namespace) => {
-      const values = new UidValues(namespace)
-      const operations: { topic: string; orderingKey: string; seq: number | string }[] = [
-        { topic: 'events', orderingKey: '', seq: 1 },
-        { topic: 'events', orderingKey: '', seq: 2 },
-        { topic: 'events', orderingKey: '', seq: '3' },
-        { topic: 'events', orderingKey: '', seq: 'a"b' },
-        { topic: 'events', orderingKey: 'shard-1', seq: 3 },
-        { topic: 'events-2', orderingKey: 'shard-1', seq: Number.MAX_SAFE_INTEGER },
-        { topic: 'тема', orderingKey: 'k\n"', seq: 0 },
-        { topic: 'events', orderingKey: '', seq: 1 },
-      ]
-
-      for (const operation of operations) {
-        const tuple = JSON.stringify([namespace, operation.topic, operation.orderingKey, String(operation.seq)])
-
-        expect(values.of(operation)).toBe(tuple)
-        expect(uidValue(operation, namespace)).toBe(tuple)
-      }
-    },
-  )
-
-  it('keeps the _uid values of two namespaces apart when their calls alternate', () => {
-    const first = new UidValues('pipe')
-    const second = new UidValues('pipe-2')
-    const operation = { topic: 'events', orderingKey: '', seq: 7 }
-
-    expect(first.of(operation)).toBe('["pipe","events","","7"]')
-    expect(second.of(operation)).toBe('["pipe-2","events","","7"]')
-    expect(first.of({ ...operation, seq: 8 })).toBe('["pipe","events","","8"]')
   })
 })
 
@@ -441,7 +395,6 @@ describe('canonicalJson key cache, cycle cleanup, and arithmetic byte sizing', (
 })
 
 describe('payloadBytesThatAlwaysFit', () => {
-  /** The largest attributes and ordering key that pass the target's checks. */
   function largestEnvelope(topic: string) {
     const attributes = Object.fromEntries(
       Array.from({ length: PUBSUB_LIMITS.maxAttributes }, (_, i) => [

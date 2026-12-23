@@ -73,7 +73,6 @@ function hex(bytes: Uint8Array): string {
   return out
 }
 
-/** The state of one `canonicalJson` call. */
 type Encoding = {
   /** The objects and arrays around the value being encoded. A value found among them is a cycle. */
   ancestors: object[]
@@ -366,10 +365,6 @@ function decodeRow(data: Uint8Array): Record<string, unknown> {
 }
 
 export function changeSequenceNumber(seq: number | string, context: { route?: string; topic?: string } = {}): string {
-  if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 && seq <= MAX_SEQUENCE_VALUE) {
-    return seq.toString(16).toUpperCase()
-  }
-
   const value = BigInt(seq)
   if (value < 0n || value > BigInt(MAX_SEQUENCE_VALUE)) {
     const where = context.route && context.topic ? ` for route "${context.route}" (topic "${context.topic}")` : ''
@@ -467,12 +462,12 @@ function spliceCanonicalCdcMessage(operation: CdcOperation): Uint8Array | undefi
 
 /** The canonical JSON of the CDC fields, which sort in this order, without the closing brace. */
 function cdcMetadataHead(operation: CdcOperation): string {
-  const sequence = changeSequenceNumber(operation.seq, operation)
-  const changeType = operation.op === 'upsert' ? 'UPSERT' : 'DELETE'
+  const metadata = buildCdcMetadata(operation)
 
   return (
-    `{"${CDC_FIELDS.changeSequenceNumber}":"${sequence}","${CDC_FIELDS.changeType}":"${changeType}",` +
-    `"${CDC_FIELDS.id}":${JSON.stringify(operation.id)}`
+    `{"${CDC_FIELDS.changeSequenceNumber}":"${metadata[CDC_FIELDS.changeSequenceNumber]}",` +
+    `"${CDC_FIELDS.changeType}":"${metadata[CDC_FIELDS.changeType]}",` +
+    `"${CDC_FIELDS.id}":${JSON.stringify(metadata[CDC_FIELDS.id])}`
   )
 }
 
@@ -511,8 +506,8 @@ export type WireOperation = {
 export function buildAttributes(
   operation: Omit<WireOperation, 'seq'> & { seq: number | string },
   options: {
-    /** Set to add the `_uid` attribute. */
-    uid?: UidValues
+    namespace: string
+    uidAttribute?: boolean
     constant?: Record<string, string>
     /** The source's finalized head, or `undefined` on a dataset that reports none. */
     finalized?: number
@@ -527,10 +522,10 @@ export function buildAttributes(
     attributes['_finalized'] = String(options.finalized)
   }
 
-  if (options.uid) {
+  if (options.uidAttribute) {
     // Fully qualified so independently configured producers cannot collide even if they reuse
     // a sequence number under different topics or keys.
-    attributes['_uid'] = options.uid.of(operation)
+    attributes['_uid'] = uidValue(operation, options.namespace)
   }
 
   return attributes
@@ -539,42 +534,12 @@ export function buildAttributes(
 const utf8Length = (value: string) =>
   typeof Buffer === 'function' ? Buffer.byteLength(value, 'utf8') : encoder.encode(value).length
 
-type UidOperation = { topic: string; orderingKey: string; seq: number | string }
-
-/**
- * Builds the `_uid` values of one namespace. A value is the JSON tuple
- * `[namespace, topic, orderingKey, sequence]`, which cannot collide at field boundaries.
- *
- * The tuple's first three values are kept from the last call, because consecutive operations
- * usually share the topic and the ordering key.
- */
-export class UidValues {
-  readonly #namespace: string
-  #topic: string | undefined
-  #orderingKey: string | undefined
-  #prefix = ''
-
-  constructor(namespace: string) {
-    this.#namespace = namespace
-  }
-
-  of(operation: UidOperation): string {
-    if (operation.topic !== this.#topic || operation.orderingKey !== this.#orderingKey) {
-      this.#prefix = JSON.stringify([this.#namespace, operation.topic, operation.orderingKey]).slice(0, -1)
-      this.#topic = operation.topic
-      this.#orderingKey = operation.orderingKey
-    }
-
-    // Only a sequence given as text can need JSON escaping.
-    const sequence = typeof operation.seq === 'string' ? JSON.stringify(operation.seq) : `"${operation.seq}"`
-
-    return `${this.#prefix},${sequence}]`
-  }
-}
-
-/** The `_uid` value of one operation. */
-export function uidValue(operation: UidOperation, namespace: string): string {
-  return new UidValues(namespace).of(operation)
+/** The `_uid` value for an operation: a canonical tuple that cannot collide at field boundaries. */
+export function uidValue(
+  operation: { topic: string; orderingKey: string; seq: number | string },
+  namespace: string,
+): string {
+  return JSON.stringify([namespace, operation.topic, operation.orderingKey, String(operation.seq)])
 }
 
 /**
