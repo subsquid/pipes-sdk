@@ -243,7 +243,9 @@ class Model {
     const planned = new Set(plan.map((column) => column.name))
     const snapshotNames = [...this.snapshot.keys()]
 
-    const stale = snapshotNames.some((name) => !planned.has(name) && tracked.has(name))
+    const stale =
+      snapshotNames.some((name) => !planned.has(name) && tracked.has(name)) ||
+      (this.snapshot.size === 0 && [...tracked].some((name) => !planned.has(name)))
     if (stale) {
       return 'E2113'
     }
