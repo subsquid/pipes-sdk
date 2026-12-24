@@ -26,6 +26,8 @@ import {
   canonicalCdcMessageBytes,
   encodeCdcMessage,
   encodeRow,
+  maxCanonicalCdcMessageBytes,
+  payloadBytesThatAlwaysFit,
   readRowId,
   validateUserAttributes,
 } from './protocol.js'
@@ -264,7 +266,8 @@ export function pubsubTarget<T>(options: PubsubTargetOptions<T>) {
     ])
   }
 
-  validateUserAttributes(options.attributes, {
+  const constantAttributes = { ...options.attributes }
+  validateUserAttributes(constantAttributes, {
     topic: topics[0],
     route: 'attributes',
     protocolAttributes: PROTOCOL_ATTRIBUTES.length,
@@ -323,7 +326,7 @@ export function pubsubTarget<T>(options: PubsubTargetOptions<T>) {
           namespace,
           uidAttribute,
           messageOrdering,
-          attributes: options.attributes ?? {},
+          attributes: constantAttributes,
           encoders: routes.map(({ stream, encoderKind }) => [stream, encoderKind] as [string, EncoderKind]),
         })
         await run()
@@ -380,7 +383,7 @@ export function pubsubTarget<T>(options: PubsubTargetOptions<T>) {
           messageOrdering,
           logger,
           uidAttribute,
-          constantAttributes: options.attributes ?? {},
+          constantAttributes,
           sequenceBarrier,
           assumeNoForks: options.assumeNoForks ?? false,
           finalizedStream: finalizedStream ?? false,
@@ -451,6 +454,7 @@ class WriteContext {
   #skippedLogged = false
   #lagWarned = false
   #deferredDrains: DrainSample[] = []
+  #alwaysFittingPayloadBytes = new Map<string, number>()
   /** Highest block sequenced so far, for the forward block-order check. Reset by a fork. */
   #lastBlock = -1
   /**
@@ -512,9 +516,7 @@ class WriteContext {
         }),
       )
 
-      for (const operation of operations) {
-        this.#metrics.ops.inc({ id: ctx.id, topic: operation.topic, operation: operation.op }, 1)
-      }
+      this.#countOperations(ctx.id, operations)
 
       let publishAckAt: number | undefined
       try {
@@ -534,6 +536,19 @@ class WriteContext {
       }
     } finally {
       span.end()
+    }
+  }
+
+  #countOperations(id: string, operations: PendingOperation[]): void {
+    let runStart = 0
+
+    for (let i = 1; i <= operations.length; i++) {
+      const first = operations[runStart]!
+      const next = operations[i]
+      if (next && next.topic === first.topic && next.op === first.op) continue
+
+      this.#metrics?.ops.inc({ id, topic: first.topic, operation: first.op }, i - runStart)
+      runStart = i
     }
   }
 
@@ -840,7 +855,9 @@ class WriteContext {
     const orderingKey = messageOrdering ? (draft.orderingKey ?? resolved.topic) : ''
 
     const { id, idSource } = this.#resolveId({ draft, resolved, index, namespace })
-    const attributes = draft.attributes ?? {}
+    // `rollbackWhenMissing` runs after the validation and can change the draft's own object. Other
+    // routes keep that object: the state serializes one shared by many rows only once.
+    const attributes = resolved.route.rollbackWhenMissing ? { ...draft.attributes } : (draft.attributes ?? {})
 
     validateUserAttributes(attributes, {
       topic: resolved.topic,
@@ -992,9 +1009,22 @@ class WriteContext {
     const attributes = buildAttributes(row, this.#attributeOptions())
     const wire = { rowId: row.rowId, topic: row.topic, orderingKey: row.orderingKey, attributes, payload }
 
-    assertPublishRequestSize({ ...wire, payloadBytes: payload.byteLength }, { route: row.route })
+    // Written as "not known to fit" so that a route encoder output with no byte length is checked.
+    if (!(payload.byteLength <= this.#payloadBytesThatAlwaysFit(row.topic))) {
+      assertPublishRequestSize({ ...wire, payloadBytes: payload.byteLength }, { route: row.route })
+    }
 
     return wire
+  }
+
+  #payloadBytesThatAlwaysFit(topic: string): number {
+    let bytes = this.#alwaysFittingPayloadBytes.get(topic)
+    if (bytes === undefined) {
+      bytes = payloadBytesThatAlwaysFit(topic)
+      this.#alwaysFittingPayloadBytes.set(topic, bytes)
+    }
+
+    return bytes
   }
 
   #attributeOptions(finalized = this.#finalized): {
@@ -1012,13 +1042,18 @@ class WriteContext {
   }
 
   #assertOperationSize(operation: PendingOperation, encode: CdcEncoder | undefined, route: string): void {
+    const alwaysFits = this.#payloadBytesThatAlwaysFit(operation.topic)
+    if (!encode && maxCanonicalCdcMessageBytes(operation) <= alwaysFits) return
+
     const preview = { ...operation, rowId: 0, seq: MAX_SEQUENCE_VALUE }
-    // Both `_finalized` and `_uid` grow with the numbers they carry, so the bound is taken at
-    // their widest decimal form — the check has to hold for every later head too.
-    const attributes = buildAttributes(preview, this.#attributeOptions(MAX_SEQUENCE_VALUE))
     // A custom encoder can change the document arbitrarily, so it must run before commit.
     // The canonical path can derive the exact size from the already encoded row instead.
     const payloadBytes = encode ? encodeCdcMessage(preview, encode).byteLength : canonicalCdcMessageBytes(preview)
+    if (payloadBytes <= alwaysFits) return
+
+    // Both `_finalized` and `_uid` grow with the numbers they carry, so the bound is taken at
+    // their widest decimal form — the check has to hold for every later head too.
+    const attributes = buildAttributes(preview, this.#attributeOptions(MAX_SEQUENCE_VALUE))
 
     assertPublishRequestSize(
       { topic: preview.topic, orderingKey: preview.orderingKey, attributes, payloadBytes },

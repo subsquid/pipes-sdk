@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 
 import { PUBSUB_ERROR_CODES, PubsubTargetError } from './errors.js'
 import {
+  PUBSUB_LIMITS,
+  assertPublishRequestSize,
   buildAttributes,
   buildCdcMessage,
   canonicalCdcMessageBytes,
@@ -9,6 +11,8 @@ import {
   changeSequenceNumber,
   encodeCdcMessage,
   encodeRow,
+  maxCanonicalCdcMessageBytes,
+  payloadBytesThatAlwaysFit,
   readRowId,
   uidValue,
   validateUserAttributes,
@@ -87,6 +91,33 @@ describe('canonicalJson', () => {
     expect(() => canonicalJson({ swap: { amounts: [1, Number.NaN] } })).toThrow('$.swap.amounts[1]')
   })
 
+  function nested(depth: number, leaf: unknown): unknown {
+    let value = leaf
+    for (let i = 0; i < depth; i++) {
+      value = { a: value }
+    }
+
+    return value
+  }
+
+  it.each([1, 31, 32, 33, 100])('encodes a value under %i levels of nesting', (depth) => {
+    expect(canonicalJson(nested(depth, [1n, 'x']))).toBe(`${'{"a":'.repeat(depth)}["1","x"]${'}'.repeat(depth)}`)
+  })
+
+  it.each(accepted)('encodes %s the same under 40 levels of nesting', (_name, input, output) => {
+    expect(canonicalJson(nested(40, input))).toBe(`${'{"a":'.repeat(40)}${output}${'}'.repeat(40)}`)
+  })
+
+  it.each([1, 31, 32, 33, 100])('names the path of a value rejected under %i levels of nesting', (depth) => {
+    expect(() => canonicalJson(nested(depth, Number.NaN))).toThrow(`$${'.a'.repeat(depth)}:`)
+  })
+
+  it('rejects a row whose last field is unsupported after encoding the fields before it', () => {
+    const row = { a: 1, b: [new Uint8Array([1])], c: { d: new Date(0) }, z: new Map() }
+
+    expect(() => canonicalJson(row)).toThrow('$.z')
+  })
+
   it('encodes the same value identically regardless of key insertion order', () => {
     const a = { pool: '0xab', amount: 1n, block: { number: 10, hash: '0xcd' } }
     const b = { block: { hash: '0xcd', number: 10 }, amount: 1n, pool: '0xab' }
@@ -126,6 +157,12 @@ describe('BigQuery CDC encoding', () => {
 
   it('stores a user-supplied id separately from the row payload', () => {
     expect(encodeRow({ _id: 'row-1', value: 2 })).toEqual(new TextEncoder().encode('{"value":2}'))
+  })
+
+  it('keeps an `_id` field of a nested object in the row payload', () => {
+    expect(encodeRow({ _id: 'row-1', owner: { _id: 'owner-1' }, list: [{ _id: 'item-1' }] })).toEqual(
+      new TextEncoder().encode('{"list":[{"_id":"item-1"}],"owner":{"_id":"owner-1"}}'),
+    )
   })
 
   it('rejects invalid ids, non-object rows, and target-owned CDC fields', () => {
@@ -342,6 +379,53 @@ describe('canonicalJson key cache, cycle cleanup, and arithmetic byte sizing', (
       expect(canonicalCdcMessageBytes(op)).toBe(expectedBytes)
     }
   })
+
+  it('bounds the canonical wire size from above for every id and the largest sequence', () => {
+    const ids = ['a', 'id:"quote\\slash\né🚀', '\u0000\u001f', '\ud800', '\uffff'.repeat(50), '🚀'.repeat(50)]
+    const rows = [{}, { slot: 1 }, { Amount: 1, slot: 2 }]
+
+    for (const id of ids) {
+      for (const row of rows) {
+        const operation = { op: 'delete' as const, id, seq: Number.MAX_SAFE_INTEGER, payload: encodeRow(row) }
+
+        expect(maxCanonicalCdcMessageBytes(operation)).toBeGreaterThanOrEqual(canonicalCdcMessageBytes(operation))
+      }
+    }
+  })
+})
+
+describe('payloadBytesThatAlwaysFit', () => {
+  function largestEnvelope(topic: string) {
+    const attributes = Object.fromEntries(
+      Array.from({ length: PUBSUB_LIMITS.maxAttributes }, (_, i) => [
+        String(i).padStart(PUBSUB_LIMITS.maxAttributeKeyBytes, 'k'),
+        'v'.repeat(PUBSUB_LIMITS.maxAttributeValueBytes),
+      ]),
+    )
+
+    return { topic, attributes, orderingKey: 'o'.repeat(PUBSUB_LIMITS.maxOrderingKeyBytes) }
+  }
+
+  it.each([
+    ['a short topic id', 'blocks'],
+    ['a topic name longer than any valid resource name', `projects/p/topics/${'t'.repeat(400)}`],
+  ])('is the largest payload that fits beside the largest attributes and ordering key on %s', (_name, topic) => {
+    const envelope = largestEnvelope(topic)
+    const payloadBytes = payloadBytesThatAlwaysFit(topic)
+
+    expect(() => assertPublishRequestSize({ ...envelope, payloadBytes }, { route: 'blocks' })).not.toThrow()
+    expect(
+      codeOf(() => assertPublishRequestSize({ ...envelope, payloadBytes: payloadBytes + 1 }, { route: 'blocks' })),
+    ).toBe(PUBSUB_ERROR_CODES.MESSAGE_TOO_LARGE)
+  })
+
+  it('accepts the largest attributes it assumes', () => {
+    const { attributes } = largestEnvelope('blocks')
+
+    expect(() =>
+      validateUserAttributes(attributes, { topic: 'blocks', route: 'blocks', protocolAttributes: 0 }),
+    ).not.toThrow()
+  })
 })
 
 describe('encodeCdcMessage canonical splice parity', () => {
@@ -360,6 +444,13 @@ describe('encodeCdcMessage canonical splice parity', () => {
       op: 'delete',
       id: 'id:"quote\\slash\n',
       seq: 4096,
+    },
+    {
+      name: 'non-ASCII id and the largest sequence',
+      row: { slot: 1 },
+      op: 'delete',
+      id: 'строка-🚀',
+      seq: Number.MAX_SAFE_INTEGER,
     },
     { name: 'backtick key (0x60 > 0x5F fast path)', row: { '`key': 1, zeta: 2 }, op: 'upsert', id: 'row-bt', seq: 7 },
     {
@@ -397,5 +488,6 @@ describe('encodeCdcMessage canonical splice parity', () => {
 
     expect(Buffer.compare(Buffer.from(actual), Buffer.from(expected))).toBe(0)
     expect(actual.byteLength).toBe(canonicalCdcMessageBytes(operation))
+    expect(encodeCdcMessage({ ...operation, seq: String(seq) })).toEqual(actual)
   })
 })

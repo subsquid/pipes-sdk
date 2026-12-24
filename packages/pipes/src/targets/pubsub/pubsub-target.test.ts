@@ -7,7 +7,7 @@ import { MockPortal, mockMetricsServer, mockPortal, testLogger } from '~/testing
 
 import { ChunkedSqlitePubsubState } from './chunked-sqlite-pubsub-state.js'
 import { PUBSUB_ERROR_CODES } from './errors.js'
-import { PUBSUB_LIMITS } from './protocol.js'
+import { PUBSUB_LIMITS, payloadBytesThatAlwaysFit } from './protocol.js'
 import { SqlitePubsubState } from './pubsub-state.js'
 import { pubsubTarget } from './pubsub-target.js'
 import {
@@ -513,6 +513,38 @@ describe('pubsubTarget', () => {
       })
     })
 
+    withStatePath('counts every operation when upserts and deletes alternate in a batch', async ({ statePath }) => {
+      const metrics = mockMetricsServer()
+      const ops = ['upsert', 'upsert', 'delete', 'upsert', 'delete', 'delete'] as const
+
+      await driveBatches({
+        publisher: new FakePublisher(),
+        statePath,
+        blocks: [1, 2],
+        finalized: 2,
+        metrics,
+        targetOptions: {
+          topics: {
+            blocks: {
+              topic: 'blocks',
+              map: ({ data }) =>
+                data.flatMap((header) =>
+                  ops.map((op, i) => ({ op, data: { number: header.number, i }, block: header })),
+                ),
+            },
+          },
+        },
+      })
+
+      const { calls } = metrics.counter('sqd_pubsub_operations_total')
+      const countOf = (operation: string) =>
+        calls.filter((call) => call.labels?.['operation'] === operation).reduce((sum, call) => sum + call.value, 0)
+
+      expect(countOf('upsert')).toBe(6)
+      expect(countOf('delete')).toBe(6)
+      expect(calls.every((call) => call.labels?.['topic'] === 'blocks' && call.labels['id'] === 'test-pipe')).toBe(true)
+    })
+
     describe('commit-lag histograms', () => {
       /** Block 5 on the fixture chain, published 90s of wall clock later. */
       const BLOCK = 5
@@ -906,6 +938,93 @@ describe('pubsubTarget', () => {
       ).rejects.toMatchObject({ code: PUBSUB_ERROR_CODES.MESSAGE_TOO_LARGE })
     })
 
+    withStatePath('publishes the validated attributes when rollbackWhenMissing changes them', async ({ statePath }) => {
+      const publisher = new FakePublisher()
+
+      await driveBatches({
+        publisher,
+        statePath,
+        blocks: [1],
+        finalized: 0,
+        targetOptions: {
+          topics: {
+            blocks: {
+              topic: 'blocks',
+              mode: 'materialized',
+              map: ({ data }) =>
+                data.map((header) => {
+                  const shared = { tag: 'x' }
+
+                  return { data: shared, block: header, id: 'row', attributes: shared }
+                }),
+              rollbackWhenMissing: (draft) => {
+                const row = draft.data as { tag: string }
+                row.tag = 'x'.repeat(PUBSUB_LIMITS.maxAttributeValueBytes + 1)
+
+                return { op: 'upsert', data: {} }
+              },
+            },
+          },
+        },
+      })
+
+      expect(publisher.published.map((message) => message.attributes['tag'])).toEqual(['x'])
+    })
+
+    withStatePath('gives rollbackWhenMissing no `attributes` key that the draft omits', async ({ statePath }) => {
+      const hasAttributes: boolean[] = []
+
+      await driveBatches({
+        publisher: new FakePublisher(),
+        statePath,
+        blocks: [1],
+        finalized: 0,
+        targetOptions: {
+          topics: {
+            blocks: {
+              topic: 'blocks',
+              mode: 'materialized',
+              map: ({ data }) => data.map((header) => ({ data: header, block: header, id: 'row' })),
+              rollbackWhenMissing: (draft) => {
+                hasAttributes.push(Object.hasOwn(draft, 'attributes'))
+
+                return { op: 'delete' }
+              },
+            },
+          },
+        },
+      })
+
+      expect(hasAttributes).toEqual([false])
+    })
+
+    withStatePath('publishes the producer-wide attributes as they were configured', async ({ statePath }) => {
+      const publisher = new FakePublisher()
+      const attributes = { chain: 'mock' }
+
+      await driveBatches({
+        publisher,
+        statePath,
+        blocks: [1],
+        finalized: 1,
+        targetOptions: {
+          attributes,
+          topics: {
+            blocks: {
+              topic: 'blocks',
+              map: ({ data }) => {
+                attributes.chain = 'x'.repeat(PUBSUB_LIMITS.maxAttributeValueBytes + 1)
+
+                return data.map((header) => ({ data: header, block: header }))
+              },
+            },
+          },
+        },
+      })
+
+      expect(publisher.published.map((message) => message.attributes['chain'])).toEqual(['mock'])
+    })
+
     it('refuses a payload that leaves no room for the publish-request envelope', async () => {
       const publisher = new FakePublisher()
 
@@ -932,6 +1051,48 @@ describe('pubsubTarget', () => {
       ).rejects.toMatchObject({ code: PUBSUB_ERROR_CODES.MESSAGE_TOO_LARGE })
 
       expect(publisher.published).toHaveLength(0)
+    })
+
+    describe('a payload too large to skip the publish-request size check', () => {
+      const payloadBytes = PUBSUB_LIMITS.maxPublishRequestBytes - 4096
+      const routeWithAttributes = (attributes: Record<string, string>) => ({
+        topic: 'blocks',
+        map: ({ data }: { data: Blocks['blocks'] }) =>
+          data.map((header) => ({ data: { value: 'x'.repeat(payloadBytes) }, block: header, id: 'row', attributes })),
+      })
+
+      withStatePath('is published when the request still fits', async ({ statePath }) => {
+        const publisher = new FakePublisher()
+
+        expect(payloadBytes).toBeGreaterThan(payloadBytesThatAlwaysFit('blocks'))
+
+        await driveBatches({
+          publisher,
+          statePath,
+          blocks: [1],
+          finalized: 1,
+          targetOptions: { topics: { blocks: routeWithAttributes({ chain: 'mock' }) } },
+        })
+
+        expect(publisher.published).toHaveLength(1)
+      })
+
+      withStatePath('is refused when its attributes push the request over the limit', async ({ statePath }) => {
+        const publisher = new FakePublisher()
+        const attributes = { a: 'v'.repeat(1024), b: 'v'.repeat(1024), c: 'v'.repeat(1024), d: 'v'.repeat(1024) }
+
+        await expect(
+          driveBatches({
+            publisher,
+            statePath,
+            blocks: [1],
+            finalized: 1,
+            targetOptions: { topics: { blocks: routeWithAttributes(attributes) } },
+          }),
+        ).rejects.toMatchObject({ code: PUBSUB_ERROR_CODES.MESSAGE_TOO_LARGE })
+
+        expect(publisher.published).toHaveLength(0)
+      })
     })
 
     it('refuses a delete-free window route declared without its empty value', () => {
@@ -1525,6 +1686,25 @@ describe('pubsubTarget', () => {
       ).rejects.toMatchObject({ code: PUBSUB_ERROR_CODES.MESSAGE_TOO_LARGE })
 
       expect(restarted.published).toHaveLength(0)
+    })
+
+    withStatePath('refuses a custom encoder output that is not text or bytes at publish', async ({ statePath }) => {
+      const publisher = new FakePublisher()
+      let calls = 0
+
+      await expect(
+        driveBatches({
+          statePath,
+          publisher,
+          blocks: [1],
+          finalized: 0,
+          targetOptions: {
+            topics: { blocks: { ...blocksRoute(), encode: () => (calls++ === 0 ? '{}' : (5 as never)) } },
+          },
+        }),
+      ).rejects.toMatchObject({ code: PUBSUB_ERROR_CODES.MESSAGE_TOO_LARGE })
+
+      expect(publisher.published).toHaveLength(0)
     })
 
     it('refuses a uidAttribute change before recovery can mutate the envelope', async () => {

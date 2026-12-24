@@ -73,8 +73,29 @@ function hex(bytes: Uint8Array): string {
   return out
 }
 
-function reject(code: string, path: string, message: string): never {
-  throw new PubsubTargetError(code, [
+type Encoding = {
+  /** The objects and arrays around the value being encoded. A value found among them is a cycle. */
+  ancestors: object[]
+  failure?: {
+    code: string
+    lines: (path: string) => string[]
+    /** From the failed value up to the root: each caller adds its own segment as it returns. */
+    pathSegments: string[]
+  }
+}
+
+/**
+ * Records why a value cannot be encoded. The encoders return `undefined` for such a value instead
+ * of throwing, so that its path is built only on failure and not for every encoded field.
+ */
+function fail(encoding: Encoding, code: string, lines: (path: string) => string[]): undefined {
+  encoding.failure = { code, lines, pathSegments: [] }
+
+  return undefined
+}
+
+function reject(encoding: Encoding, message: string): undefined {
+  return fail(encoding, PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE, (path) => [
     `Canonical codec cannot encode the value at ${path}: ${message}`,
     'Convert it to a supported value before returning the draft.',
   ])
@@ -148,7 +169,7 @@ function resolveSortedKeys(rawKeys: string[]): { sorted: string[]; quoted: strin
   return { sorted, quoted }
 }
 
-function encodeObject(object: Record<string, unknown>, path: string, seen: Set<object>, omitKey?: string): string {
+function encodeObject(object: Record<string, unknown>, encoding: Encoding, omitKey?: string): string | undefined {
   const { sorted, quoted } = resolveSortedKeys(Object.keys(object))
   let out = '{'
   let written = 0
@@ -158,36 +179,45 @@ function encodeObject(object: Record<string, unknown>, path: string, seen: Set<o
     const item = object[key]
     if (item === undefined) continue
 
+    const encoded = encodeValue(item, encoding)
+    if (encoded === undefined) {
+      encoding.failure?.pathSegments.push(`.${key}`)
+
+      return undefined
+    }
+
     if (written > 0) out += ','
     out += quoted[i]!
-    out += encodeValue(item, `${path}.${key}`, seen)
+    out += encoded
     written++
   }
   return `${out}}`
 }
 
-function encodeArray(items: unknown[], path: string, seen: Set<object>): string {
+function encodeArray(items: unknown[], encoding: Encoding): string | undefined {
   let out = '['
   for (let i = 0; i < items.length; i++) {
-    if (i > 0) out += ','
-
     const item = items[i]
     // JSON.stringify turns these into `null` inside arrays, which is indistinguishable
     // from a real null — and an ambiguous payload breaks "same operation ⇒ same meaning".
-    if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
-      reject(
-        PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE,
-        `${path}[${i}]`,
-        `${item === undefined ? 'undefined' : typeof item} in an array would silently become null`,
-      )
+    const encoded =
+      item === undefined || typeof item === 'function' || typeof item === 'symbol'
+        ? reject(encoding, `${item === undefined ? 'undefined' : typeof item} in an array would silently become null`)
+        : encodeValue(item, encoding)
+    if (encoded === undefined) {
+      encoding.failure?.pathSegments.push(`[${i}]`)
+
+      return undefined
     }
 
-    out += encodeValue(item, `${path}[${i}]`, seen)
+    if (i > 0) out += ','
+    out += encoded
   }
   return `${out}]`
 }
 
-function encodeValue(value: unknown, path: string, seen: Set<object>, omitKey?: string): string {
+/** Returns `undefined`, with `encoding.failure` set, for a value that has no canonical form. */
+function encodeValue(value: unknown, encoding: Encoding, omitKey?: string): string | undefined {
   switch (typeof value) {
     case 'bigint':
       // Decimal string: no precision loss, no float rounding, and JSON-portable.
@@ -195,21 +225,19 @@ function encodeValue(value: unknown, path: string, seen: Set<object>, omitKey?: 
 
     case 'number':
       if (!Number.isFinite(value)) {
-        reject(
-          PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE,
-          path,
+        return reject(
+          encoding,
           `${String(value)} has no JSON spelling; encoding it as null would be indistinguishable from a real null`,
         )
       }
       if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
-        reject(
-          PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE,
-          path,
+        return reject(
+          encoding,
           `${String(value)} is an integer beyond Number.MAX_SAFE_INTEGER and is already imprecise — pass a bigint or a string`,
         )
       }
       // `String` gives the shortest round-trip decimal, and turns -0 into "0".
-      return String(value === 0 ? 0 : value)
+      return String(value)
 
     case 'string':
       return JSON.stringify(value)
@@ -218,13 +246,13 @@ function encodeValue(value: unknown, path: string, seen: Set<object>, omitKey?: 
       return value ? 'true' : 'false'
 
     case 'undefined':
-      reject(PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE, path, 'undefined is not a JSON value')
+      return reject(encoding, 'undefined is not a JSON value')
 
     case 'function':
-      reject(PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE, path, 'functions are not part of the protocol')
+      return reject(encoding, 'functions are not part of the protocol')
 
     case 'symbol':
-      reject(PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE, path, 'symbols are not part of the protocol')
+      return reject(encoding, 'symbols are not part of the protocol')
   }
 
   if (value === null) {
@@ -233,16 +261,9 @@ function encodeValue(value: unknown, path: string, seen: Set<object>, omitKey?: 
 
   const object = value as object
 
-  if (seen.has(object)) {
-    throw new PubsubTargetError(PUBSUB_ERROR_CODES.CODEC_CYCLE, [
-      `Canonical codec met a cycle at ${path}.`,
-      'Cyclic values cannot be encoded — break the cycle before returning the draft.',
-    ])
-  }
-
   if (object instanceof Date) {
     if (!Number.isFinite(object.getTime())) {
-      reject(PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE, path, 'Invalid Date has no representation')
+      return reject(encoding, 'Invalid Date has no representation')
     }
     // RFC 3339, not unix seconds: BigQuery reads a JSON number in a TIMESTAMP column as
     // microseconds, so the former seconds encoding silently landed timestamps near 1970.
@@ -258,24 +279,27 @@ function encodeValue(value: unknown, path: string, seen: Set<object>, omitKey?: 
     return `"${hex(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))}"`
   }
 
-  seen.add(object)
-  try {
-    if (Array.isArray(object)) {
-      return encodeArray(object, path, seen)
-    }
-
-    if (!isPlainObject(object)) {
-      reject(
-        PUBSUB_ERROR_CODES.CODEC_UNSUPPORTED_VALUE,
-        path,
-        `${object.constructor?.name ?? 'this value'} is not a plain object; only plain objects, arrays, byte views and Date are part of the protocol`,
-      )
-    }
-
-    return encodeObject(object as Record<string, unknown>, path, seen, omitKey)
-  } finally {
-    seen.delete(object)
+  if (encoding.ancestors.includes(object)) {
+    return fail(encoding, PUBSUB_ERROR_CODES.CODEC_CYCLE, (path) => [
+      `Canonical codec met a cycle at ${path}.`,
+      'Cyclic values cannot be encoded — break the cycle before returning the draft.',
+    ])
   }
+
+  if (!Array.isArray(object) && !isPlainObject(object)) {
+    return reject(
+      encoding,
+      `${object.constructor?.name ?? 'this value'} is not a plain object; only plain objects, arrays, byte views and Date are part of the protocol`,
+    )
+  }
+
+  encoding.ancestors.push(object)
+  const encoded = Array.isArray(object)
+    ? encodeArray(object, encoding)
+    : encodeObject(object as Record<string, unknown>, encoding, omitKey)
+  encoding.ancestors.pop()
+
+  return encoded
 }
 
 /**
@@ -288,7 +312,17 @@ function encodeValue(value: unknown, path: string, seen: Set<object>, omitKey?: 
  * raises a coded error naming its path.
  */
 export function canonicalJson(value: unknown): string {
-  return encodeValue(value, '$', new Set())
+  return encodeCanonical(value)
+}
+
+function encodeCanonical(value: unknown, omitKey?: string): string {
+  const encoding: Encoding = { ancestors: [] }
+  const encoded = encodeValue(value, encoding, omitKey)
+  if (encoded !== undefined) return encoded
+
+  const { code, lines, pathSegments } = encoding.failure!
+
+  throw new PubsubTargetError(code, lines(`$${pathSegments.reverse().join('')}`))
 }
 
 const encoder = new TextEncoder()
@@ -321,7 +355,7 @@ export function encodeRow(data: unknown): Uint8Array {
     }
   }
 
-  return toBytes(encodeValue(data, '$', new Set(), CDC_FIELDS.id))
+  return toBytes(encodeCanonical(data, CDC_FIELDS.id))
 }
 
 const decoder = new TextDecoder()
@@ -377,6 +411,21 @@ export function canonicalCdcMessageBytes(operation: CdcOperation): number {
   return operation.payload.byteLength + metadataBytes - 2 + separatorBytes
 }
 
+const MAX_SEQUENCE_HEX_LENGTH = MAX_SEQUENCE_VALUE.toString(16).length
+
+/** At most six bytes per UTF-16 code unit (a `\uXXXX` escape), plus the two quotes. */
+const maxJsonStringBytes = (value: string) => 6 * value.length + 2
+
+/**
+ * An upper bound of `canonicalCdcMessageBytes` for every sequence number, from lengths alone.
+ * Cheaper than the exact size, and enough to prove that a small row fits.
+ */
+export function maxCanonicalCdcMessageBytes(operation: { id: string; payload: Uint8Array }): number {
+  const metadataBytes = BASE_CDC_METADATA_BYTES + MAX_SEQUENCE_HEX_LENGTH + maxJsonStringBytes(operation.id)
+
+  return operation.payload.byteLength + metadataBytes - 1
+}
+
 const OPEN_BRACE = 0x7b // '{'
 const CLOSE_BRACE = 0x7d // '}'
 const DOUBLE_QUOTE = 0x22 // '"'
@@ -397,17 +446,29 @@ function spliceCanonicalCdcMessage(operation: CdcOperation): Uint8Array | undefi
     return undefined
   }
 
-  const metadata = toBytes(canonicalJson(buildCdcMetadata(operation)))
+  const head = cdcMetadataHead(operation)
   if (isEmptyRow) {
-    return metadata
+    return toBytes(`${head}}`)
   }
 
-  const message = new Uint8Array(metadata.byteLength + payload.byteLength - 1)
-  message.set(metadata)
-  message[metadata.byteLength - 1] = COMMA
-  message.set(payload.subarray(1), metadata.byteLength)
+  const headBytes = utf8Length(head)
+  const message = new Uint8Array(headBytes + payload.byteLength)
+  encoder.encodeInto(head, message)
+  message[headBytes] = COMMA
+  message.set(payload.subarray(1), headBytes + 1)
 
   return message
+}
+
+/** The canonical JSON of the CDC fields, which sort in this order, without the closing brace. */
+function cdcMetadataHead(operation: CdcOperation): string {
+  const metadata = buildCdcMetadata(operation)
+
+  return (
+    `{"${CDC_FIELDS.changeSequenceNumber}":"${metadata[CDC_FIELDS.changeSequenceNumber]}",` +
+    `"${CDC_FIELDS.changeType}":"${metadata[CDC_FIELDS.changeType]}",` +
+    `"${CDC_FIELDS.id}":${JSON.stringify(metadata[CDC_FIELDS.id])}`
+  )
 }
 
 export function encodeCdcMessage(operation: CdcOperation, encode?: CdcEncoder): Uint8Array {
@@ -645,4 +706,32 @@ export function assertPublishRequestSize(
       `"${message.topic}"; PubSub allows ${PUBSUB_LIMITS.maxPublishRequestBytes} bytes in the complete request.`,
     'Split the row, shorten its attributes, or compress it with a custom `encode`.',
   ])
+}
+
+const MAX_ATTRIBUTE_ENTRY_BYTES = lengthDelimitedFieldBytes(
+  lengthDelimitedFieldBytes(PUBSUB_LIMITS.maxAttributeKeyBytes) +
+    lengthDelimitedFieldBytes(PUBSUB_LIMITS.maxAttributeValueBytes),
+)
+
+const MAX_ATTRIBUTES_AND_ORDERING_KEY_BYTES =
+  PUBSUB_LIMITS.maxAttributes * MAX_ATTRIBUTE_ENTRY_BYTES + lengthDelimitedFieldBytes(PUBSUB_LIMITS.maxOrderingKeyBytes)
+
+/** The tag and length prefix of a field whose value is shorter than 2^28 bytes. */
+const MAX_FIELD_PREFIX_BYTES = 5
+
+/**
+ * The largest payload, in bytes, that `assertPublishRequestSize` accepts on `topic` with any
+ * attributes and ordering key that pass `validateUserAttributes` and `assertWireLimits`. A caller
+ * can skip the full check, and the attributes it needs, for a payload of at most this size.
+ */
+export function payloadBytesThatAlwaysFit(topic: string): number {
+  const topicFieldBytes = lengthDelimitedFieldBytes(Math.max(utf8Length(topic), MAX_TOPIC_RESOURCE_BYTES))
+  const messageAndDataPrefixBytes = 2 * MAX_FIELD_PREFIX_BYTES
+
+  return (
+    PUBSUB_LIMITS.maxPublishRequestBytes -
+    topicFieldBytes -
+    messageAndDataPrefixBytes -
+    MAX_ATTRIBUTES_AND_ORDERING_KEY_BYTES
+  )
 }
