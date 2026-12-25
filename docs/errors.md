@@ -307,8 +307,9 @@ On an EVM stream, the message names each field of the block that does not match,
 for all the values that a rule can accept. If no rule accepts a value, the list stops at that field, because the SDK cannot
 check the fields after it. The message then says that the block can stop the pipe again.
 
-Some datasets have such values in their history. On Arbitrum One, Cronos, Etherlink, Hedera, Mantle
-and Metis, the stream relaxes the affected fields by itself, so you need no option. `evmSchemaDatasets` lists these datasets, and
+Some datasets have such values. On Arbitrum One, Cronos, Etherlink, Hedera, Mantle, Metis, and the OP
+Stack chains OP Mainnet, Unichain, Ink and Soneium with their testnets, the stream relaxes the
+affected fields by itself, so you need no option. `evmSchemaDatasets` lists these datasets, and
 `evmSchemas` has their rules.
 
 **Fix** — if the chain really has this value, relax the field with the `schema` option of
