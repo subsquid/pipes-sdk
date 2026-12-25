@@ -24,13 +24,21 @@ describe('presetsOfSource', () => {
     expectTypeOf<PresetsOfSource<{ url: typeof MANTLE_URL }>>().toEqualTypeOf<'mantle'>()
   })
 
-  it('names the preset of each dataset that serves null in a strict field', () => {
+  it('names the preset of each dataset that serves no value in a strict field', () => {
     const datasets = {
       'arbitrum-one': 'arbitrum',
       'etherlink-mainnet': 'etherlink',
       'etherlink-shadownet': 'etherlink',
       'hedera-mainnet': 'hedera',
       'metis-mainnet': 'metis',
+      'ink-mainnet': 'opStack',
+      'ink-sepolia': 'opStack',
+      'optimism-mainnet': 'opStack',
+      'optimism-sepolia': 'opStack',
+      'soneium-mainnet': 'opStack',
+      'soneium-minato-testnet': 'opStack',
+      'unichain-mainnet': 'opStack',
+      'unichain-sepolia': 'opStack',
     } as const
     const named = Object.keys(datasets).map((d) => presetsOfSource(`https://portal.sqd.dev/datasets/${d}`))
 

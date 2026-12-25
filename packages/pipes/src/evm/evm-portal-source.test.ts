@@ -29,14 +29,29 @@ function nullPriceBlock() {
   return { ...block, transactions: [{ ...tx, type: 2 }] }
 }
 
+// An OP Stack post-execution transaction: the portal serves no gas price and no signature.
+function postExecBlock() {
+  const block = mockBlock({ number: 2, transactions: [{ logs: [] }] })
+  const [tx] = block.transactions
+
+  return { ...block, transactions: [{ ...tx, nonce: 0, type: 0x7d }] }
+}
+
 const MANTLE_URL = 'https://portal.sqd.dev/datasets/mantle-mainnet'
 const ETHEREUM_URL = 'https://portal.sqd.dev/datasets/ethereum-mainnet'
+const OPTIMISM_URL = 'https://portal.sqd.dev/datasets/optimism-mainnet'
 
 type TxOf<S> = S extends AsyncIterable<{ data: { transactions: (infer T)[] }[] }> ? T : never
 
 function receiptQuery() {
   return evmQuery()
     .addFields({ transaction: { hash: true, effectiveGasPrice: true, type: true } })
+    .addTransactionRequest({ range: { from: 0, to: 2 }, request: {} })
+}
+
+function signatureQuery() {
+  return evmQuery()
+    .addFields({ transaction: { hash: true, nonce: true, type: true, gasPrice: true, v: true, r: true, s: true } })
     .addTransactionRequest({ range: { from: 0, to: 2 }, request: {} })
 }
 
@@ -448,6 +463,39 @@ describe('evmPortalStream', () => {
     }
 
     expect(hashes).toEqual(cases.map(({ block }) => [block.transactions[0].hash]))
+  })
+
+  withPortal('reads an OP Stack post-execution transaction', async ({ portal: open }) => {
+    const block = postExecBlock()
+    const portal = await open({ blocks: [block], dataset: 'optimism-mainnet' })
+
+    const stream = evmPortalStream({ id: 'test', portal: portal.url, outputs: signatureQuery() })
+    const [tx] = (await readAll(stream)).flatMap((b) => b.transactions)
+
+    expect(tx).toEqual({ hash: block.transactions[0].hash, nonce: 0n, type: 0x7d })
+  })
+
+  withPortal('rejects a post-execution transaction on a dataset without a preset', async ({ portal: open }) => {
+    const portal = await open({ blocks: [postExecBlock()], dataset: 'ethereum-mainnet' })
+
+    const stream = evmPortalStream({ id: 'test', portal: portal.url, outputs: signatureQuery() })
+
+    await expect(readAll(stream)).rejects.toThrow(BlockValidationError)
+  })
+
+  it('types the gas price and the signature as optional only on an OP Stack dataset', () => {
+    const optimism = () => evmPortalStream({ id: 'test', portal: OPTIMISM_URL, outputs: signatureQuery() })
+    const ethereum = () => evmPortalStream({ id: 'test', portal: ETHEREUM_URL, outputs: signatureQuery() })
+    type OptimismTx = TxOf<ReturnType<typeof optimism>>
+    type EthereumTx = TxOf<ReturnType<typeof ethereum>>
+
+    expectTypeOf<OptimismTx['gasPrice']>().toEqualTypeOf<bigint | undefined>()
+    expectTypeOf<OptimismTx['v']>().toEqualTypeOf<bigint | undefined>()
+    expectTypeOf<OptimismTx['r']>().toEqualTypeOf<string | undefined>()
+    expectTypeOf<OptimismTx['s']>().toEqualTypeOf<string | undefined>()
+    expectTypeOf<OptimismTx['type']>().toEqualTypeOf<number>()
+    expectTypeOf<EthereumTx['gasPrice']>().toEqualTypeOf<bigint>()
+    expectTypeOf<EthereumTx['r']>().toEqualTypeOf<string>()
   })
 
   withPortal('rejects a null value with E1008 on a dataset without a preset', async ({ portal: open }) => {

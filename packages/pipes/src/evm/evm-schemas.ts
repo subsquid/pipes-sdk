@@ -31,9 +31,20 @@ const optionalPriceAndType = () =>
     },
   }) as const satisfies SchemaRules
 
+const optionalGasPriceAndSignature = () =>
+  ({
+    transaction: {
+      gasPrice: { optional: true },
+      v: { optional: true },
+      r: { optional: true },
+      s: { optional: true },
+    },
+  }) as const satisfies SchemaRules
+
 type OptionalPrice = ReturnType<typeof optionalPrice>
 type OptionalType = ReturnType<typeof optionalType>
 type OptionalPriceAndType = ReturnType<typeof optionalPriceAndType>
+type OptionalGasPriceAndSignature = ReturnType<typeof optionalGasPriceAndSignature>
 
 /**
  * Schema rules for chains whose portal data breaks the default EVM schema. A stream on a dataset of
@@ -53,6 +64,11 @@ export const evmSchemas = {
   mantle: optionalPriceAndType() as OptionalPriceAndType & Preset<'mantle'>,
   /** Metis serves `effectiveGasPrice: null` and `type: null` on its transactions. */
   metis: optionalPriceAndType() as OptionalPriceAndType & Preset<'metis'>,
+  /**
+   * OP Stack chains with the Lagoon upgrade serve no `gasPrice`, `v`, `r` and `s` on post-execution
+   * transactions (type `0x7d`).
+   */
+  opStack: optionalGasPriceAndSignature() as OptionalGasPriceAndSignature & Preset<'opStack'>,
 }
 
 export type EvmSchemaPresetName = keyof typeof evmSchemas
@@ -64,8 +80,16 @@ export const evmSchemaDatasets = {
   'etherlink-mainnet': 'etherlink',
   'etherlink-shadownet': 'etherlink',
   'hedera-mainnet': 'hedera',
+  'ink-mainnet': 'opStack',
+  'ink-sepolia': 'opStack',
   'mantle-mainnet': 'mantle',
   'metis-mainnet': 'metis',
+  'optimism-mainnet': 'opStack',
+  'optimism-sepolia': 'opStack',
+  'soneium-mainnet': 'opStack',
+  'soneium-minato-testnet': 'opStack',
+  'unichain-mainnet': 'opStack',
+  'unichain-sepolia': 'opStack',
 } as const satisfies Record<string, EvmSchemaPresetName>
 
 type Datasets = typeof evmSchemaDatasets
