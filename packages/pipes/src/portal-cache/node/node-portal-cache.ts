@@ -112,13 +112,24 @@ export abstract class PortalCacheNodeJs<ImplOptions> implements PortalCache {
 
       const decoded: StreamData<GetBlock<Q>> = reviveMeta(JSON.parse(await this.decompress(message)))
 
+      const { toBlock } = query
+      const cachedTo = last(decoded.blocks).header.number
+
+      if (toBlock !== undefined && cachedTo >= toBlock) {
+        // The batch covers the rest of the range, also when its last block at or below `toBlock` is lower.
+        const blocks = decoded.blocks.filter((b) => b.header.number <= toBlock)
+        if (blocks.length) {
+          yield { ...decoded, blocks }
+        }
+
+        return
+      }
+
       yield decoded
 
       cursor = cursorFromHeader(last(decoded.blocks))
       cursor.number += 1
     }
-
-    if (query.toBlock && cursor.number >= query.toBlock) return
 
     logger.debug(`switching to the portal from ${cursor.number} block`)
     for await (const batch of portal.getStream(
