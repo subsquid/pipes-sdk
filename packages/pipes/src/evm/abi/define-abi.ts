@@ -68,12 +68,15 @@ type SolidityOutputType<T extends string> = T extends 'address'
 // Type-level ABI → codec structure mapping
 // =====================================================================
 
+/** A log keeps an indexed parameter of these types as the keccak256 hash of its encoding, not the value */
+type HashedWhenIndexed = 'string' | 'bytes' | 'tuple' | `${string}]`
+
 /** Convert event inputs to codec struct type (with indexed markers) */
 type EventCodecsFromInputs<T extends readonly JsonAbiParameter[]> = {
   [I in T[number] as I extends { readonly name: infer N extends string } ? N : never]: I extends {
     readonly indexed: true
   }
-    ? Codec<any, SolidityOutputType<I['type']>> & { indexed: true }
+    ? Codec<any, I['type'] extends HashedWhenIndexed ? string : SolidityOutputType<I['type']>> & { indexed: true }
     : Codec<any, SolidityOutputType<I['type']>>
 }
 
@@ -309,6 +312,15 @@ function computeSelector(signature: string): string {
 // Runtime: ABI item construction
 // =====================================================================
 
+/**
+ * A log keeps an indexed string, bytes, array or struct as the keccak256 hash of its encoding, so the
+ * topic decodes as `bytes32`. `@subsquid/evm-abi` does this for dynamic types only, not for a static
+ * struct or a fixed-size array.
+ */
+function isHashedWhenIndexed(type: string): boolean {
+  return type === 'string' || type === 'bytes' || type === 'tuple' || type.endsWith(']')
+}
+
 function buildEvent(item: JsonAbiItem): SubsquidAbiEvent<any> {
   const inputs = item.inputs || []
   const signature = buildSignature(item.name!, inputs)
@@ -319,7 +331,7 @@ function buildEvent(item: JsonAbiItem): SubsquidAbiEvent<any> {
     const input = inputs[i]
     const name = input.name || `_${i}`
     const codec = solidityTypeToCodec(input.type, input.components)
-    codecs[name] = input.indexed ? indexed(codec) : codec
+    codecs[name] = input.indexed ? indexed(isHashedWhenIndexed(input.type) ? p.bytes32 : codec) : codec
   }
 
   return event(topic, signature, codecs)
