@@ -1,10 +1,11 @@
 import { event, indexed } from '@subsquid/evm-abi'
 import * as p from '@subsquid/evm-codec'
+import { encodeAbiParameters, keccak256 } from 'viem'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest'
 
 import { MockPortal, MockResponse, mockPortal, readAll } from '~/testing/index.js'
 
-import { evmEventDecoder } from '../evm-decoder.js'
+import { buildEventTopics, evmEventDecoder } from '../evm-decoder.js'
 import { evmPortalStream } from '../evm-portal-source.js'
 import { commonAbis } from './common.js'
 import { defineAbi } from './define-abi.js'
@@ -218,6 +219,49 @@ describe('defineAbi', () => {
       ] as const)
 
       expect(abi.events.ThreeIndexed).toBeDefined()
+    })
+
+    it('should decode an indexed struct or fixed-size array as the topic hash', () => {
+      const point = {
+        name: 'point',
+        type: 'tuple',
+        components: [
+          { name: 'x', type: 'uint256' },
+          { name: 'y', type: 'uint256' },
+        ],
+      } as const
+      const abi = defineAbi([
+        {
+          type: 'event',
+          name: 'Moved',
+          inputs: [
+            { ...point, indexed: true },
+            { indexed: true, name: 'corners', type: 'uint256[2]' },
+            { indexed: true, name: 'path', type: 'uint256[]' },
+            { indexed: false, name: 'value', type: 'uint256' },
+          ],
+        },
+      ] as const)
+      const event = abi.events.Moved
+
+      const pointHash = keccak256(encodeAbiParameters([point], [{ x: 1n, y: 2n }]))
+      const cornersHash = keccak256(encodeAbiParameters([{ type: 'uint256[2]' }], [[3n, 4n]]))
+      const pathHash = keccak256(encodeAbiParameters([{ type: 'uint256[]' }], [[5n]]))
+      const log = {
+        topics: [event.topic, pointHash, cornersHash, pathHash],
+        data: encodeAbiParameters([{ type: 'uint256' }], [7n]),
+      }
+
+      const decoded = event.decode(log)
+
+      expect(decoded).toEqual({ point: pointHash, corners: cornersHash, path: pathHash, value: 7n })
+      expectTypeOf(decoded.point).toEqualTypeOf<string>()
+      expectTypeOf(decoded.corners).toEqualTypeOf<string>()
+      expectTypeOf(decoded.path).toEqualTypeOf<string>()
+      expect(buildEventTopics(event, { point: [pointHash], corners: [cornersHash] })).toMatchObject({
+        topic1: [pointHash],
+        topic2: [cornersHash],
+      })
     })
 
     it('should skip anonymous events', () => {
