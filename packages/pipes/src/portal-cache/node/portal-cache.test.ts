@@ -788,8 +788,6 @@ describe('Portal cache range end', () => {
   type Range = { from: number; to: number }
   type Case = { name: string; seed?: Range; read: Range; expected: number[]; requests: number }
 
-  const blocks = [0, 1, 2, 3, 4].map((n) => ({ header: { number: n, hash: `0x${n}`, timestamp: n * 1000 } }))
-
   function openReader(url: string, includeAllBlocks: boolean) {
     const client = new PortalClient({ url })
     const cache = portalSqliteCache({ path: ':memory:' })
@@ -849,7 +847,7 @@ describe('Portal cache range end', () => {
       requests: 0,
     },
   ])('stops at the range end: $name', async ({ seed, read, expected, requests }, { portal: open }) => {
-    const portal = await open({ blocks, finalized: 4 })
+    const portal = await open({ latest: 4, finalized: 4 })
     const readRange = openReader(portal.url, true)
 
     if (seed) {
@@ -861,24 +859,37 @@ describe('Portal cache range end', () => {
     expect(portal.requests).toHaveLength(seedRequests + requests)
   })
 
-  withPortal('does not refetch the gap between a filtered batch and the range end', async ({ portal: open }) => {
-    const portal = await open({ blocks, finalized: 4 })
+  withPortal('ignores a cached batch that starts after the range end', async ({ portal: open }) => {
+    const portal = await open({ latest: 4, finalized: 4 })
+    const readRange = openReader(portal.url, true)
+    await readRange({ from: 1, to: 3 })
+    await readRange({ from: 4, to: 4 })
+
+    expect(await readRange({ from: 1, to: 3 })).toEqual([1, 2, 3])
+    expect(portal.requests).toHaveLength(2)
+  })
+
+  withPortal('ends a cut filtered batch on the same block as a cold read', async ({ portal: open }) => {
+    const portal = await open({ latest: 4, finalized: 4 })
+    const cold = await openReader(portal.url, false)({ from: 1, to: 3 })
     const readRange = openReader(portal.url, false)
+    await readRange({ from: 1, to: 4 })
 
-    // Without a match, the portal returns only the first and the last block of the range.
-    expect(await readRange({ from: 1, to: 4 })).toEqual([1, 4])
+    expect(cold).toEqual([1, 3])
+    expect(await readRange({ from: 1, to: 3 })).toEqual(cold)
+    expect(await readRange({ from: 1, to: 3 })).toEqual(cold)
 
-    expect(await readRange({ from: 1, to: 3 })).toEqual([1])
-    expect(await readRange({ from: 1, to: 3 })).toEqual([1])
-    expect(portal.requests).toHaveLength(1)
+    // The cold read, the seed, and one request for block 3. The second replay sends none.
+    expect(portal.requests.map((r) => r.query.fromBlock)).toEqual([1, 1, 3])
   })
 
   withPortal('fetches the last block again when it was not final on the first read', async ({ portal: open }) => {
-    const portal = await open({ blocks, finalized: 3 })
+    const portal = await open({ latest: 4, finalized: 3 })
     const readRange = openReader(portal.url, true)
 
     expect(await readRange({ from: 1, to: 4 })).toEqual([1, 2, 3, 4])
     expect(await readRange({ from: 1, to: 4 })).toEqual([1, 2, 3, 4])
+    expect(portal.requests.map((r) => r.query.fromBlock)).toEqual([1, 4])
   })
 })
 
