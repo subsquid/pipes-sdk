@@ -1,7 +1,7 @@
 import { describe, expect, expectTypeOf, it } from 'vitest'
 
 import { BitcoinQueryBuilder } from '~/bitcoin/bitcoin-query-builder.js'
-import { EvmQueryBuilder } from '~/evm/evm-query-builder.js'
+import { EvmQueryBuilder, evmQuery } from '~/evm/evm-query-builder.js'
 import { HyperliquidFillsQueryBuilder } from '~/hyperliquid/hyperliquid-fills-query-builder.js'
 import type * as evm from '~/portal-client/query/evm.js'
 import { SolanaQueryBuilder } from '~/solana/solana-query-builder.js'
@@ -9,9 +9,11 @@ import { TronQueryBuilder } from '~/tron/tron-query-builder.js'
 
 import { BlockRangeConfigurationError } from './errors.js'
 import {
+  type Portal,
   QueryBuilder,
   type RangeRequest,
   type RequestFamilies,
+  type RequestPlanner,
   applyRangeBound,
   mergeRangeRequests,
   rangeDifference,
@@ -351,5 +353,52 @@ describe('QueryBuilder.includeAllBlocks', () => {
 
   it('rejects a range that addRange rejects', () => {
     expect(() => new TestQueryBuilder().includeAllBlocks({ from: -1, to: 5 })).toThrow(BlockRangeConfigurationError)
+  })
+})
+
+// ── planned requests ──
+
+describe('planned requests', () => {
+  const portal: Portal = {
+    getHead: async () => ({ number: 1_000, hash: '0x' }),
+    resolveTimestamp: async () => 0,
+  }
+
+  const planner: RequestPlanner<any> = async () => ({ request: {} })
+  const logs = { logs: [{ topic0: ['0xaa'] }] }
+
+  it('attaches a planner to every merged range it covers, and to no other', async () => {
+    const query = evmQuery()
+      .addLogRequest({ range: { from: 0, to: 100 }, request: logs.logs[0] })
+      .addPlannedRequest({ range: { from: 50 }, planner })
+
+    const { raw } = await query.calculateRanges({ portal })
+
+    expect(raw).toEqual([
+      { range: { from: 0, to: 49 }, request: logs },
+      { range: { from: 50, to: 100 }, request: logs, planners: [planner] },
+      { range: { from: 101 }, request: {}, planners: [planner] },
+    ])
+    expect(raw[0]).not.toHaveProperty('planners')
+  })
+
+  it('applies the resume bound to planned ranges', async () => {
+    const query = evmQuery().addPlannedRequest({ range: { from: 0, to: 100 }, planner })
+
+    const { bounded, raw } = await query.calculateRanges({ portal, resumeFrom: 60 })
+
+    expect(raw).toEqual([{ range: { from: 0, to: 100 }, request: {}, planners: [planner] }])
+    expect(bounded).toEqual([{ range: { from: 60, to: 100 }, request: {}, planners: [planner] }])
+  })
+
+  it('keeps planners through merge', async () => {
+    const other: RequestPlanner<any> = async () => ({ request: {} })
+    const query = evmQuery()
+      .addPlannedRequest({ range: { from: 0, to: 10 }, planner })
+      .merge(evmQuery().addPlannedRequest({ range: { from: 0, to: 10 }, planner: other }))
+
+    const { raw } = await query.calculateRanges({ portal })
+
+    expect(raw).toEqual([{ range: { from: 0, to: 10 }, request: {}, planners: [other, planner] }])
   })
 })

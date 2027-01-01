@@ -63,6 +63,24 @@ export class EvmQueryBuilder<F extends evm.FieldSelection = {}> extends QueryBui
     return this.addRequest('stateDiffs', options)
   }
 
+  /** Merges the families in the base order, and the `sets` that the filters of the requests refer to. */
+  override mergeDataRequests(...requests: evm.DataRequest[]): evm.DataRequest {
+    const merged = super.mergeDataRequests(...requests)
+
+    let sets: evm.DataRequest['sets']
+    for (const request of requests) {
+      if (request.sets) {
+        sets = mergeSets(sets, request.sets)
+      }
+    }
+
+    if (!sets) {
+      return merged
+    }
+
+    return { sets, ...merged }
+  }
+
   override build(opts?: { setupQuery?: SetupQueryFn<EvmQueryBuilder<F>> }): EvmQueryOutput<F> {
     const setupQuery = opts?.setupQuery ?? (({ query }) => query.merge(this))
 
@@ -99,6 +117,21 @@ function passThrough<F extends evm.FieldSelection>() {
     profiler: { name: 'query builder', hidden: true },
     transform: (data: EvmPortalData<F>) => data,
   }
+}
+
+function mergeSets(a: evm.DataRequest['sets'], b: NonNullable<evm.DataRequest['sets']>) {
+  const merged = { ...a }
+
+  for (const [name, set] of Object.entries(b)) {
+    const existing = merged[name]
+    if (existing && existing !== set) {
+      throw new Error(`two requests declare different sets under the name "${name}"`)
+    }
+
+    merged[name] = set
+  }
+
+  return merged
 }
 
 export function evmQuery() {

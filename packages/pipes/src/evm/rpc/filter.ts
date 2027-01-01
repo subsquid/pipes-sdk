@@ -1,10 +1,12 @@
 import { groupBy } from '@subsquid/util-internal'
 
+import { fuse8Matcher } from '~/internal/fuse8/index.js'
 import {
   Block,
   DataRequest,
   Log,
   LogRequest,
+  SetReference,
   StateDiff,
   StateDiffRequest,
   Trace,
@@ -56,6 +58,39 @@ class FilterBuilder<T> {
 
     const accepted = new Set(values.map(lower))
     this.#predicates.push((item) => accepted.has(lower(get(item))))
+
+    return this
+  }
+
+  /** {@link getIn} for a list that can also name a value set of the request. */
+  getInOrSets(
+    get: (item: T) => unknown,
+    values: readonly (string | SetReference)[] | undefined,
+    sets: DataRequest['sets'],
+  ): this {
+    const references = values?.filter((value): value is SetReference => typeof value === 'object') ?? []
+    if (references.length === 0) {
+      return this.getIn(get, values)
+    }
+
+    const accepted = new Set(values!.filter((value) => typeof value === 'string').map(lower))
+    const members = references.map((reference) => {
+      const set = sets?.[reference.set]
+      if (!set) {
+        throw new Error(`The query refers to the set "${reference.set}", but it does not declare it under \`sets\``)
+      }
+
+      return fuse8Matcher(set)
+    })
+
+    this.#predicates.push((item) => {
+      const value = lower(get(item))
+      if (accepted.has(value)) {
+        return true
+      }
+
+      return typeof value === 'string' && members.some((contains) => contains(value))
+    })
 
     return this
   }
@@ -174,14 +209,14 @@ function setUpRelations(block: AnyBlock): Relations {
   return relations
 }
 
-function buildLogFilter(req: LogRequest[] = []) {
+function buildLogFilter(req: LogRequest[] = [], sets: DataRequest['sets']) {
   const items = new EntityFilter<
     AnyLog,
     { transaction?: boolean; transactionLogs?: boolean; transactionStateDiffs?: boolean; transactionTraces?: boolean }
   >()
   for (const { address, topic0, topic1, topic2, topic3, ...relations } of req) {
     const filter = new FilterBuilder<AnyLog>()
-    filter.getIn((it) => (it as any).address, address)
+    filter.getInOrSets((it) => (it as any).address, address, sets)
     filter.getIn((log) => (log as any).topics?.[0], topic0)
     filter.getIn((log) => (log as any).topics?.[1], topic1)
     filter.getIn((log) => (log as any).topics?.[2], topic2)
@@ -290,7 +325,7 @@ class IncludeSet {
 
 function buildFilters(req: DataRequest) {
   return {
-    logFilter: buildLogFilter(req.logs),
+    logFilter: buildLogFilter(req.logs, req.sets),
     transactionFilter: buildTransactionFilter(req.transactions),
     traceFilter: buildTraceFilter(req.traces),
     stateDiffFilter: buildStateDiffFilter(req.stateDiffs),

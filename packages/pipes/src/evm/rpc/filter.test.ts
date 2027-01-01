@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
+import { buildFuse8Set } from '~/internal/fuse8/index.js'
 import { DataRequest } from '~/portal-client/query/evm.js'
 
 import { EvmQueryBuilder } from '../evm-query-builder.js'
@@ -50,6 +51,22 @@ describe('createBlockFilter', () => {
     const checksummed = makeBlock({ logs: [log(0, '0xabc')] })
     run(checksummed, { logs: [{ address: ['0xABC'] }] })
     expect(checksummed.logs).toHaveLength(1)
+  })
+
+  it('matches log addresses against a value set of the request', () => {
+    const members = ['0x1111111111111111111111111111111111111111', '0x2222222222222222222222222222222222222222']
+    const listed = '0x3333333333333333333333333333333333333333'
+    const block = makeBlock({
+      logs: [log(0, members[0]!.toUpperCase().replace('0X', '0x')), log(1, members[1]!), log(2, listed)],
+    })
+
+    run(block, { sets: { pools: buildFuse8Set(members) }, logs: [{ address: [{ set: 'pools' }, listed] }] })
+
+    expect(block.logs.map((l: any) => l.transactionIndex)).toEqual([0, 1, 2])
+  })
+
+  it('refuses a request that refers to a set it does not declare', () => {
+    expect(() => run(makeBlock(), { logs: [{ address: [{ set: 'pools' }] }] })).toThrow(/"pools"/)
   })
 
   it('matches logs by address and topic0', () => {
