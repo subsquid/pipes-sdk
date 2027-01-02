@@ -138,7 +138,8 @@ The operator MAY choose a weaker level. The batch commit stays atomic at every l
 A weaker level does not guarantee serial equivalence with other writers. Statements in
 one batch can observe different snapshots. Concurrent updates can be lost. The undo log
 can then record a history that has no serial equivalent. Undo log: per tracked
-table a `<table>__snapshots` before/after-image table + row trigger, gated per
+table a `<table>__snapshots` before/after-image table + row trigger, both in the schema of
+a `pgSchema()` table and otherwise resolved through `search_path`, gated per
 transaction to unfinalized blocks; fork replays images newest-first. Each record carries
 the cursor key of its pipe (`___sqd__pipe_id`, first in the primary key), and fork
 and retention act on the bound key only (INV-35). The set-up keeps the records of other keys:

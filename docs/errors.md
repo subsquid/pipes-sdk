@@ -578,6 +578,18 @@ of the tracked table. The pipe stops at its start and changes nothing.
 **Fix** — give the tracked table a shorter name. If a table of your own has the snapshot table name,
 rename that table.
 
+The snapshot table and the trigger function of a `pgSchema()` table are in the schema of that table. An
+older SDK version put them in the first schema of the `search_path`. The first start after the SDK
+upgrade moves that snapshot table, with its undo data, to the schema of the tracked table. For this, the
+pipe role must own the snapshot table and have `CREATE` on that schema.
+
+The target refuses the move when the trigger of a second table also writes the old snapshot table,
+because its rows do not tell which table they come from.
+
+**Fix** — when the last block that the pipe wrote is final, drop the trigger that the message names:
+`DROP TRIGGER <table>_snapshot_trigger ON "<schema>"."<table>"`. Then start the pipe: the target makes a
+new snapshot table. The old table stays for the other tables.
+
 ### E2113 · Drizzle schema lacks a column of the snapshot table
 
 The `<table>__snapshots` table has a column that the tracked table has, but the Drizzle schema of the

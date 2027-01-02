@@ -7,6 +7,7 @@ import {
   getDrizzleTableExtraColumns,
   getDrizzleTableExtraConfig,
   getDrizzleTableName,
+  getDrizzleTableSchema,
 } from './consts.js'
 import { POSTGRES_ERROR_CODES, PostgresTargetError } from './errors.js'
 
@@ -18,6 +19,7 @@ export const SNAPSHOT_PIPE_COLUMN = '___sqd__pipe_id'
 const UNKNOWN_PIPE_ID = ''
 
 const quote = (name: string) => `"${name}"`
+const qualify = (schema: string | undefined, name: string) => (schema ? `${quote(schema)}.${name}` : name)
 export const literal = (value: string) => `'${value.replaceAll("'", "''")}'`
 
 /**
@@ -82,6 +84,8 @@ const SERIAL_STORAGE_TYPES: Record<string, string> = {
  * downstream has to translate between Drizzle property keys and column names.
  */
 export type SnapshotPlan = {
+  /** The schema of a `pgSchema` table. Without it, Postgres resolves each name through `search_path`. */
+  schema?: string
   name: string
   snapshotName: string
   columns: SnapshotColumn[]
@@ -98,8 +102,8 @@ export type SnapshotColumn = {
   identityAlways: boolean
 }
 
-export const trackedTable = (plan: SnapshotPlan) => quote(plan.name)
-export const snapshotTable = (plan: SnapshotPlan) => quote(plan.snapshotName)
+export const trackedTable = (plan: SnapshotPlan) => qualify(plan.schema, quote(plan.name))
+export const snapshotTable = (plan: SnapshotPlan) => qualify(plan.schema, quote(plan.snapshotName))
 
 export function buildSnapshotPlan(table: Table, resolveColumnName: (col: Column) => string): SnapshotPlan {
   const name = getDrizzleTableName(table)
@@ -130,7 +134,10 @@ export function buildSnapshotPlan(table: Table, resolveColumnName: (col: Column)
     )
   }
 
+  const schema = getDrizzleTableSchema(table)
+
   return {
+    ...(schema && { schema }),
     name,
     snapshotName: `${name}__snapshots`,
     columns: Object.values(columns).map((col) => ({
@@ -149,6 +156,45 @@ const snapshotKeyOf = (plan: SnapshotPlan) => [SNAPSHOT_PIPE_COLUMN, SNAPSHOT_BL
 
 /** Each snapshot column records the `attnum` of its tracked column, so a column that comes back under an old name is a new column. */
 const IDENTITY_PREFIX = 'sqd:attnum='
+
+/**
+ * An older SDK version gave the snapshot table of a `pgSchema` table no schema, so `search_path` put
+ * it in any schema. Its trigger on the tracked table still writes there, which tells that table from
+ * the snapshot table of a second table with the same name. This moves it to the schema of the tracked
+ * table, with its undo data. The checks that follow then read it as each other snapshot table.
+ *
+ * Two tracked tables can share one such table, and its rows do not tell which table they come from.
+ */
+function generateSnapshotMoveSQL({ schema, snapshotName }: SnapshotPlan) {
+  if (!schema) {
+    return ''
+  }
+
+  const unqualified = quote(snapshotName)
+
+  return `
+  IF snapshot IS NULL THEN
+    SELECT coalesce(to_regclass(format('%I.%s', n.nspname, ${literal(unqualified)})), to_regclass(${literal(unqualified)})),
+      t.tgname,
+      EXISTS (SELECT 1 FROM pg_trigger o WHERE o.tgfoid = t.tgfoid AND o.tgrelid <> tracked)
+    INTO snapshot, old_trigger, is_shared
+    FROM pg_trigger t
+    JOIN pg_proc p ON p.oid = t.tgfoid
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE t.tgrelid = tracked AND strpos(p.prosrc, ${literal(`INSERT INTO ${unqualified} (`)}) > 0;
+
+    IF snapshot IS NOT NULL AND is_shared THEN
+      RAISE EXCEPTION 'An older version made the snapshot table % of the table % in another schema, and the trigger of a second table also writes it. The target cannot tell which rows come from which table, so it cannot move them. When the last block that the pipe wrote is final, drop the trigger % from the table % and start the pipe again: the target then makes a new snapshot table.',
+        snapshot, tracked, quote_ident(old_trigger), tracked
+        USING ERRCODE = ${literal(POSTGRES_ERROR_CODES.SNAPSHOT_TABLE_CONFLICT)};
+    END IF;
+
+    IF snapshot IS NOT NULL THEN
+      EXECUTE format('ALTER TABLE %s SET SCHEMA %I', snapshot, ${literal(schema)});
+    END IF;
+  END IF;
+`
+}
 
 /**
  * A snapshot table outlives the tracked schema that it had at its creation, so
@@ -246,8 +292,8 @@ DECLARE
   null_columns text[];
   null_block bigint;
   key_matches boolean;
-  undo_block bigint;
-BEGIN
+  undo_block bigint;${plan.schema ? '\n  old_trigger name;\n  is_shared boolean;' : ''}
+BEGIN${generateSnapshotMoveSQL(plan)}
   IF snapshot IS NOT NULL THEN
     IF snapshot = tracked OR (SELECT count(*) FROM pg_attribute a
       WHERE a.attrelid = snapshot AND a.attname = ANY (marker_columns) AND NOT a.attisdropped) < 2
@@ -418,7 +464,7 @@ export function generateTriggerSQL(plan: SnapshotPlan, pipeId: string, finalized
   const { name, columns } = plan
   const tracked = trackedTable(plan)
   const snapshot = snapshotTable(plan)
-  const triggerFunction = `maybe_snapshot_${name}`
+  const triggerFunction = qualify(plan.schema, `maybe_snapshot_${name}`)
   const snapshotKey = snapshotKeyOf(plan).map(quote).join(',')
 
   const colNames = columns.map((c) => quote(c.name)).join(', ')
@@ -528,7 +574,7 @@ ON CONFLICT (${primaryKeys}) ${onConflict};`
  * We topologically sort and then reverse to get delete order.
  */
 export function orderTablesForDelete(tables: Table[]): Table[] {
-  const nameOf = (t: Table) => getDrizzleTableName(t)
+  const nameOf = (t: Table) => qualify(getDrizzleTableSchema(t), quote(getDrizzleTableName(t)))
   const byName = new Map<string, Table>()
   for (const t of tables) byName.set(nameOf(t), t)
 

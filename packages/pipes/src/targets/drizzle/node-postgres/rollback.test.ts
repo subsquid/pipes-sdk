@@ -1,5 +1,15 @@
 import { sql } from 'drizzle-orm'
-import { PgDialect, bigserial, integer, pgTable, primaryKey, serial, smallserial, text } from 'drizzle-orm/pg-core'
+import {
+  PgDialect,
+  bigserial,
+  integer,
+  pgSchema,
+  pgTable,
+  primaryKey,
+  serial,
+  smallserial,
+  text,
+} from 'drizzle-orm/pg-core'
 import { describe, expect, it } from 'vitest'
 
 import { createColumnNameResolver } from './consts.js'
@@ -11,6 +21,7 @@ import {
   generateForkRestoreSQL,
   generateTrackedLockSQL,
   generateTriggerSQL,
+  orderTablesForDelete,
 } from './rollback.js'
 
 // A dialect is all `createColumnNameResolver` needs, so these stay free of a real connection.
@@ -403,6 +414,51 @@ describe('set-up checks', () => {
     const other = buildSnapshotPlan(pgTable('other', { id: integer('id').primaryKey() }), resolver())
 
     expect(generateTrackedLockSQL([plan, other])).toBe('LOCK TABLE "items", "other" IN ACCESS EXCLUSIVE MODE;')
+  })
+})
+
+describe('a pgSchema table', () => {
+  const app = pgSchema('app')
+  const items = app.table('items', {
+    id: integer('id').primaryKey(),
+    value: integer('value').notNull(),
+  })
+
+  const plan = buildSnapshotPlan(items, resolver())
+
+  it('gets its schema on each name of the set-up', () => {
+    const setup = generateTriggerSQL(plan, 'pipe-a')
+
+    expect(generateTrackedLockSQL([plan])).toBe('LOCK TABLE "app"."items" IN ACCESS EXCLUSIVE MODE;')
+    expect(setup).toContain(`tracked regclass := to_regclass('"app"."items"')`)
+    expect(setup).toContain(`snapshot regclass := to_regclass('"app"."items__snapshots"')`)
+    expect(setup).toContain('CREATE TABLE "app"."items__snapshots" (')
+    expect(setup).toContain('CREATE OR REPLACE FUNCTION "app".maybe_snapshot_items() RETURNS trigger')
+    expect(setup).toContain('INSERT INTO "app"."items__snapshots" (')
+    expect(setup).toContain('DROP TRIGGER IF EXISTS items_snapshot_trigger ON "app"."items";')
+    expect(setup).toContain('FOR EACH ROW EXECUTE FUNCTION "app".maybe_snapshot_items();')
+  })
+
+  it('gets its schema on each name of a rollback', () => {
+    const rollback = [generateForkDeleteSQL(plan, 'pipe-a', 1), generateForkRestoreSQL(plan, 'pipe-a', 1)].join('\n')
+
+    expect(rollback).toContain('DELETE FROM "app"."items" t')
+    expect(rollback).toContain('INSERT INTO "app"."items" ("id", "value")')
+    expect(rollback).toContain('FROM "app"."items__snapshots"')
+    expect(rollback).not.toContain('FROM "items__snapshots"')
+  })
+
+  it('keeps its place in the delete order next to a table with the same name', () => {
+    const publicItems = pgTable('items', { id: integer('id').primaryKey() })
+    const details = app.table('details', {
+      id: integer('id').primaryKey(),
+      itemId: integer('item_id').references(() => items.id),
+    })
+
+    const ordered = orderTablesForDelete([items, publicItems, details])
+
+    expect(new Set(ordered)).toEqual(new Set([items, publicItems, details]))
+    expect(ordered.indexOf(details)).toBeLessThan(ordered.indexOf(items))
   })
 })
 
