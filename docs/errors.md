@@ -583,15 +583,23 @@ older SDK version put them in the first schema of the `search_path`. The first s
 upgrade moves that snapshot table, with its undo data, to the schema of the tracked table. For this, the
 pipe role must own the snapshot table and have `CREATE` on that schema.
 
-The target refuses the move when the trigger of a second table also writes the old snapshot table, or can
-write it, because the rows do not tell which table they come from. It also refuses when it cannot tell
-which snapshot table the old trigger writes: the old snapshot table is not in the schema of the old trigger
-function.
+An old trigger does not tell which snapshot table it wrote, and two tables with the same name, in two
+schemas, can share one. The pipe stops at its start and changes nothing when the target cannot be sure
+which undo data is from which table:
 
-**Fix** — when the last block that the pipe wrote is final, drop the trigger that the message names:
-`DROP TRIGGER <table>_snapshot_trigger ON "<schema>"."<table>"`. Then start the pipe: the target makes a
-new snapshot table. Do the same for each other `pgSchema()` table that shares the old snapshot table. If
-several pipes write one table, upgrade all of them together.
+- The old trigger of a second table calls the trigger function in the schema of the tracked table, or can
+  write the snapshot table there.
+- The snapshot table needs the move, but a second table with the same name still has a trigger from an
+  older SDK version, or its trigger writes the same snapshot table.
+- The snapshot table needs the move, but it is not in the schema of the old trigger function.
+- The schema of the tracked table already has a snapshot table, the old trigger function is in another
+  schema, and there is a second snapshot table with this name.
+
+**Fix** — when the last blocks that the pipes of these tables wrote are final, drop the trigger that the
+message names, from the table that the message names:
+`DROP TRIGGER <table>_snapshot_trigger ON "<schema>"."<table>"`. Start the pipe of that table, and then
+this pipe: each table gets its undo data in a snapshot table in its own schema. If the message then names
+a different table, do the same for it. If several pipes write one table, upgrade all of them together.
 
 ### E2113 · Drizzle schema lacks a column of the snapshot table
 

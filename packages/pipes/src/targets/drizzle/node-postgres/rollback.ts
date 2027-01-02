@@ -163,14 +163,20 @@ const IDENTITY_PREFIX = 'sqd:attnum='
  * the tracked table and moves it to the schema of that table, with its undo data. The checks that
  * follow then read it as each other snapshot table.
  *
- * If no snapshot table is next to the trigger function, the function writes one that it found through
- * the `search_path` of that time. The `search_path` of this start can show a different one, so the
- * script does not guess: it refuses, because a new snapshot table would lose the undo data.
+ * An old trigger does not tell which snapshot table it wrote: that came from the `search_path` of
+ * that time. Two tables with one name can also share a snapshot table, and the rows do not tell which
+ * table they come from. A wrong guess loses undo data, so the script refuses when:
+ * - The old trigger of a second table calls the trigger function in the schema of the tracked table,
+ *   or can write the snapshot table there.
+ * - The snapshot table needs the move, and none is next to the old trigger function, or a second
+ *   table has an old trigger or writes the same one. Each old trigger counts, because a snapshot
+ *   table next to its function can be newer than the rows that it wrote.
+ * - The schema of the tracked table has a snapshot table, but the old trigger function is in another
+ *   schema, and there is a second snapshot table with this name.
  *
- * The trigger of a second table can write the same snapshot table, and the rows do not tell which
- * table they come from. The move would also take the snapshot table away from that second table. A
- * second trigger counts also when this version already replaced it, and when it is not known which
- * snapshot table it writes.
+ * A trigger is old when its function writes the snapshot table without a schema, or is not in the
+ * schema of the table. The text alone is not sufficient: two old triggers can share a function, and
+ * the upgrade of one table then writes the new text into it.
  */
 function generateSnapshotMoveSQL({ schema, snapshotName }: SnapshotPlan) {
   if (!schema) {
@@ -180,36 +186,48 @@ function generateSnapshotMoveSQL({ schema, snapshotName }: SnapshotPlan) {
   const unqualified = quote(snapshotName)
 
   return `
-  IF snapshot IS NULL THEN
-    WITH snapshot_triggers AS (
-      SELECT t.tgrelid, t.tgname, c.oid::regclass AS target,
-        c.oid IS NULL AND strpos(p.prosrc, ${literal(`INSERT INTO ${unqualified} (`)}) > 0 AS is_unknown
-      FROM pg_trigger t
-      JOIN pg_proc p ON p.oid = t.tgfoid
-      LEFT JOIN pg_class c ON c.relnamespace = p.pronamespace AND c.relname = ${literal(snapshotName)}::name
-      WHERE strpos(p.prosrc, ${literal(`${unqualified} (`)}) > 0
-    )
-    SELECT own.target, own.tgname, EXISTS (
-      SELECT 1 FROM snapshot_triggers o WHERE o.tgrelid <> tracked AND (o.target = own.target OR o.is_unknown)
-    )
-    INTO snapshot, old_trigger, is_shared
-    FROM snapshot_triggers own
-    WHERE own.tgrelid = tracked AND (own.target IS NOT NULL OR own.is_unknown);
+  WITH snapshot_triggers AS (
+    SELECT t.tgrelid, t.tgname, p.pronamespace, c.oid::regclass AS target, p.pronamespace <> r.relnamespace AS is_elsewhere,
+      p.pronamespace <> r.relnamespace OR strpos(p.prosrc, ${literal(`INSERT INTO ${unqualified} (`)}) > 0 AS is_old
+    FROM pg_trigger t
+    JOIN pg_class r ON r.oid = t.tgrelid
+    JOIN pg_proc p ON p.oid = t.tgfoid
+    LEFT JOIN pg_class c ON c.relnamespace = p.pronamespace AND c.relname = ${literal(snapshotName)}::name
+    -- A partition has a copy of the trigger of its table.
+    WHERE t.tgparentid = 0 AND strpos(p.prosrc, ${literal(`${unqualified} (`)}) > 0
+  ), own AS (
+    SELECT * FROM snapshot_triggers WHERE tgrelid = tracked AND is_old
+  ), others AS (
+    SELECT * FROM snapshot_triggers WHERE tgrelid <> tracked
+  ), unclear AS (
+    SELECT 1 AS step, o.tgname, o.tgrelid
+    FROM others o
+    WHERE o.pronamespace = (SELECT r.relnamespace FROM pg_class r WHERE r.oid = tracked)
+      OR (snapshot IS NOT NULL AND o.is_old AND o.target IS NULL)
+    UNION ALL
+    SELECT 2, own.tgname, own.tgrelid
+    FROM own
+    WHERE CASE
+      WHEN snapshot IS NOT NULL THEN own.is_elsewhere AND EXISTS (
+        SELECT 1 FROM pg_class c WHERE c.relname = ${literal(snapshotName)}::name AND c.relkind IN ('r', 'p') AND c.oid <> snapshot
+      )
+      ELSE own.target IS NULL OR EXISTS (SELECT 1 FROM others o WHERE o.is_old OR o.target = own.target)
+    END
+  )
+  SELECT (SELECT own.target FROM own), first.tgname, first.tgrelid::regclass
+  INTO old_snapshot, old_trigger, old_table
+  FROM (VALUES (true)) AS one (row)
+  LEFT JOIN (SELECT * FROM unclear ORDER BY step, tgrelid LIMIT 1) AS first ON true;
 
-    IF old_trigger IS NOT NULL AND (snapshot IS NULL OR is_shared) THEN
-      RAISE EXCEPTION 'An older version made the snapshot table of the table % in another schema. The target cannot move its undo data, because %. When the last block that the pipe wrote is final, drop the trigger % from the table % and start the pipe again: the target then makes a new snapshot table.',
-        tracked,
-        CASE WHEN snapshot IS NULL
-          THEN 'it cannot tell which snapshot table the old trigger writes'
-          ELSE format('the trigger of a second table also writes the snapshot table %s, or can write it', snapshot)
-        END,
-        quote_ident(old_trigger), tracked
-        USING ERRCODE = ${literal(POSTGRES_ERROR_CODES.SNAPSHOT_TABLE_CONFLICT)};
-    END IF;
+  IF old_trigger IS NOT NULL THEN
+    RAISE EXCEPTION 'The target cannot tell which undo data comes from the table %, because an older version made the trigger % on the table %. When the last blocks that the pipes of these tables wrote are final, drop the trigger % from the table %. Then start the pipe of that table, and then this pipe: each table gets its undo data in a snapshot table in its own schema.',
+      tracked, quote_ident(old_trigger), old_table, quote_ident(old_trigger), old_table
+      USING ERRCODE = ${literal(POSTGRES_ERROR_CODES.SNAPSHOT_TABLE_CONFLICT)};
+  END IF;
 
-    IF snapshot IS NOT NULL THEN
-      EXECUTE format('ALTER TABLE %s SET SCHEMA %I', snapshot, ${literal(schema)});
-    END IF;
+  IF snapshot IS NULL AND old_snapshot IS NOT NULL THEN
+    EXECUTE format('ALTER TABLE %s SET SCHEMA %I', old_snapshot, ${literal(schema)});
+    snapshot := old_snapshot;
   END IF;
 `
 }
@@ -310,7 +328,7 @@ DECLARE
   null_columns text[];
   null_block bigint;
   key_matches boolean;
-  undo_block bigint;${plan.schema ? '\n  old_trigger name;\n  is_shared boolean;' : ''}
+  undo_block bigint;${plan.schema ? '\n  old_trigger name;\n  old_table regclass;\n  old_snapshot regclass;' : ''}
 BEGIN${generateSnapshotMoveSQL(plan)}
   IF snapshot IS NOT NULL THEN
     IF snapshot = tracked OR (SELECT count(*) FROM pg_attribute a
