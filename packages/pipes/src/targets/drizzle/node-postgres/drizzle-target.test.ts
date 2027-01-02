@@ -2557,22 +2557,78 @@ describe('Drizzle target', () => {
       ])
     })
 
-    test('refuses to move a snapshot table that a second table writes through its own trigger function', async ({
+    // The second table keeps the snapshot table in "shared", and each table has its own trigger function.
+    test.for([
+      { second: 'before its upgrade', upgradeSecond: false },
+      { second: 'after its upgrade', upgradeSecond: true },
+    ])(
+      'refuses to move a snapshot table that a second table writes through its own function, $second',
+      async ({ upgradeSecond }, { portal: serve, itemsSchema, withSearchPath }) => {
+        const app = await itemsSchema('app')
+        const shared = await itemsSchema('shared')
+        const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
+
+        await startTarget(chain.url, [itemsBefore], { database: withSearchPath('shared,public') })
+        await startTarget(chain.url, [itemsBefore], { database: withSearchPath('app,shared,public') })
+
+        if (upgradeSecond) {
+          await startTarget(chain.url, [itemsIn(shared)])
+        }
+
+        const before = await snapshotObjects()
+        expect(before).toEqual(['app: trigger on app function', 'shared: table', 'shared: trigger on shared function'])
+
+        const start = startTarget(chain.url, [itemsIn(app)], { database: withSearchPath('app,shared,public') })
+
+        await expect(start).rejects.toMatchObject({ code: 'E2112' })
+        expect(await snapshotObjects()).toEqual(before)
+      },
+    )
+
+    test('refuses to move a snapshot table when the search path hides what a second trigger writes', async ({
       portal: serve,
       itemsSchema,
       withSearchPath,
     }) => {
       const app = await itemsSchema('app')
+      await itemsSchema('shared')
+      await execute(`DROP TABLE shared.items`)
       const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
 
-      // The second start finds the snapshot table of "public.items" through the search path and keeps it.
-      await startTarget(chain.url, [itemsBefore])
-      await startTarget(chain.url, [itemsBefore], { database: withSearchPath('app,public') })
+      await startTarget(chain.url, [itemsBefore], { database: withSearchPath('shared,app,public') })
+      await itemsSchema('other')
+      await startTarget(chain.url, [itemsBefore], { database: withSearchPath('other,shared,public') })
       const before = await snapshotObjects()
-      expect(before).toEqual(['app: trigger on app function', 'public: table', 'public: trigger on public function'])
+      expect(before).toEqual(['app: trigger on shared function', 'other: trigger on other function', 'shared: table'])
 
       await expect(startTarget(chain.url, [itemsIn(app)])).rejects.toMatchObject({ code: 'E2112' })
       expect(await snapshotObjects()).toEqual(before)
+    })
+
+    test('removes the old undo data of a pgSchema table', async ({ portal: serve, itemsSchema }) => {
+      const app = await itemsSchema('app')
+      const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
+
+      await writeBeforeFork(chain.url, itemsIn(app))
+
+      const undoBlocks = `SELECT "___sqd__block_number"::int AS block FROM app.items__snapshots ORDER BY 1`
+      expect((await execute(undoBlocks)).rows).toEqual([{ block: 1 }, { block: 2 }])
+
+      chain.setHead({ latest: 4, finalized: 3 })
+      await evmPortalStream({
+        id: 'test',
+        portal: chain.url,
+        outputs: blockDecoder({ from: 0, to: 4 }),
+      }).pipeTo(
+        drizzleTarget({
+          db,
+          tables: [itemsIn(app)],
+          onData: async () => {},
+          settings: { state: { unfinalizedBlocksRetention: 1 } },
+        }),
+      )
+
+      expect((await execute(undoBlocks)).rows).toEqual([])
     })
   })
 

@@ -164,7 +164,9 @@ const IDENTITY_PREFIX = 'sqd:attnum='
  * follow then read it as each other snapshot table.
  *
  * The trigger of a second table can write the same snapshot table, and the rows do not tell which
- * table they come from. The move would also take the snapshot table away from that second table.
+ * table they come from. The move would also take the snapshot table away from that second table. A
+ * second trigger counts also when this version already replaced it, and when `search_path` does not
+ * show which snapshot table it writes.
  */
 function generateSnapshotMoveSQL({ schema, snapshotName }: SnapshotPlan) {
   if (!schema) {
@@ -175,21 +177,23 @@ function generateSnapshotMoveSQL({ schema, snapshotName }: SnapshotPlan) {
 
   return `
   IF snapshot IS NULL THEN
-    WITH old_triggers AS (
-      SELECT t.tgrelid, t.tgname, coalesce(c.oid::regclass, to_regclass(${literal(unqualified)})) AS target
+    WITH snapshot_triggers AS (
+      SELECT t.tgrelid, t.tgname,
+        coalesce(c.oid::regclass, CASE WHEN strpos(p.prosrc, ${literal(`INSERT INTO ${unqualified} (`)}) > 0 THEN to_regclass(${literal(unqualified)}) END) AS target
       FROM pg_trigger t
       JOIN pg_proc p ON p.oid = t.tgfoid
       LEFT JOIN pg_class c ON c.relnamespace = p.pronamespace AND c.relname = ${literal(snapshotName)}::name
-      WHERE strpos(p.prosrc, ${literal(`INSERT INTO ${unqualified} (`)}) > 0
+      WHERE strpos(p.prosrc, ${literal(`${unqualified} (`)}) > 0
     )
-    SELECT own.target, own.tgname,
-      EXISTS (SELECT 1 FROM old_triggers o WHERE o.target = own.target AND o.tgrelid <> tracked)
+    SELECT own.target, own.tgname, EXISTS (
+      SELECT 1 FROM snapshot_triggers o WHERE o.tgrelid <> tracked AND (o.target = own.target OR o.target IS NULL)
+    )
     INTO snapshot, old_trigger, is_shared
-    FROM old_triggers own
+    FROM snapshot_triggers own
     WHERE own.tgrelid = tracked;
 
     IF snapshot IS NOT NULL AND is_shared THEN
-      RAISE EXCEPTION 'An older version made the snapshot table % of the table % in another schema, and the trigger of a second table also writes it. The target cannot tell which rows come from which table, so it cannot move them. When the last block that the pipe wrote is final, drop the trigger % from the table % and start the pipe again: the target then makes a new snapshot table.',
+      RAISE EXCEPTION 'An older version made the snapshot table % of the table % in another schema, and the trigger of a second table also writes it, or can write it. The target cannot tell which rows come from which table, so it cannot move them. When the last block that the pipe wrote is final, drop the trigger % from the table % and start the pipe again: the target then makes a new snapshot table.',
         snapshot, tracked, quote_ident(old_trigger), tracked
         USING ERRCODE = ${literal(POSTGRES_ERROR_CODES.SNAPSHOT_TABLE_CONFLICT)};
     END IF;
