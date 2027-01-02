@@ -139,7 +139,8 @@ A weaker level does not guarantee serial equivalence with other writers. Stateme
 one batch can observe different snapshots. Concurrent updates can be lost. The undo log
 can then record a history that has no serial equivalent. Undo log: per tracked
 table a `<table>__snapshots` before/after-image table + row trigger, gated per
-transaction to unfinalized blocks; fork replays images newest-first. Each record carries
+transaction to unfinalized blocks; the snapshot table and the trigger function are in the
+schema of a `pgSchema()` table, and `search_path` resolves them for a `pgTable()`; fork replays images newest-first. Each record carries
 the cursor key of its pipe (`___sqd__pipe_id`, first in the primary key), and fork
 and retention act on the bound key only (INV-35). The set-up keeps the records of other keys:
 it rebuilds the table only when it holds none of them. A record from before

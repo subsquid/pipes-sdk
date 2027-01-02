@@ -578,6 +578,29 @@ of the tracked table. The pipe stops at its start and changes nothing.
 **Fix** — give the tracked table a shorter name. If a table of your own has the snapshot table name,
 rename that table.
 
+The snapshot table and the trigger function of a `pgSchema()` table are in the schema of that table. An
+older SDK version put them in the first schema of the `search_path`. The first start after the SDK
+upgrade moves that snapshot table, with its undo data, to the schema of the tracked table. For this, the
+pipe role must own the snapshot table and have `CREATE` on that schema.
+
+An old trigger does not tell which snapshot table it wrote, and two tables with the same name, in two
+schemas, can share one. The pipe stops at its start and changes nothing when the target cannot be sure
+which undo data is from which table:
+
+- The old trigger of a second table calls the trigger function in the schema of the tracked table, or can
+  write the snapshot table there.
+- The snapshot table needs the move, but a second table with the same name still has a trigger from an
+  older SDK version, or its trigger writes the same snapshot table.
+- The snapshot table needs the move, but it is not in the schema of the old trigger function.
+- The schema of the tracked table already has a snapshot table, the old trigger function is in another
+  schema, and there is a second snapshot table with this name.
+
+**Fix** — when the last blocks that the pipes of these tables wrote are final, drop the trigger that the
+message names, from the table that the message names:
+`DROP TRIGGER <table>_snapshot_trigger ON "<schema>"."<table>"`. Start the pipe of that table, and then
+this pipe: each table gets its undo data in a snapshot table in its own schema. If the message then names
+a different table, do the same for it. If several pipes write one table, upgrade all of them together.
+
 ### E2113 · Drizzle schema lacks a column of the snapshot table
 
 The `<table>__snapshots` table has a column that the tracked table has, but the Drizzle schema of the
