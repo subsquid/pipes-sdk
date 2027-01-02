@@ -1682,8 +1682,7 @@ describe('Drizzle target', () => {
     function startTarget(
       url: string,
       tables: Parameters<typeof drizzleTarget>[0]['tables'],
-      to = 2,
-      database: NodePgDatabase = db,
+      { to = 2, database = db }: { to?: number; database?: NodePgDatabase } = {},
     ) {
       return evmPortalStream({
         id: 'test',
@@ -1930,10 +1929,10 @@ describe('Drizzle target', () => {
 
         await execute(`ALTER TABLE items ALTER COLUMN b DROP NOT NULL`)
         chain.setHead({ latest: 3, finalized: 3 })
-        await startTarget(chain.url, [itemsAfter], 3)
+        await startTarget(chain.url, [itemsAfter], { to: 3 })
 
         await execute(`ALTER TABLE items ALTER COLUMN b SET NOT NULL`)
-        await startTarget(chain.url, [itemsWithRequired], 3)
+        await startTarget(chain.url, [itemsWithRequired], { to: 3 })
       },
     )
 
@@ -2540,7 +2539,7 @@ describe('Drizzle target', () => {
       const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
 
       await writeBeforeFork(chain.url, itemsBefore, { database: withSearchPath('public,app') })
-      await startTarget(chain.url, [itemsBefore], 2, withSearchPath('public,other'))
+      await startTarget(chain.url, [itemsBefore], { database: withSearchPath('public,other') })
       const before = await snapshotObjects()
 
       await expect(startTarget(chain.url, [itemsIn(app)])).rejects.toMatchObject({ code: 'E2112' })
@@ -2556,6 +2555,24 @@ describe('Drizzle target', () => {
         'other: trigger on public function',
         'public: table',
       ])
+    })
+
+    test('refuses to move a snapshot table that a second table writes through its own trigger function', async ({
+      portal: serve,
+      itemsSchema,
+      withSearchPath,
+    }) => {
+      const app = await itemsSchema('app')
+      const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
+
+      // The second start finds the snapshot table of "public.items" through the search path and keeps it.
+      await startTarget(chain.url, [itemsBefore])
+      await startTarget(chain.url, [itemsBefore], { database: withSearchPath('app,public') })
+      const before = await snapshotObjects()
+      expect(before).toEqual(['app: trigger on app function', 'public: table', 'public: trigger on public function'])
+
+      await expect(startTarget(chain.url, [itemsIn(app)])).rejects.toMatchObject({ code: 'E2112' })
+      expect(await snapshotObjects()).toEqual(before)
     })
   })
 

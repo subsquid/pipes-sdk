@@ -159,11 +159,12 @@ const IDENTITY_PREFIX = 'sqd:attnum='
 
 /**
  * An older SDK version gave the snapshot table of a `pgSchema` table no schema, so `search_path` put
- * it in any schema. Its trigger on the tracked table still writes there, which tells that table from
- * the snapshot table of a second table with the same name. This moves it to the schema of the tracked
- * table, with its undo data. The checks that follow then read it as each other snapshot table.
+ * it in any schema, as a rule next to the trigger function. This finds it through the old trigger on
+ * the tracked table and moves it to the schema of that table, with its undo data. The checks that
+ * follow then read it as each other snapshot table.
  *
- * Two tracked tables can share one such table, and its rows do not tell which table they come from.
+ * The trigger of a second table can write the same snapshot table, and the rows do not tell which
+ * table they come from. The move would also take the snapshot table away from that second table.
  */
 function generateSnapshotMoveSQL({ schema, snapshotName }: SnapshotPlan) {
   if (!schema) {
@@ -174,14 +175,18 @@ function generateSnapshotMoveSQL({ schema, snapshotName }: SnapshotPlan) {
 
   return `
   IF snapshot IS NULL THEN
-    SELECT coalesce(to_regclass(format('%I.%s', n.nspname, ${literal(unqualified)})), to_regclass(${literal(unqualified)})),
-      t.tgname,
-      EXISTS (SELECT 1 FROM pg_trigger o WHERE o.tgfoid = t.tgfoid AND o.tgrelid <> tracked)
+    WITH old_triggers AS (
+      SELECT t.tgrelid, t.tgname, coalesce(c.oid::regclass, to_regclass(${literal(unqualified)})) AS target
+      FROM pg_trigger t
+      JOIN pg_proc p ON p.oid = t.tgfoid
+      LEFT JOIN pg_class c ON c.relnamespace = p.pronamespace AND c.relname = ${literal(snapshotName)}::name
+      WHERE strpos(p.prosrc, ${literal(`INSERT INTO ${unqualified} (`)}) > 0
+    )
+    SELECT own.target, own.tgname,
+      EXISTS (SELECT 1 FROM old_triggers o WHERE o.target = own.target AND o.tgrelid <> tracked)
     INTO snapshot, old_trigger, is_shared
-    FROM pg_trigger t
-    JOIN pg_proc p ON p.oid = t.tgfoid
-    JOIN pg_namespace n ON n.oid = p.pronamespace
-    WHERE t.tgrelid = tracked AND strpos(p.prosrc, ${literal(`INSERT INTO ${unqualified} (`)}) > 0;
+    FROM old_triggers own
+    WHERE own.tgrelid = tracked;
 
     IF snapshot IS NOT NULL AND is_shared THEN
       RAISE EXCEPTION 'An older version made the snapshot table % of the table % in another schema, and the trigger of a second table also writes it. The target cannot tell which rows come from which table, so it cannot move them. When the last block that the pipe wrote is final, drop the trigger % from the table % and start the pipe again: the target then makes a new snapshot table.',
