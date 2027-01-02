@@ -163,10 +163,14 @@ const IDENTITY_PREFIX = 'sqd:attnum='
  * the tracked table and moves it to the schema of that table, with its undo data. The checks that
  * follow then read it as each other snapshot table.
  *
+ * If no snapshot table is next to the trigger function, the function writes one that it found through
+ * the `search_path` of that time. The `search_path` of this start can show a different one, so the
+ * script does not guess: it refuses, because a new snapshot table would lose the undo data.
+ *
  * The trigger of a second table can write the same snapshot table, and the rows do not tell which
  * table they come from. The move would also take the snapshot table away from that second table. A
- * second trigger counts also when this version already replaced it, and when `search_path` does not
- * show which snapshot table it writes.
+ * second trigger counts also when this version already replaced it, and when it is not known which
+ * snapshot table it writes.
  */
 function generateSnapshotMoveSQL({ schema, snapshotName }: SnapshotPlan) {
   if (!schema) {
@@ -178,23 +182,28 @@ function generateSnapshotMoveSQL({ schema, snapshotName }: SnapshotPlan) {
   return `
   IF snapshot IS NULL THEN
     WITH snapshot_triggers AS (
-      SELECT t.tgrelid, t.tgname,
-        coalesce(c.oid::regclass, CASE WHEN strpos(p.prosrc, ${literal(`INSERT INTO ${unqualified} (`)}) > 0 THEN to_regclass(${literal(unqualified)}) END) AS target
+      SELECT t.tgrelid, t.tgname, c.oid::regclass AS target,
+        c.oid IS NULL AND strpos(p.prosrc, ${literal(`INSERT INTO ${unqualified} (`)}) > 0 AS is_unknown
       FROM pg_trigger t
       JOIN pg_proc p ON p.oid = t.tgfoid
       LEFT JOIN pg_class c ON c.relnamespace = p.pronamespace AND c.relname = ${literal(snapshotName)}::name
       WHERE strpos(p.prosrc, ${literal(`${unqualified} (`)}) > 0
     )
     SELECT own.target, own.tgname, EXISTS (
-      SELECT 1 FROM snapshot_triggers o WHERE o.tgrelid <> tracked AND (o.target = own.target OR o.target IS NULL)
+      SELECT 1 FROM snapshot_triggers o WHERE o.tgrelid <> tracked AND (o.target = own.target OR o.is_unknown)
     )
     INTO snapshot, old_trigger, is_shared
     FROM snapshot_triggers own
-    WHERE own.tgrelid = tracked;
+    WHERE own.tgrelid = tracked AND (own.target IS NOT NULL OR own.is_unknown);
 
-    IF snapshot IS NOT NULL AND is_shared THEN
-      RAISE EXCEPTION 'An older version made the snapshot table % of the table % in another schema, and the trigger of a second table also writes it, or can write it. The target cannot tell which rows come from which table, so it cannot move them. When the last block that the pipe wrote is final, drop the trigger % from the table % and start the pipe again: the target then makes a new snapshot table.',
-        snapshot, tracked, quote_ident(old_trigger), tracked
+    IF old_trigger IS NOT NULL AND (snapshot IS NULL OR is_shared) THEN
+      RAISE EXCEPTION 'An older version made the snapshot table of the table % in another schema. The target cannot move its undo data, because %. When the last block that the pipe wrote is final, drop the trigger % from the table % and start the pipe again: the target then makes a new snapshot table.',
+        tracked,
+        CASE WHEN snapshot IS NULL
+          THEN 'it cannot tell which snapshot table the old trigger writes'
+          ELSE format('the trigger of a second table also writes the snapshot table %s, or can write it', snapshot)
+        END,
+        quote_ident(old_trigger), tracked
         USING ERRCODE = ${literal(POSTGRES_ERROR_CODES.SNAPSHOT_TABLE_CONFLICT)};
     END IF;
 

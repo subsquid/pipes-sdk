@@ -583,9 +583,10 @@ older SDK version put them in the first schema of the `search_path`. The first s
 upgrade moves that snapshot table, with its undo data, to the schema of the tracked table. For this, the
 pipe role must own the snapshot table and have `CREATE` on that schema.
 
-The target refuses the move when the trigger of a second table also writes the old snapshot table, or
-when the `search_path` does not show which snapshot table that trigger writes. The rows do not tell which
-table they come from.
+The target refuses the move when the trigger of a second table also writes the old snapshot table, or can
+write it, because the rows do not tell which table they come from. It also refuses when it cannot tell
+which snapshot table the old trigger writes: the old snapshot table is not in the schema of the old trigger
+function.
 
 **Fix** — when the last block that the pipe wrote is final, drop the trigger that the message names:
 `DROP TRIGGER <table>_snapshot_trigger ON "<schema>"."<table>"`. Then start the pipe: the target makes a

@@ -2585,24 +2585,85 @@ describe('Drizzle target', () => {
       },
     )
 
-    test('refuses to move a snapshot table when the search path hides what a second trigger writes', async ({
-      portal: serve,
-      itemsSchema,
-      withSearchPath,
-    }) => {
+    test.for([
+      { shows: 'no snapshot table', trackPublic: false },
+      { shows: 'the snapshot table of a third table', trackPublic: true },
+    ])(
+      'refuses to move a snapshot table that a second table can write, when the search path shows $shows',
+      async ({ trackPublic }, { portal: serve, itemsSchema, withSearchPath }) => {
+        const app = await itemsSchema('app')
+        await itemsSchema('shared')
+        await execute(`DROP TABLE shared.items`)
+        const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
+
+        await startTarget(chain.url, [itemsBefore], { database: withSearchPath('shared,app,public') })
+        await itemsSchema('other')
+        await startTarget(chain.url, [itemsBefore], { database: withSearchPath('other,shared,public') })
+
+        if (trackPublic) {
+          await startTarget(chain.url, [itemsBefore])
+        }
+
+        const before = await snapshotObjects()
+        expect(before).toEqual([
+          'app: trigger on shared function',
+          'other: trigger on other function',
+          ...(trackPublic ? ['public: table', 'public: trigger on public function'] : []),
+          'shared: table',
+        ])
+
+        await expect(startTarget(chain.url, [itemsIn(app)])).rejects.toMatchObject({ code: 'E2112' })
+        expect(await snapshotObjects()).toEqual(before)
+      },
+    )
+
+    test.for([
+      { shows: 'no snapshot table', trackPublic: false },
+      { shows: 'the snapshot table of a different table', trackPublic: true },
+    ])(
+      'refuses to start without its old undo data, when the search path shows $shows',
+      async ({ trackPublic }, { portal: serve, itemsSchema, withSearchPath }) => {
+        const app = await itemsSchema('app')
+        await itemsSchema('shared')
+        const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
+
+        await startTarget(chain.url, [itemsBefore], { database: withSearchPath('shared,public') })
+        await startTarget(chain.url, [itemsBefore], { database: withSearchPath('app,shared,public') })
+
+        if (trackPublic) {
+          await startTarget(chain.url, [itemsBefore])
+          await execute(`DROP TABLE public.items`)
+        }
+
+        const before = await snapshotObjects()
+        expect(before).toEqual([
+          'app: trigger on app function',
+          ...(trackPublic ? ['public: table'] : []),
+          'shared: table',
+          'shared: trigger on shared function',
+        ])
+
+        await expect(startTarget(chain.url, [itemsIn(app)])).rejects.toMatchObject({ code: 'E2112' })
+        expect(await snapshotObjects()).toEqual(before)
+
+        // The way out that the message gives.
+        await execute(`DROP TRIGGER items_snapshot_trigger ON app.items`)
+        await startTarget(chain.url, [itemsIn(app)])
+        expect(await snapshotObjects()).toEqual(
+          expect.arrayContaining(['app: table', 'app: trigger on app function', 'shared: table']),
+        )
+      },
+    )
+
+    test('makes a dropped snapshot table of a pgSchema table again', async ({ portal: serve, itemsSchema }) => {
       const app = await itemsSchema('app')
-      await itemsSchema('shared')
-      await execute(`DROP TABLE shared.items`)
       const chain = await serve({ latest: 2, finalized: 1, blocksPerResponse: 1 })
 
-      await startTarget(chain.url, [itemsBefore], { database: withSearchPath('shared,app,public') })
-      await itemsSchema('other')
-      await startTarget(chain.url, [itemsBefore], { database: withSearchPath('other,shared,public') })
-      const before = await snapshotObjects()
-      expect(before).toEqual(['app: trigger on shared function', 'other: trigger on other function', 'shared: table'])
+      await startTarget(chain.url, [itemsIn(app)])
+      await execute(`DROP TABLE app.items__snapshots`)
+      await startTarget(chain.url, [itemsIn(app)])
 
-      await expect(startTarget(chain.url, [itemsIn(app)])).rejects.toMatchObject({ code: 'E2112' })
-      expect(await snapshotObjects()).toEqual(before)
+      expect(await snapshotObjects()).toEqual(['app: table', 'app: trigger on app function'])
     })
 
     test('removes the old undo data of a pgSchema table', async ({ portal: serve, itemsSchema }) => {
